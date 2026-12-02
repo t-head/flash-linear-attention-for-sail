@@ -5,9 +5,30 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+"""Shared helpers for the PPU (T-Head ZW-810E / ZW-M890P) backend."""
+
+import os
+
 import torch
 import triton
 import triton.language as tl
+
+from fla.utils import IS_PPU, IS_PPU_810E
+
+# Stage the repeatedly-read k/w blocks through the PPU AIU. Gated on the device, since
+# tl.aiu_load only exists in the PPU triton fork; FLA_PPU_DISABLE_AIU=1 forces the plain
+# tl.load path for A/B timing. The env var is read once at import time and frozen, since
+# the PPU triton fork rejects kernel-level references to plain globals.
+_IS_AIU_ENABLED = IS_PPU and os.environ.get('FLA_PPU_DISABLE_AIU', '0') != '1'
+
+
+def _aiu_enabled_for(*tensors: torch.Tensor) -> bool:
+    """Only the ZW810E AIU is limited to 8/16-bit elements, so a wider element
+    dtype (fp32) aborts `ConvertTritonGPUToLLVMPPU` at compile time there; those inputs
+    keep the plain tl.load path. The ZW-M890P stages every dtype and keeps the AIU."""
+    if _IS_AIU_ENABLED and IS_PPU_810E:
+        return all(t.dtype.itemsize <= 2 for t in tensors if t is not None)
+    return _IS_AIU_ENABLED
 
 
 @triton.jit
