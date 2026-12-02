@@ -95,6 +95,11 @@ def test_intracard_cp_keeps_precedence_over_ppu():
     assert IntraCardCPBackend.priority < PPUCommonBackend.priority
 
 
+def test_gluon_conv_keeps_precedence_over_ppu():
+    # the gluon conv path is opt-in, so enabling it must still select it
+    assert backends.GluonBackend.priority < PPUConv1dBackend.priority
+
+
 @pytest.mark.parametrize(('layout', 'use_graph', 'has_context'), [
     ('contiguous', False, False),
     ('zigzag', False, True),
