@@ -300,6 +300,13 @@ def measure_cp(d, warmup, repeats, profile_iters=0):
     import torch.distributed as dist
 
     import fla.ops.cp.chunk_delta_h as ccp
+    from fla.utils import IS_PPU
+
+    # On PPU the dispatch wrapper routes to the backend module, which holds its
+    # own all_gather reference; stub both so the collective stays out of the timing.
+    ccp_ppu = None
+    if IS_PPU:
+        import fla.ops.cp.backends.ppu.chunk_delta_h as ccp_ppu
 
     g, w, u, dv = _cp_inputs(d)
     hv = u.shape[2]
@@ -308,6 +315,7 @@ def measure_cp(d, warmup, repeats, profile_iters=0):
         CP_FAKE_RANKS, hv, kd, vd + kd, dtype=torch.float32, device=u.device)
     ctx = _cp_context(d["cu_seqlens"])
     orig_gather = ccp.all_gather_into_tensor
+    orig_gather_ppu = ccp_ppu.all_gather_into_tensor if ccp_ppu is not None else None
     orig_rank = dist.get_rank
 
     def stub(t, group=None):
@@ -317,6 +325,8 @@ def measure_cp(d, warmup, repeats, profile_iters=0):
         return CP_FAKE_RANK
 
     ccp.all_gather_into_tensor = stub
+    if ccp_ppu is not None:
+        ccp_ppu.all_gather_into_tensor = stub
     dist.get_rank = fake_rank
     try:
         def fwd_fn():
@@ -341,6 +351,8 @@ def measure_cp(d, warmup, repeats, profile_iters=0):
             out["profile"] = {"fwd": {}, "bwd": {}}
     finally:
         ccp.all_gather_into_tensor = orig_gather
+        if ccp_ppu is not None:
+            ccp_ppu.all_gather_into_tensor = orig_gather_ppu
         dist.get_rank = orig_rank
     out["total"] = out["fwd"] + out["bwd"]
     return out
@@ -611,8 +623,14 @@ def _kkt_solve_fn(ctx):
     """Launch the fused kkt+solve_tril kernel alone (bypasses fwd_intra)."""
     import torch
 
-    from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_kkt_solve_kernel
     from fla.ops.utils import prepare_chunk_indices
+    from fla.utils import IS_PPU
+    # kernel-unit launch: on PPU the tuned kernel lives in the backend copy,
+    # while the mainline module keeps the upstream kernel
+    if IS_PPU:
+        from fla.ops.gated_delta_rule.backends.ppu.chunk_fwd import chunk_gated_delta_rule_fwd_kkt_solve_kernel
+    else:
+        from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_kkt_solve_kernel
     d = ctx.d
     k, beta, cu = d["k"], d["beta"], d["cu_seqlens"]
     Bs, T, H, K = k.shape
