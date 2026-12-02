@@ -129,6 +129,9 @@ env:
   #   benchmarks/benchmark_gdn_all.py  the gate's benchmark harness (relocated
   #                                    here from scripts/perf-gate/ so it sits
   #                                    with the other benchmarks)
+  # The ops/ directory matches above are recursive, so they also cover the
+  # backends/ppu/ kernel dirs (gated_delta_rule, common, cp) and
+  # fla/ops/utils/ppu.py where the PPU implementations now live.
   # fla/ops/cp holds the context-parallel pre-process kernels. They only run
   # behind chunk_gated_delta_rule(cp_context=...), so they never show up in the
   # e2e grid and are judged through the cp_fwd/cp_bwd phases instead; without
