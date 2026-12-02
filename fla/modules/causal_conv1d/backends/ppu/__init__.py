@@ -48,7 +48,8 @@ class PPUConv1dBackend(BaseBackend):
     backend_type = 'ppu'
     package_name = None
     env_var = None
-    priority = 0
+    # the gluon conv path (priority 5) is opt-in and must keep precedence
+    priority = 6
 
     @classmethod
     def is_available(cls) -> bool:
