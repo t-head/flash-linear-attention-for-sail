@@ -59,6 +59,8 @@ from datetime import datetime
 import torch
 import triton
 
+from fla.utils import IS_PPU
+
 # RCP_LN2 = 1 / ln(2); GDN passes g already scaled by this into chunk cumsum.
 RCP_LN2 = 1.4426950408889634
 
@@ -233,6 +235,21 @@ def make_fwd_launch(inp, T, H, variant="merged"):
             )
         return launch, (stage1, stage2), hm
 
+    if IS_PPU:
+        # PPU merged pre-process with its measured BLOCK_SIZE/num_warps autotune space
+        from fla.ops.cp.chunk_delta_h import pre_process_fwd_kernel_merged as ppu_merged
+
+        def ppu_grid(meta):
+            return ((triton.cdiv(V, meta["BLOCK_SIZE"]) + triton.cdiv(K, meta["BLOCK_SIZE"])) * HV,)
+
+        def launch():
+            ppu_merged[ppu_grid](
+                k=inp["k"], v=inp["v"], w=inp["w"], g=inp["g"], gk=None, bg=None,
+                u=inp["v"], hm=hm, cu_seqlens=cu, T=T, H=H, HV=HV, K=K, V=V,
+                BT=BT, BK1=BK, MULTI_SEQS=False,
+            )
+        return launch, ppu_merged, hm
+
     if _bv_is_autotuned(chunk_cp_fwd_kernel_h):
 
         def grid(meta): return (triton.cdiv(V, meta["BV"]) + triton.cdiv(K, meta["BV"]), HV)
@@ -288,6 +305,21 @@ def make_bwd_launch(inp, T, H, variant="merged"):
                 T=T, H=H, HV=HV, K=K, V=V, BT=BT, BK1=BK, USE_BG=False,
             )
         return launch, (stage1, stage2), dhm
+
+    if IS_PPU:
+        # PPU merged bwd pre-process; BLOCK_SIZE is host-picked as in chunk_cp_bwd_dh_ppu
+        from fla.ops.cp.chunk_delta_h import pre_process_bwd_kernel_merged as ppu_merged
+        BS = 32 if K <= 64 else 64
+        ppu_grid = (triton.cdiv(V, BS) + triton.cdiv(K, BS), HV)
+
+        def launch():
+            ppu_merged[ppu_grid](
+                q=inp["q"], k=inp["k"], w=inp["w"], g=inp["g"], gk=None,
+                do=inp["do"], dhm=dhm, dv=inp["dv"], cu_seqlens=cu,
+                scale=inp["scale"], T=T, H=H, HV=HV, K=K, V=V,
+                BT=BT, BK1=BK, BLOCK_SIZE=BS, USE_BG=False,
+            )
+        return launch, ppu_merged, dhm
 
     # Mirror the production wrapper (chunk_cp_bwd_dh): BV is a hand-set constant,
     # USE_BG is passed explicitly (the bwd heuristics do not derive it).
