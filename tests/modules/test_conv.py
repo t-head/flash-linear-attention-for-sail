@@ -14,7 +14,7 @@ from einops import rearrange
 
 from fla import backends
 from fla.modules.convolution import ShortConvolution, causal_conv1d, causal_conv1d_update
-from fla.utils import IS_NVIDIA, IS_PPU, assert_close, device
+from fla.utils import IS_NVIDIA, assert_close, device
 
 try:
     from causal_conv1d import causal_conv1d_fn
@@ -670,7 +670,6 @@ def test_conv_non_contiguous_dy(B: int, T: int, D: int, W: int, activation: str 
 
 
 @pytest.mark.skipif(not IS_NVIDIA, reason='Gluon convolution requires NVIDIA')
-@pytest.mark.skipif(IS_PPU, reason='the PPU conv kernel rounds differently from gluon, which bf16 resolves above 1e-3')
 @pytest.mark.parametrize(
     ('dtype', 'weight_dtype'),
     [
@@ -728,6 +727,8 @@ def test_conv_backend_parity(
 
     monkeypatch.setenv('FLA_GLUON', '0')
     monkeypatch.setenv('FLA_CONV_GLUON', '0')
+    # parity is against the mainline kernel, not the PPU backend's rounding
+    monkeypatch.setattr('fla.utils.IS_PPU', False)
     ref, ref_ht = causal_conv1d(
         x=x,
         weight=weight,
