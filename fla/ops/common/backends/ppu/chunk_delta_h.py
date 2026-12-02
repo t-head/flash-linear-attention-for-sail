@@ -170,6 +170,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     # main recurrence
     for i_t in range(NT):
         i_t_int64 = i_t.to(tl.int64)
+        # aiu_load takes 32-bit offsets, while the varlen loop index is int64
+        t_aiu = (i_t * BT).to(tl.int32)
         o_t = i_t_int64 * BT + tl.arange(0, BT)
         m_t = o_t < T
         if STATE_V_FIRST:
@@ -213,7 +215,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         # aiu_load clamps rows only; its 64-wide column block walks the physical row
         # stride (HV*K here), so it is only safe when K tiles into exact 64-wide blocks.
         if USE_AIU and K % 64 == 0:
-            b_w = tl.aiu_load(w, (i_t * BT, 0), (BT, 64), (T, HV*K), DT_W, (1, 0))
+            b_w = tl.aiu_load(w, (t_aiu, 0), (BT, 64), (T, HV*K), DT_W, (1, 0))
         else:
             p_w = w + o_t[:, None] * (HV*K) + o_k1[None, :]
             b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
@@ -223,7 +225,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_v = tl.dot(b_w, b_h1.to(DT_W))
         if K > 64:
             if USE_AIU and K % 64 == 0:
-                b_w = tl.aiu_load(w, (i_t * BT, 64), (BT, 64), (T, HV*K), DT_W, (1, 0))
+                b_w = tl.aiu_load(w, (t_aiu, 64), (BT, 64), (T, HV*K), DT_W, (1, 0))
             else:
                 p_w = w + o_t[:, None] * (HV*K) + o_k2[None, :]
                 b_w = tl.load(p_w, mask=m_t[:, None] & m_k2[None, :], other=0.0)
@@ -233,7 +235,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 b_v = tl.dot(b_w, b_h2.to(DT_W), b_v)
         if K > 128:
             if USE_AIU and K % 64 == 0:
-                b_w = tl.aiu_load(w, (i_t * BT, 128), (BT, 64), (T, HV*K), DT_W, (1, 0))
+                b_w = tl.aiu_load(w, (t_aiu, 128), (BT, 64), (T, HV*K), DT_W, (1, 0))
             else:
                 p_w = w + o_t[:, None] * (HV*K) + o_k3[None, :]
                 b_w = tl.load(p_w, mask=m_t[:, None] & m_k3[None, :], other=0.0)
@@ -243,7 +245,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 b_v = tl.dot(b_w, b_h3.to(DT_W), b_v)
         if K > 192:
             if USE_AIU and K % 64 == 0:
-                b_w = tl.aiu_load(w, (i_t * BT, 192), (BT, 64), (T, HV*K), DT_W, (1, 0))
+                b_w = tl.aiu_load(w, (t_aiu, 192), (BT, 64), (T, HV*K), DT_W, (1, 0))
             else:
                 p_w = w + o_t[:, None] * (HV*K) + o_k4[None, :]
                 b_w = tl.load(p_w, mask=m_t[:, None] & m_k4[None, :], other=0.0)
@@ -300,7 +302,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         # Delay the b_v cast into each dot: the aiu path feeds DT_K-typed blocks straight
         # in, and per-dot casts avoid a full-tile conversion of an already-loaded value.
         if USE_AIU and K % 64 == 0:
-            b_k = tl.aiu_load(k, (0, i_t * BT), (64, BT), (H*K, T), DT_K, (0, 1))
+            b_k = tl.aiu_load(k, (0, t_aiu), (64, BT), (H*K, T), DT_K, (0, 1))
         else:
             p_k = k + o_k1[:, None] + o_t[None, :] * (H*K)
             b_k = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
@@ -310,7 +312,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_h1 = tl.dot(b_k, b_v.to(DT_K), b_h1)
         if K > 64:
             if USE_AIU and K % 64 == 0:
-                b_k = tl.aiu_load(k, (64, i_t * BT), (64, BT), (H*K, T), DT_K, (0, 1))
+                b_k = tl.aiu_load(k, (64, t_aiu), (64, BT), (H*K, T), DT_K, (0, 1))
             else:
                 p_k = k + o_k2[:, None] + o_t[None, :] * (H*K)
                 b_k = tl.load(p_k, mask=m_k2[:, None] & m_t[None, :], other=0.0)
@@ -320,7 +322,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 b_h2 = tl.dot(b_k, b_v.to(DT_K), b_h2)
         if K > 128:
             if USE_AIU and K % 64 == 0:
-                b_k = tl.aiu_load(k, (128, i_t * BT), (64, BT), (H*K, T), DT_K, (0, 1))
+                b_k = tl.aiu_load(k, (128, t_aiu), (64, BT), (H*K, T), DT_K, (0, 1))
             else:
                 p_k = k + o_k3[:, None] + o_t[None, :] * (H*K)
                 b_k = tl.load(p_k, mask=m_k3[:, None] & m_t[None, :], other=0.0)
@@ -330,7 +332,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 b_h3 = tl.dot(b_k, b_v.to(DT_K), b_h3)
         if K > 192:
             if USE_AIU and K % 64 == 0:
-                b_k = tl.aiu_load(k, (192, i_t * BT), (64, BT), (H*K, T), DT_K, (0, 1))
+                b_k = tl.aiu_load(k, (192, t_aiu), (64, BT), (H*K, T), DT_K, (0, 1))
             else:
                 p_k = k + o_k4[:, None] + o_t[None, :] * (H*K)
                 b_k = tl.load(p_k, mask=m_k4[:, None] & m_t[None, :], other=0.0)
@@ -545,6 +547,8 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 
     for i_t in range(NT - 1, -1, -1):
         i_t_int64 = i_t.to(tl.int64)
+        # aiu_load takes 32-bit offsets, while the varlen loop index is int64
+        t_aiu = (i_t * BT).to(tl.int32)
         o_t = i_t_int64 * BT + tl.arange(0, BT)
         m_t = o_t < T
         if STATE_V_FIRST:
@@ -594,7 +598,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         # aiu path only when K tiles exactly into BK-wide blocks -- otherwise the tail
         # block reaches into the next head (same reason as the fwd kernel above).
         if USE_AIU and K % BK == 0:
-            b_k = tl.aiu_load(k, (i_t * BT, 0), (BT, BK), (T, H*K), DT_K, (1, 0))
+            b_k = tl.aiu_load(k, (t_aiu, 0), (BT, BK), (T, H*K), DT_K, (1, 0))
         else:
             p_k = k + o_t[:, None] * (H*K) + o_k1[None, :]
             b_k = tl.load(p_k, mask=m_t[:, None] & m_k1[None, :], other=0.0)
@@ -608,7 +612,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 
         if K > BK:
             if USE_AIU and K % BK == 0:
-                b_k = tl.aiu_load(k, (i_t * BT, BK), (BT, BK), (T, H*K), DT_K, (1, 0))
+                b_k = tl.aiu_load(k, (t_aiu, BK), (BT, BK), (T, H*K), DT_K, (1, 0))
             else:
                 p_k = k + o_t[:, None] * (H*K) + o_k2[None, :]
                 b_k = tl.load(p_k, mask=m_t[:, None] & m_k2[None, :], other=0.0)
@@ -621,7 +625,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 
         if K > 2*BK:
             if USE_AIU and K % BK == 0:
-                b_k = tl.aiu_load(k, (i_t * BT, 2*BK), (BT, BK), (T, H*K), DT_K, (1, 0))
+                b_k = tl.aiu_load(k, (t_aiu, 2*BK), (BT, BK), (T, H*K), DT_K, (1, 0))
             else:
                 p_k = k + o_t[:, None] * (H*K) + o_k3[None, :]
                 b_k = tl.load(p_k, mask=m_t[:, None] & m_k3[None, :], other=0.0)
@@ -634,7 +638,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 
         if K > 3*BK:
             if USE_AIU and K % BK == 0:
-                b_k = tl.aiu_load(k, (i_t * BT, 3*BK), (BT, BK), (T, H*K), DT_K, (1, 0))
+                b_k = tl.aiu_load(k, (t_aiu, 3*BK), (BT, BK), (T, H*K), DT_K, (1, 0))
             else:
                 p_k = k + o_t[:, None] * (H*K) + o_k4[None, :]
                 b_k = tl.load(p_k, mask=m_t[:, None] & m_k4[None, :], other=0.0)
