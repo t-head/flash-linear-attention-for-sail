@@ -6,6 +6,7 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 from fla.backends import GluonBackend, TritonAscendBackend
+from fla.modules.causal_conv1d.backends.ppu import PPUConv1dBackend  # noqa: F401
 from fla.modules.causal_conv1d.ops import (
     CausalConv1dFunction,
     ShortConvolution,
