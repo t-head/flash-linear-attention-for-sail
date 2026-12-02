@@ -12,7 +12,7 @@ import triton.language as tl
 from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
-from fla.utils import autotune_cache_kwargs
+from fla.utils import IS_PPU, autotune_cache_kwargs
 
 
 @triton.heuristics({
@@ -22,9 +22,9 @@ from fla.utils import autotune_cache_kwargs
 @triton.autotune(
     configs=[
         triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
-        for BK in [32, 64, 128]
-        for num_warps in [2, 4, 8]
-        for num_stages in [2, 3, 4]
+        for BK in ([32, 64] if IS_PPU else [32, 64, 128])
+        for num_warps in ([4] if IS_PPU else [2, 4, 8])
+        for num_stages in ([3, 4, 5] if IS_PPU else [2, 3, 4])
     ],
     key=['H', 'HV', 'K', 'BT', 'IS_VARLEN'],
     **autotune_cache_kwargs,
