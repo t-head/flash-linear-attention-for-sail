@@ -17,9 +17,8 @@ import torch
 import torch.nn.functional as F
 import triton
 
-from fla.ops.common import chunk_o
+from fla.ops.common.backends.ppu.chunk_delta_h import _prune_dhu_configs
 from fla.ops.common.chunk_delta_h import (
-    _prune_dhu_configs,
     chunk_gated_delta_rule_bwd_dhu,
     chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64,
     chunk_gated_delta_rule_fwd_h,
@@ -31,7 +30,7 @@ from fla.ops.gated_delta_rule.gate import gdn_gate_bwd, gdn_gate_chunk_cumsum, g
 from fla.ops.gated_delta_rule.naive import naive_recurrent_gated_delta_rule
 from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fwd
 from fla.ops.utils.constant import RCP_LN2
-from fla.ops.utils.group_reduce import group_heads_sum_kernel, sum_group_heads
+from fla.ops.utils.ppu import group_heads_sum_kernel, sum_group_heads
 from fla.utils import IS_NVIDIA_BLACKWELL, IS_PPU, assert_close, device
 
 
@@ -247,7 +246,11 @@ def test_recompute_w_u_fwd_each_config(
     else:
         w_ref, u_ref = recompute_w_u_fwd_ref(k, v, beta, A, g)
 
-    tuner = wy_fast.recompute_w_u_fwd_kernel.fn
+    if IS_PPU:
+        from fla.ops.gated_delta_rule.backends.ppu import wy_fast as ppu_wy_fast
+        tuner = ppu_wy_fast.recompute_w_u_fwd_kernel.fn
+    else:
+        tuner = wy_fast.recompute_w_u_fwd_kernel.fn
     # checked one by one: autotune must not be trusted to land on a safe config by luck
     configs = tuner.configs if IS_PPU else [None]
     for config in configs:
@@ -939,34 +942,43 @@ def test_chunk_o_deterministic(kernel: str, monkeypatch):
         tuner.cache.clear()
 
 
-def test_chunk_bwd_dv_local_config_guard(monkeypatch):
-    """PPU pins a single launch config with wrapper-side tiling; other platforms keep the BK/BV search space."""
-    monkeypatch.setattr(chunk_o, 'IS_PPU', False)
-    options = chunk_o._dv_local_autotune_kwargs()
-    assert [(c.kwargs['BK'], c.kwargs['BV'], c.num_warps, c.num_stages) for c in options['configs']] == [
-        (BK, BV, 4, 3) for BK in (32, 64, 128) for BV in (32, 64, 128)
-    ]
-    assert options['key'] == ['H', 'HV', 'K', 'V', 'BT', 'USE_G']
-    assert chunk_o._dv_local_tile_kwargs(128, 128) == {}
+def test_chunk_bwd_dv_local_config_guard():
+    """PPU pins a single launch config with wrapper-side tiling; the mainline kernel keeps the upstream sweep."""
+    from fla.ops.common import chunk_o
+    from fla.ops.common.backends.ppu import chunk_o as ppu_chunk_o
 
-    monkeypatch.setattr(chunk_o, 'IS_PPU', True)
-    options = chunk_o._dv_local_autotune_kwargs()
+    # mainline: BK/BV stay host-side as upstream, the autotuner only sweeps warps/stages
+    tuner = chunk_o.chunk_bwd_kernel_dv_local
+    while not hasattr(tuner, 'configs'):
+        tuner = tuner.fn
+    assert all(c.kwargs == {} for c in tuner.configs)
+    assert 'BK' in tuner.keys and 'BV' in tuner.keys
+
+    options = ppu_chunk_o._dv_local_autotune_kwargs()
     assert len(options['configs']) == 1
     assert options['configs'][0].kwargs == {}
     assert (options['configs'][0].num_warps, options['configs'][0].num_stages) == (2, 3)
     assert options['key'] == ['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'USE_G']
     # one K tile and two V tiles; a small head collapses into a single 16-wide tile
-    assert chunk_o._dv_local_tile_kwargs(128, 128) == {'BK': 128, 'BV': 64}
-    assert chunk_o._dv_local_tile_kwargs(64, 64) == {'BK': 64, 'BV': 32}
-    assert chunk_o._dv_local_tile_kwargs(8, 17) == {'BK': 16, 'BV': 16}
-    assert chunk_o._dv_local_tile_kwargs(256, 256) == {'BK': 128, 'BV': 64}
+    assert ppu_chunk_o._dv_local_tile_kwargs(128, 128) == {'BK': 128, 'BV': 64}
+    assert ppu_chunk_o._dv_local_tile_kwargs(64, 64) == {'BK': 64, 'BV': 32}
+    assert ppu_chunk_o._dv_local_tile_kwargs(8, 17) == {'BK': 16, 'BV': 16}
+    assert ppu_chunk_o._dv_local_tile_kwargs(256, 256) == {'BK': 128, 'BV': 64}
 
 
 @pytest.mark.parametrize('ppu', [False, True])
 @pytest.mark.parametrize(('K', 'V'), [(8, 17), (32, 64), (128, 128), (256, 256)])
 def test_chunk_bwd_dv_local_tile_launch(ppu, K, V, monkeypatch):
-    """Only mocks the platform selection and the launch kwargs, not a numeric run on real hardware."""
-    monkeypatch.setattr(chunk_o, 'IS_PPU', ppu)
+    """Only mocks the backend selection and the launch kwargs, not a numeric run on real hardware."""
+    if ppu:
+        from fla.ops.common.backends.ppu import chunk_o as target
+        host = target.chunk_bwd_dv_local_ppu
+    else:
+        from fla.ops.common import chunk_o as target
+        from fla.ops.common.backends.ppu import PPUCommonBackend
+        # force the dispatch fall-through so the mainline launch is measured on any board
+        monkeypatch.setattr(PPUCommonBackend, 'is_available', classmethod(lambda cls: False))
+        host = target.chunk_bwd_dv_local
     launches = []
 
     class CaptureKernel:
@@ -974,19 +986,29 @@ def test_chunk_bwd_dv_local_tile_launch(ppu, K, V, monkeypatch):
             assert grid == (2, 1)
             return lambda **kwargs: launches.append(kwargs)
 
-    monkeypatch.setattr(chunk_o, 'chunk_bwd_kernel_dv_local', CaptureKernel())
+    monkeypatch.setattr(target, 'chunk_bwd_kernel_dv_local', CaptureKernel())
     q = torch.zeros(1, 128, 1, K, dtype=torch.bfloat16, device=device)
     k = torch.zeros(1, 128, 1, K, dtype=torch.bfloat16, device=device)
     do = torch.zeros(1, 128, 1, V, dtype=torch.bfloat16, device=device)
-    chunk_o.chunk_bwd_dv_local(q=q, k=k, do=do, scale=K ** -0.5, chunk_size=64)
+    host(q=q, k=k, do=do, scale=K ** -0.5, chunk_size=64)
 
     assert len(launches) == 1
     if ppu:
         assert launches[0]['BK'] == min(max(1 << (K - 1).bit_length(), 16), 128)
         assert launches[0]['BV'] == min(max((1 << (V - 1).bit_length()) // 2, 16), 64)
     else:
-        assert 'BK' not in launches[0]
-        assert 'BV' not in launches[0]
+        # upstream tiling: full next-power-of-2 blocks capped by the device's shared memory
+        from fla.utils import check_shared_mem
+        if check_shared_mem('hopper', k.device.index):
+            const_tiling = 128
+        elif check_shared_mem('ampere', k.device.index):
+            const_tiling = 128  # q/k/do are all 16-bit here
+        elif check_shared_mem('ada', k.device.index):
+            const_tiling = 64
+        else:
+            const_tiling = 32
+        assert launches[0]['BK'] == min(max(1 << (K - 1).bit_length(), 16), const_tiling)
+        assert launches[0]['BV'] == min(max(1 << (V - 1).bit_length(), 16), const_tiling)
 
 
 def chunk_bwd_dqkwg_ref(
@@ -1302,38 +1324,38 @@ def prepare_wy_repr_bwd_ref(
     return dk.to(k.dtype), dv.to(v.dtype), db
 
 
-@pytest.mark.parametrize('blackwell', [False, True])
 @pytest.mark.parametrize('K', [32, 192, 193, 256])
-def test_prepare_wy_repr_bwd_config_guard(blackwell, K, monkeypatch):
-    monkeypatch.setattr(wy_fast, 'IS_NVIDIA_BLACKWELL', blackwell)
-    options = wy_fast._wy_bwd_autotune_kwargs()
+def test_prepare_wy_repr_bwd_config_guard(K):
+    """PPU sweeps the WY bwd tiles in the autotuner and drops the small BK tiles once K > 192."""
+    from fla.ops.gated_delta_rule.backends.ppu import wy_fast as ppu_wy_fast
+
+    options = ppu_wy_fast._wy_bwd_autotune_kwargs()
     configs = options['configs']
-    if blackwell:
-        assert len(configs) == 1
-        assert configs[0].kwargs == {}
-        assert (configs[0].num_warps, configs[0].num_stages) == (2, 4)
-        assert options['key'] == ['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN']
-        assert 'prune_configs_by' not in options
-    else:
-        expected = [
-            (32, 32, 2, 2), (32, 32, 2, 4), (16, 32, 4, 3), (16, 32, 4, 4),
-            (64, 32, 4, 2), (64, 32, 4, 3), (128, 32, 8, 2), (128, 32, 8, 3),
-        ]
-        assert [(c.kwargs['BK'], c.kwargs['BV'], c.num_warps, c.num_stages) for c in configs] == expected
-        assert options['key'] == ['H', 'HV', 'K', 'V', 'BT', 'IS_VARLEN']
-        prune = options['prune_configs_by']['early_config_prune']
-        assert prune is wy_fast._prune_wy_bwd_configs
-        kept = prune(configs, {}, K=K)
-        assert kept == (configs[4:] if K > 192 else configs)
+    expected = [
+        (32, 32, 2, 2), (32, 32, 2, 4), (16, 32, 4, 3), (16, 32, 4, 4),
+        (64, 32, 4, 2), (64, 32, 4, 3), (128, 32, 8, 2), (128, 32, 8, 3),
+    ]
+    assert [(c.kwargs['BK'], c.kwargs['BV'], c.num_warps, c.num_stages) for c in configs] == expected
+    assert options['key'] == ['H', 'HV', 'K', 'V', 'BT', 'IS_VARLEN']
+    prune = options['prune_configs_by']['early_config_prune']
+    assert prune is ppu_wy_fast._prune_wy_bwd_configs
+    kept = prune(configs, {}, K=K)
+    assert kept == (configs[4:] if K > 192 else configs)
 
 
-@pytest.mark.parametrize('blackwell', [False, True])
-@pytest.mark.parametrize('shared_mem', [False, True])
+@pytest.mark.parametrize('ppu', [False, True])
 @pytest.mark.parametrize(('K', 'V'), [(8, 17), (32, 64), (192, 128), (193, 128), (256, 256)])
-def test_prepare_wy_repr_bwd_tile_launch(blackwell, shared_mem, K, V, monkeypatch):
-    """Only mocks the platform selection and the launch kwargs, not a numeric run on real Blackwell hardware."""
-    monkeypatch.setattr(wy_fast, 'IS_NVIDIA_BLACKWELL', blackwell)
-    monkeypatch.setattr(wy_fast, 'check_shared_mem', lambda: shared_mem)
+def test_prepare_wy_repr_bwd_tile_launch(ppu, K, V, monkeypatch):
+    """Only mocks the backend selection and the launch kwargs, not a numeric run on real hardware."""
+    if ppu:
+        from fla.ops.gated_delta_rule.backends.ppu import wy_fast as target
+        host = target.prepare_wy_repr_bwd_ppu
+    else:
+        from fla.ops.gated_delta_rule import wy_fast as target
+        from fla.ops.gated_delta_rule.backends.ppu import PPUGDNBackend
+        # force the dispatch fall-through so the mainline launch is measured on any board
+        monkeypatch.setattr(PPUGDNBackend, 'is_available', classmethod(lambda cls: False))
+        host = target.prepare_wy_repr_bwd
     launches = []
 
     class CaptureKernel:
@@ -1341,22 +1363,22 @@ def test_prepare_wy_repr_bwd_tile_launch(blackwell, shared_mem, K, V, monkeypatc
             assert grid == (1, 1)
             return lambda **kwargs: launches.append(kwargs)
 
-    monkeypatch.setattr(wy_fast, 'prepare_wy_repr_bwd_kernel', CaptureKernel())
+    monkeypatch.setattr(target, 'prepare_wy_repr_bwd_kernel', CaptureKernel())
     k = torch.zeros(1, 64, 1, K, dtype=torch.bfloat16, device=device)
     v = torch.zeros(1, 64, 1, V, dtype=torch.bfloat16, device=device)
     beta = torch.ones(1, 64, 1, dtype=torch.bfloat16, device=device)
     A = torch.zeros(1, 64, 1, 64, dtype=torch.bfloat16, device=device)
-    wy_fast.prepare_wy_repr_bwd(k=k, v=v, beta=beta, A=A, dw=k, du=v)
+    host(k=k, v=v, beta=beta, A=A, dw=k, du=v)
     assert len(launches) == 1
-    if blackwell:
-        limit = 64 if shared_mem else 32
-        expected_bk = min(max(1 << (K - 1).bit_length(), 16), limit)
-        expected_bv = min(max(1 << (V - 1).bit_length(), 16), limit)
-        assert launches[0]['BK'] == expected_bk
-        assert launches[0]['BV'] == expected_bv
-    else:
+    if ppu:
+        # the tiles come from the autotuner, so the host passes no BK/BV
         assert 'BK' not in launches[0]
         assert 'BV' not in launches[0]
+    else:
+        from fla.utils import check_shared_mem
+        limit = 64 if check_shared_mem() else 32
+        assert launches[0]['BK'] == min(max(1 << (K - 1).bit_length(), 16), limit)
+        assert launches[0]['BV'] == min(max(1 << (V - 1).bit_length(), 16), limit)
 
 
 @pytest.mark.parametrize(
@@ -1690,6 +1712,8 @@ def chunk_gated_delta_rule_bwd_dhu_ref(
 @pytest.mark.parametrize('K', [32, 128, 129, 160, 192, 193, 256])
 @pytest.mark.parametrize('keyword_launch', [False, True])
 def test_chunk_gated_delta_rule_bwd_dhu_prune_configs(K, keyword_launch):
+    # the BK-tuned kernel lives in the PPU backend; the mainline keeps the upstream one
+    from fla.ops.common.backends.ppu.chunk_delta_h import chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64
     configs = chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64.fn.configs
     if keyword_launch:
         kept = _prune_dhu_configs(configs, {}, K=K)
@@ -1748,7 +1772,12 @@ def test_chunk_gated_delta_rule_bwd_dhu(
     dh_ref, dh0_ref, dv2_ref = chunk_gated_delta_rule_bwd_dhu_ref(
         q, k, w, u, g, h0, do, dht, dv_local, scale, BT,
     )
-    tuner = chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64.fn
+    # on PPU the dispatched host launches the backend kernel, so pin its configs there
+    if IS_PPU:
+        from fla.ops.common.backends.ppu.chunk_delta_h import chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64 as dhu_kernel
+    else:
+        dhu_kernel = chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64
+    tuner = dhu_kernel.fn
     # checked one by one: autotune must not be trusted to land on a safe config by luck
     configs = _prune_dhu_configs(tuner.configs, {}, K=D) if IS_PPU and D in (160, 192) else [None]
     for config in configs:
