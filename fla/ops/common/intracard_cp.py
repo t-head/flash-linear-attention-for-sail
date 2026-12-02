@@ -22,13 +22,13 @@ from typing import NamedTuple
 import torch
 import triton
 
-from fla.ops.common.chunk_delta_h import _aiu_enabled_for, chunk_gated_delta_rule_fwd_kernel_h_blockdim64
-from fla.ops.cp.chunk_delta_h import chunk_cp_fwd_h_ppu
+from fla.backends import dispatch
+from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
 from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h
 from fla.ops.cp.chunk_merge import chunk_cp_fwd_bwd_kernel_merge
 from fla.ops.cp.context import _check_cp_device, _validate_cp_kwargs
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_offsets
-from fla.utils import IS_PPU, get_multiprocessor_count
+from fla.utils import get_multiprocessor_count
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +72,8 @@ _intracard_cache: OrderedDict[tuple, _CacheEntry] = OrderedDict()
 _INTRACARD_CACHE_MAXSIZE = 32
 
 
+# Fork-additive PPU dispatch point, pending an upstream RFC.
+@dispatch('common')
 def _raw_chunk_gated_delta_rule_fwd_h(
     k: torch.Tensor,
     w: torch.Tensor,
@@ -126,7 +128,6 @@ def _raw_chunk_gated_delta_rule_fwd_h(
         V=V,
         BT=BT,
         STATE_V_FIRST=state_v_first,
-        USE_AIU=_aiu_enabled_for(k, w),
     )
     return h, v_new, final_state
 
@@ -225,6 +226,8 @@ def prepare_subseq_cu_seqlens(
     return boundaries, split_info, total_subseqs
 
 
+# Fork-additive PPU dispatch point, pending an upstream RFC.
+@dispatch('common')
 def intracard_pre_scan(
     k: torch.Tensor,
     w: torch.Tensor,
@@ -241,32 +244,17 @@ def intracard_pre_scan(
     K = k.shape[-1]
     HV, V = u.shape[2:]
     hm = k.new_empty(num_subseqs, HV, K, V + K, dtype=torch.float32)
-    if IS_PPU:
-        # PPU merged pre-scan with its measured BLOCK_SIZE/num_warps autotune space;
-        # the grid derives from the selected config instead of a fixed block size
-        chunk_cp_fwd_h_ppu(
-            k=k,
-            w=w,
-            u=u,
-            hm=hm,
-            g=g,
-            gk=gk,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            multi_seqs=True,
-        )
-    else:
-        chunk_cp_fwd_h(
-            k=k,
-            w=w,
-            u=u,
-            hm=hm,
-            g=g,
-            gk=gk,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            multi_seqs=True,
-        )
+    chunk_cp_fwd_h(
+        k=k,
+        w=w,
+        u=u,
+        hm=hm,
+        g=g,
+        gk=gk,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
+        multi_seqs=True,
+    )
     return hm
 
 
