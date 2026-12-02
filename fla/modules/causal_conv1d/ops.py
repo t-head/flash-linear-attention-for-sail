@@ -31,12 +31,21 @@ NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if IS_AMD else [4, 8, 16, 32]
 STATIC_WARPS = 32 if not IS_AMD else 16
 
 
+@triton.jit
+def _fast_sigmoid(x):
+    # identical to tl.sigmoid; exp2 takes a faster instruction path
+    return 1.0 / (1.0 + tl.math.exp2(x * -1.4426950408889634))
+
+
 @triton.heuristics({
     'HAS_WEIGHT': lambda args: args['weight'] is not None,
     'HAS_BIAS': lambda args: args['bias'] is not None,
     'HAS_RESIDUAL': lambda args: args['residual'] is not None,
     'USE_INITIAL_STATE': lambda args: args['initial_state'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'PREMULT': lambda args: args['dy'] is not None,
+    'EMIT_DW': lambda args: args['dw'] is not None,
+    'EMIT_DB': lambda args: args['db'] is not None,
 })
 @fla_cache_autotune(
     configs=[
@@ -57,17 +66,27 @@ def causal_conv1d_fwd_kernel(
     cu_seqlens,
     initial_state,
     chunk_indices,
+    dy,
+    dy_eff,
+    dw,
+    db,
     B,
     T,
     stride_x_n,
     stride_x_t,
     stride_x_d,
+    stride_dy_n,
+    stride_dy_t,
+    stride_dy_d,
     D: tl.constexpr,
     W: tl.constexpr,
     BT: tl.constexpr,
     BW: tl.constexpr,
     BD: tl.constexpr,
     ACTIVATION: tl.constexpr,
+    PREMULT: tl.constexpr,
+    EMIT_DW: tl.constexpr,
+    EMIT_DB: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
@@ -77,11 +96,13 @@ def causal_conv1d_fwd_kernel(
     i_d, i_t, i_b = tl.program_id(0), tl.program_id(1), tl.program_id(2)
 
     if IS_VARLEN:
+        i_tg = i_t
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
         p_x = x + bos * stride_x_t
     else:
+        i_tg = i_b * tl.num_programs(1) + i_t
         i_n = i_b
         bos, eos = (i_b * T).to(tl.int64), (i_b * T + T).to(tl.int64)
         p_x = x + tl.cast(i_b, tl.int64) * stride_x_n
@@ -135,20 +156,61 @@ def causal_conv1d_fwd_kernel(
     if HAS_BIAS:
         b_y += tl.load(bias + o_d, mask=m_d).to(tl.float32)
 
-    if ACTIVATION == 'swish' or ACTIVATION == 'silu':
-        b_y = b_y * tl.sigmoid(b_y)
+    if PREMULT:
+        # fused bwd pre-multiply: emit dy_eff = dy * silu'(y) from the
+        # recomputed raw y, so the bwd kernel runs activation-free and
+        # y is never materialized
+        if IS_VARLEN:
+            p_dy = dy + bos * stride_dy_t
+            p_dy_eff = dy_eff + bos * stride_dy_t
+        else:
+            p_dy = dy + tl.cast(i_b, tl.int64) * stride_dy_n
+            p_dy_eff = dy_eff + tl.cast(i_b, tl.int64) * stride_dy_n
+        b_dy = tl.load(p_dy + o_t[:, None] * stride_dy_t + o_d[None, :] * stride_dy_d,
+                       mask=m_y, other=0.0).to(tl.float32)
+        # round y to storage precision to match the materialized-y path
+        b_y = tl.cast(b_y, dtype=dy_eff.dtype.element_ty, fp_downcast_rounding='rtne').to(tl.float32)
+        # rows past T recompute the convolution from the tail of the sequence and that
+        # value can overflow the storage dtype; their dy is already 0, but inf * 0 keeps
+        # turning the product into NaN inside the dw reduction below
+        b_y = tl.where(m_y, b_y, 0.0)
+        b_ys = _fast_sigmoid(b_y)
+        b_ye = b_dy * b_ys * (1 + b_y * (1 - b_ys))
+        if EMIT_DB:
+            # db is a plain sum over t, so take it from this fp32 product while
+            # it is still here instead of re-reading the rounded dy_eff
+            tl.store(db + i_tg * D + o_d, tl.sum(b_ye, 0), mask=m_d)
+        # round so the dw accumulation below sees the exact value the main
+        # kernel would load back
+        b_ye = tl.cast(b_ye, dtype=dy_eff.dtype.element_ty, fp_downcast_rounding='rtne')
+        if EMIT_DW:
+            # dw[:, W-1-i_w] = sum_s dy_eff[s] * x[s - i_w]: the shifted x
+            # views were just streamed by the b_y accumulation, so re-reads
+            # hit L2; kept before the dy_eff store to keep x hot in cache
+            b_ye32 = b_ye.to(tl.float32)
+            for i_w in tl.static_range(0, W):
+                o_xi = o_t - i_w
+                b_xi = tl.load(p_x + o_xi[:, None] * stride_x_t + o_d[None, :] * stride_x_d,
+                               mask=((o_xi >= 0) & (o_xi < T))[:, None] & m_d[None, :], other=0.0).to(tl.float32)
+                b_dw = tl.sum(b_ye32 * b_xi, 0)
+                tl.store(dw + i_tg * D*W + o_d * W + W - i_w - 1, b_dw.to(dw.dtype.element_ty), mask=m_d)
+        tl.store(p_dy_eff + o_t[:, None] * stride_dy_t + o_d[None, :] * stride_dy_d, b_ye, mask=m_y)
+    else:
+        if ACTIVATION == 'swish' or ACTIVATION == 'silu':
+            b_y = b_y * _fast_sigmoid(b_y)
 
-    if HAS_RESIDUAL:
-        p_residual = residual + bos * D + o_t[:, None] * D + o_d[None, :]
-        b_residual = tl.load(p_residual, mask=m_y, other=0.0)
-        b_y += b_residual
+        if HAS_RESIDUAL:
+            p_residual = residual + bos * D + o_t[:, None] * D + o_d[None, :]
+            b_residual = tl.load(p_residual, mask=m_y, other=0.0)
+            b_y += b_residual
 
-    p_y = y + bos * D + o_t[:, None] * D + o_d[None, :]
-    tl.store(p_y, tl.cast(b_y, dtype=p_y.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_y)
+        p_y = y + bos * D + o_t[:, None] * D + o_d[None, :]
+        tl.store(p_y, tl.cast(b_y, dtype=p_y.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_y)
 
 
 @triton.heuristics({
-    'HAS_WEIGHT': lambda args: args['dw'] is not None,
+    'HAS_WEIGHT': lambda args: args['weight'] is not None,
+    'EMIT_DW': lambda args: args['dw'] is not None,
     'HAS_BIAS': lambda args: args['db'] is not None,
     'USE_INITIAL_STATE': lambda args: args['initial_state'] is not None,
     'USE_FINAL_STATE': lambda args: args['dht'] is not None,
@@ -194,6 +256,7 @@ def causal_conv1d_bwd_kernel(
     BD: tl.constexpr,
     ACTIVATION: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
+    EMIT_DW: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
     USE_FINAL_STATE: tl.constexpr,
@@ -224,9 +287,11 @@ def causal_conv1d_bwd_kernel(
     m_w = o_w >= 0
     m_x = (o_t < T)[:, None] & m_d[None, :]
 
-    if HAS_WEIGHT:
+    if EMIT_DW:
+        # x feeds the dw reduction only; dropping it from the dx-only variant frees registers
         p_x = p_x + o_t[:, None] * stride_x_t + o_d[None, :] * stride_x_d
         b_x = tl.load(p_x, mask=m_x, other=0.0)
+    if HAS_WEIGHT:
         # [BD, BW]
         b_w = tl.load(weight + o_d[:, None] * W + o_w, mask=m_d[:, None] & m_w, other=0)
 
@@ -243,12 +308,13 @@ def causal_conv1d_bwd_kernel(
             if ACTIVATION == 'swish' or ACTIVATION == 'silu':
                 p_y = y + bos * D + o_dy[:, None] * D + o_d[None, :]
                 b_y = tl.load(p_y, mask=((o_dy < T)[:, None] & m_d[None, :]), other=0.0).to(tl.float32)
-                b_ys = tl.sigmoid(b_y)
+                b_ys = _fast_sigmoid(b_y)
                 b_dy = b_dy * b_ys * (1 + b_y * (1 - b_ys))
             b_wdy = b_dy
             if HAS_WEIGHT:
                 # [BT, BD]
                 b_wdy = b_wdy * tl.sum(b_w * (o_w == (W - i_w - 1)), 1)
+            if EMIT_DW:
                 # [BD]
                 b_dw = tl.sum(b_dy * b_x, 0)
                 tl.store(dw + i_tg * D*W + o_d * W + W - i_w - 1, b_dw.to(dw.dtype.element_ty), mask=m_d)
@@ -265,12 +331,13 @@ def causal_conv1d_bwd_kernel(
             if ACTIVATION == 'swish' or ACTIVATION == 'silu':
                 p_y = y + bos * D + o_dy[:, None] * D + o_d[None, :]
                 b_y = tl.load(p_y, mask=((o_dy < T)[:, None] & m_d[None, :]), other=0.0).to(tl.float32)
-                b_ys = tl.sigmoid(b_y)
+                b_ys = _fast_sigmoid(b_y)
                 b_dy = b_dy * b_ys * (1 + b_y * (1 - b_ys))
             b_wdy = b_dy
             if HAS_WEIGHT:
                 # [BT, BD]
                 b_wdy = b_wdy * tl.sum(b_w * (o_w == (W - i_w - 1)), 1)
+            if EMIT_DW:
                 # [BD]
                 b_dw = tl.sum(b_dy * b_x, 0)
                 tl.store(dw + i_tg * D*W + o_d * W + W - i_w - 1, b_dw.to(dw.dtype.element_ty), mask=m_d)
@@ -286,9 +353,9 @@ def causal_conv1d_bwd_kernel(
             if ACTIVATION == 'swish' or ACTIVATION == 'silu':
                 p_y = y + bos * D + o_dy[:, None] * D + o_d[None, :]
                 b_y_shift = tl.load(p_y, mask=((o_dy < T)[:, None] & m_d[None, :]), other=0.0).to(tl.float32)
-                b_ys = tl.sigmoid(b_y_shift)
+                b_ys = _fast_sigmoid(b_y_shift)
                 b_dy_shift = b_dy_shift * b_ys * (1 + b_y_shift * (1 - b_ys))
-            if HAS_WEIGHT:
+            if EMIT_DW:
                 b_dw = tl.sum(b_dy_shift * b_x, 0)
                 if USE_INITIAL_STATE:
                     mask_head_rows = (o_t < i_w) & (o_t < T)
@@ -304,7 +371,7 @@ def causal_conv1d_bwd_kernel(
                             mask=mask_head_rows[:, None] & m_d[None, :],
                             other=0.0,
                         ).to(tl.float32)
-                        b_ys_head = tl.sigmoid(b_y_head)
+                        b_ys_head = _fast_sigmoid(b_y_head)
                         b_dy_head = b_dy_head * b_ys_head * (1 + b_y_head * (1 - b_ys_head))
                     o_c = W - i_w + o_t
                     # index 0 is padding 0
@@ -417,7 +484,7 @@ def causal_conv1d_update_kernel(
         b_y += tl.load(bias + o_d, mask=m_d)
 
     if ACTIVATION == 'swish' or ACTIVATION == 'silu':
-        b_y = b_y * tl.sigmoid(b_y)
+        b_y = b_y * _fast_sigmoid(b_y)
 
     if HAS_RESIDUAL:
         b_y += tl.load(residual + i_n * D + o_d, mask=m_d, other=0)
@@ -510,7 +577,7 @@ def compute_dh0_kernel(
                     else:
                         p_y = y + tl.cast(i_n, tl.int64) * T * D + t * D + o_d
                     b_y = tl.load(p_y, mask=m_t, other=0).to(tl.float32)
-                    b_ys = tl.sigmoid(b_y)
+                    b_ys = _fast_sigmoid(b_y)
                     b_dy = b_dy * b_ys * (1 + b_y * (1 - b_ys))
 
                 b_w_col = tl.load(weight + o_d * W + w_idx, mask=m_d, other=0).to(tl.float32)
@@ -645,11 +712,18 @@ def causal_conv1d_fwd(
         cu_seqlens=cu_seqlens,
         initial_state=initial_state,
         chunk_indices=chunk_indices,
+        dy=None,
+        dy_eff=None,
+        dw=None,
+        db=None,
         B=B,
         T=T,
         stride_x_n=stride_x_n,
         stride_x_t=stride_x_t,
         stride_x_d=stride_x_d,
+        stride_dy_n=0,
+        stride_dy_t=0,
+        stride_dy_d=0,
         D=D,
         W=W,
         BT=BT,
@@ -660,6 +734,72 @@ def causal_conv1d_fwd(
     if output_final_state:
         final_state = causal_conv1d_update_states(x=x, state_len=W, initial_state=initial_state, cu_seqlens=cu_seqlens)
     return y.view(shape), final_state
+
+
+@dispatch
+@input_guard(no_guard_contiguous=["x"])
+def causal_conv1d_fwd_premul(
+    x: torch.Tensor,
+    dy: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    initial_state: torch.Tensor | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+    cu_seqlens_cpu: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    dw: torch.Tensor | None = None,
+    db: torch.Tensor | None = None,
+    chunk_size: int = 64,
+) -> torch.Tensor:
+    """Fused backward helper: returns dy * silu'(y) in one kernel pass,
+    recomputing the raw conv output without materializing y."""
+    BT = chunk_size
+    shape = dy.shape
+    if x.shape[-1] != weight.shape[0]:
+        x = rearrange(x, 'b t ... -> b t (...)')
+        dy = rearrange(dy, 'b t ... -> b t (...)')
+    B, T, D = x.shape[0], x.shape[1], weight.shape[0]
+    W = weight.shape[1]
+    stride_x_n, stride_x_t, stride_x_d = x.stride()
+    stride_dy_n, stride_dy_t, stride_dy_d = dy.stride()
+
+    BW = triton.next_power_of_2(W)
+    if cu_seqlens is not None and chunk_indices is None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, BT, cu_seqlens_cpu=cu_seqlens_cpu)
+    NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
+
+    dy_eff = torch.empty_like(dy)
+
+    def grid(meta) -> tuple[int, ...]:
+        return (triton.cdiv(D, meta['BD']), NT, B)
+    causal_conv1d_fwd_kernel[grid](
+        x=x,
+        y=None,
+        weight=weight,
+        bias=bias,
+        residual=None,
+        cu_seqlens=cu_seqlens,
+        initial_state=initial_state,
+        chunk_indices=chunk_indices,
+        dy=dy,
+        dy_eff=dy_eff,
+        dw=dw,
+        db=db,
+        B=B,
+        T=T,
+        D=D,
+        W=W,
+        BT=BT,
+        BW=BW,
+        stride_x_n=stride_x_n,
+        stride_x_t=stride_x_t,
+        stride_x_d=stride_x_d,
+        stride_dy_n=stride_dy_n,
+        stride_dy_t=stride_dy_t,
+        stride_dy_d=stride_dy_d,
+        ACTIVATION=None,
+    )
+    return dy_eff.view(shape)
 
 
 @dispatch
@@ -733,30 +873,21 @@ def causal_conv1d_bwd(
     W = weight.shape[1] if weight is not None else None
 
     stride_x_n, stride_x_t, stride_x_d = x.stride()
-    stride_dy_n, stride_dy_t, stride_dy_d = dy.stride()
 
     BW = triton.next_power_of_2(W)
     if cu_seqlens is not None and chunk_indices is None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT, cu_seqlens_cpu=cu_seqlens_cpu)
     NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
 
-    y = None
-    if activation is not None:
-        y, _ = causal_conv1d_fwd(
-            x=x,
-            weight=weight,
-            bias=bias,
-            residual=None,
-            initial_state=initial_state,
-            output_final_state=False,
-            activation=None,
-            cu_seqlens=cu_seqlens,
-            cu_seqlens_cpu=cu_seqlens_cpu,
-            chunk_indices=chunk_indices,
-        )
     dx = torch.empty_like(x)
-    dw = weight.new_empty(B*NT, *weight.shape, dtype=torch.float) if weight is not None else None
-    db = bias.new_empty(B*NT, *bias.shape, dtype=torch.float) if bias is not None else None
+    # dw rides the fused premul kernel when possible (L2-hit x re-reads, zero
+    # extra DRAM); the main bwd kernel keeps it only for initial_state or
+    # activation=None cases
+    dw_ws = weight.new_empty(B*NT, *weight.shape, dtype=torch.float) if weight is not None else None
+    dw_main = dw_ws
+    dw_premul = None
+    db_ws = bias.new_empty(B*NT, *bias.shape, dtype=torch.float) if bias is not None else None
+    db_main = db_ws
     dr = dy if residual is not None else None
 
     stride_dx_n, stride_dx_t, stride_dx_d = dx.stride()
@@ -764,16 +895,44 @@ def causal_conv1d_bwd(
     def grid(meta) -> tuple[int, ...]:
 
         return (triton.cdiv(D, meta['BD']), NT, B)
+    if activation is not None:
+        # fused recompute + pre-multiply; y is never materialized
+        if initial_state is None:
+            dw_main = None
+            dw_premul = dw_ws
+        # db rides the same pass as well: it is a plain sum over t, so the
+        # premul kernel takes it from its fp32 product instead of the bwd
+        # kernel re-reading the rounded dy_eff
+        db_main = None
+        dy_input = causal_conv1d_fwd_premul(
+            x=x,
+            dy=dy,
+            weight=weight,
+            bias=bias,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            chunk_indices=chunk_indices,
+            dw=dw_premul,
+            db=db_ws,
+            chunk_size=BT,
+        )
+    else:
+        dy_input = dy
+    # dy_input may be replaced by the (contiguous) premul output above, so the
+    # strides fed to the bwd kernel must be derived from dy_input, not the
+    # original dy (which can be a non-contiguous view)
+    stride_dy_n, stride_dy_t, stride_dy_d = dy_input.stride()
     causal_conv1d_bwd_kernel[grid](
         x=x,
-        y=y,
+        y=None,
         weight=weight,
         initial_state=initial_state,
         dht=dht,
-        dy=dy,
+        dy=dy_input,
         dx=dx,
-        dw=dw,
-        db=db,
+        dw=dw_main,
+        db=db_main,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         B=B,
@@ -791,22 +950,26 @@ def causal_conv1d_bwd(
         W=W,
         BT=BT,
         BW=BW,
-        ACTIVATION=activation,
+        ACTIVATION=None,
     )
     if weight is not None:
-        dw = dw.sum(0).to(weight)
+        dw = dw_ws.sum(0).to(weight)
     if bias is not None:
-        db = db.sum(0).to(bias)
+        db = db_ws.sum(0).to(bias)
+    else:
+        db = None
 
     # compute dh0 using separate Triton kernel to avoid compiler bugs on some architectures (e.g., GB200)
+    # dy_input already carries the silu' factor when activation is fused (y is
+    # then None), so it - not dy - must feed the dh0 kernel
     dh0 = None
     if initial_state is not None:
         dh0 = compute_dh0_triton(
-            dy=dy,
-            y=y,
+            dy=dy_input,
+            y=None,
             weight=weight,
             initial_state=initial_state,
-            activation=activation,
+            activation=None,
             cu_seqlens=cu_seqlens,
             dht=dht,
         )
