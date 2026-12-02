@@ -11,6 +11,8 @@ python -m pytest -v tests/ops/test_gdn.py -k "(test_chunk and not varlen and not
 python -m pytest -v tests/ops/test_gdn.py -k "(chunk_varlen or chunk_gate_in_kernel) and not flash_qla" --durations=30
 python -m pytest -v tests/ops/test_gdn.py -k "flash_qla or test_gate or prepare_wy_repr" --durations=30
 python -m pytest -v tests/ops/test_gdn_kernels.py --durations=30
+python -m pytest -v tests/ops/test_ppu_backend_routing.py --durations=30
+python -m pytest -v tests/ops/test_cache.py --durations=30
 python -m pytest -v tests/cp/test_gdn.py --durations=30
 python -m pytest -v tests/cp/test_conv.py --durations=30
 python -m pytest -v tests/modules/test_conv.py --durations=30

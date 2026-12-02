@@ -32,6 +32,9 @@ env:
   # 2.5 h each) are better spent elsewhere.
   #   fla/ops/__init__, fla/__init__       imported before any case runs
   #   fla/ops/{gated_delta_rule,common,utils,cp}/
+  #                                         op kernels; the directory match is recursive,
+  #                                         so it also covers the backends/ppu/ kernel dirs
+  #                                         and fla/ops/utils/ppu.py
   #   fla/ops/kda/                          test_intracard imports chunk_kda
   #   fla/backends.py                       dispatch registry: picks the backend per op
   #   fla/layers/{gated_deltanet,utils}.py the layer case
@@ -43,7 +46,7 @@ env:
   #   tests/...                             the cases themselves and conftest
   #   packaging and the CI plumbing: the job builds a wheel before it tests, and
   #   a broken casecmd.list or runner would look like a test failure.
-  UT_PATHS: '^(fla/(__init__\.py|backends\.py|ops/(__init__\.py|(gated_delta_rule|common|utils|cp|kda)/)|layers/(__init__\.py|gated_deltanet\.py|utils\.py)|modules/(__init__\.py|causal_conv1d/|norm/(__init__\.py|layernorm\.py|layernorm_gated\.py|l2norm\.py|fused_norm_gate\.py))|utils/)|tests/(conftest\.py|ops/test_(gdn|gdn_kernels|gdn_qwen)\.py|cp/(conftest\.py|utils\.py|test_(gdn|conv|intracard)\.py)|modules/test_conv\.py|layers/test_gated_deltanet\.py)|scripts/build_packages\.py|setup\.py|pyproject\.toml|\.github/workflows/(ci|fla-ut-test-ppu)\.yml|\.github/workflows/scripts/(casecmd\.list|pr-fla-ut\.py))'
+  UT_PATHS: '^(fla/(__init__\.py|backends\.py|ops/(__init__\.py|(gated_delta_rule|common|utils|cp|kda)/)|layers/(__init__\.py|gated_deltanet\.py|utils\.py)|modules/(__init__\.py|causal_conv1d/|norm/(__init__\.py|layernorm\.py|layernorm_gated\.py|l2norm\.py|fused_norm_gate\.py))|utils/)|tests/(conftest\.py|ops/test_(gdn|gdn_kernels|gdn_qwen|cache|ppu_backend_routing)\.py|cp/(conftest\.py|utils\.py|test_(gdn|conv|intracard)\.py)|modules/test_conv\.py|layers/test_gated_deltanet\.py)|scripts/build_packages\.py|setup\.py|pyproject\.toml|\.github/workflows/(ci|fla-ut-test-ppu)\.yml|\.github/workflows/scripts/(casecmd\.list|pr-fla-ut\.py))'
   # The triton_ascend backends are Huawei NPU kernels: they never run on PPU, so
   # a change confined to them cannot move the results this suite reports.
   UT_EXCLUDE: '(^|/)triton_ascend(/|\.py)|^fla/utils/ascend_ub_manager\.py'
