@@ -12,8 +12,10 @@ import triton.language as tl
 
 from fla.modules.causal_conv1d.ops import causal_conv1d_bwd_kernel, causal_conv1d_fwd_kernel
 from fla.modules.token_shift import token_shift_bwd_kernel_long, token_shift_fwd_kernel_long
+from fla.ops.common.chunk_delta_h import _prune_dhu_configs
 from fla.ops.gla.chunk import chunk_gla_bwd_kernel_inter
-from fla.ops.utils.cache import AutotuneKey, fla_cache_autotune
+from fla.ops.utils import cache as cache_module
+from fla.ops.utils.cache import AutotuneKey, FlaCacheMode, fla_cache_autotune
 from fla.utils import device
 
 
@@ -110,3 +112,47 @@ def test_gla_cached_config_respects_pruning(monkeypatch, BK, num_warps, accepted
         assert autotuner.cache[key.autotune_key].all_kwargs() == cfg.all_kwargs()
     else:
         assert key.autotune_key not in autotuner.cache
+
+
+@fla_cache_autotune(
+    configs=[triton.Config({'BK': BK}, num_warps=4, num_stages=1) for BK in [32, 64, 128]],
+    key=['K'],
+    prune_configs_by={'early_config_prune': _prune_dhu_configs},
+)
+@triton.jit
+def _cached_coverage_kernel(y, K: tl.constexpr, BK: tl.constexpr):
+    tl.store(y, BK)
+
+
+@pytest.mark.parametrize('cache_source', ['strict', 'always', 'memory'])
+@pytest.mark.parametrize(('K', 'cached_bk'), [(128, 32), (160, 32), (192, 32), (192, 64), (256, 64)])
+def test_fla_cache_autotune_validates_cached_config(K, cached_bk, cache_source, monkeypatch):
+    """不安全的磁盘或内存配置必须被裁剪，合法缓存配置应保留。"""
+    tuner = _cached_coverage_kernel
+    cached = triton.Config({'BK': cached_bk}, num_warps=4, num_stages=1)
+    config_data = {
+        'kwargs': cached.kwargs,
+        'num_warps': cached.num_warps,
+        'num_stages': cached.num_stages,
+        'num_ctas': cached.num_ctas,
+    }
+    y = torch.zeros(1, dtype=torch.int32, device=device)
+    key = AutotuneKey.build(tuner.arg_names, tuner.keys, (y,), {'K': K})
+    mode = FlaCacheMode.DISABLED if cache_source == 'memory' else FlaCacheMode(cache_source)
+    monkeypatch.setattr(cache_module, 'FLA_CACHE_MODE', mode)
+    monkeypatch.setattr(cache_module, 'load_cached_config', lambda *args: config_data)
+    monkeypatch.setattr(tuner, 'cache', {key.autotune_key: cached} if cache_source == 'memory' else {})
+
+    # 内存缓存用位置参数调用，同时验证裁剪能取到 K。
+    if cache_source == 'memory':
+        tuner[(1,)](y, K)
+    else:
+        tuner[(1,)](y, K=K)
+    allowed = _prune_dhu_configs(tuner.configs, {}, K=K)
+    assert tuner.best_config in allowed
+    assert y.item() == tuner.best_config.kwargs['BK']
+    assert tuner.cache[key.autotune_key] == tuner.best_config
+    if cached in allowed:
+        assert tuner.best_config == cached
+    else:
+        assert tuner.best_config != cached
