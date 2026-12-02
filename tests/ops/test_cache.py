@@ -12,7 +12,7 @@ import triton.language as tl
 
 from fla.modules.causal_conv1d.ops import causal_conv1d_bwd_kernel, causal_conv1d_fwd_kernel
 from fla.modules.token_shift import token_shift_bwd_kernel_long, token_shift_fwd_kernel_long
-from fla.ops.common.chunk_delta_h import _prune_dhu_configs
+from fla.ops.common.backends.ppu.chunk_delta_h import _prune_dhu_configs
 from fla.ops.gla.chunk import chunk_gla_bwd_kernel_inter
 from fla.ops.utils import cache as cache_module
 from fla.ops.utils.cache import AutotuneKey, FlaCacheMode, fla_cache_autotune
