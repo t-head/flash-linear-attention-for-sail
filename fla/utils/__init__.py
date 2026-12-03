@@ -46,6 +46,9 @@ from fla.utils.hardware import (
     IS_NVIDIA_HOPPER,
     IS_NVIDIA_SM100,
     IS_NVIDIA_SM120,
+    IS_PPU,
+    IS_PPU_810E,
+    IS_PPU_M890,
     IS_TF32_SUPPORTED,
     IS_TMA_SUPPORTED,
     Backend,
@@ -79,6 +82,9 @@ is_nvidia_blackwell = IS_NVIDIA_BLACKWELL
 is_nvidia_hopper = IS_NVIDIA_HOPPER
 is_nvidia_sm100 = IS_NVIDIA_SM100
 is_nvidia_sm120 = IS_NVIDIA_SM120
+is_ppu = IS_PPU
+is_ppu_810e = IS_PPU_810E
+is_ppu_m890 = IS_PPU_M890
 is_tf32_supported = IS_TF32_SUPPORTED
 is_gather_supported = IS_GATHER_SUPPORTED
 is_tma_supported = IS_TMA_SUPPORTED

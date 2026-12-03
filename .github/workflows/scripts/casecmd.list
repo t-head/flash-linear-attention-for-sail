@@ -1,0 +1,19 @@
+# FLA 0.6.0 PR quick-test commands
+# Each non-empty, non-comment line is executed as a shell command.
+# v0.6.0 moved tests/context_parallel/ to tests/cp/ (test_cp_* -> test_*) and
+# tests/ops/test_intracard_cache.py to tests/cp/test_intracard.py.
+# The fork-only test_cp_bwd_gk_offset.py regression (pre_process_bwd_kernel_merged
+# gk addressing) has no v0.6.0 counterpart: that kernel does not exist here, and
+# tests/cp/test_gdn.py checks CP backward against the full-sequence reference.
+
+python -m pytest -v tests/ops/test_gdn.py -k "fused_recurrent" --durations=30
+python -m pytest -v tests/ops/test_gdn.py -k "(test_chunk and not varlen and not gate_in_kernel) or blackwell" --durations=30
+python -m pytest -v tests/ops/test_gdn.py -k "(chunk_varlen or chunk_gate_in_kernel) and not flash_qla" --durations=30
+python -m pytest -v tests/ops/test_gdn.py -k "flash_qla or test_gate or prepare_wy_repr" --durations=30
+python -m pytest -v tests/ops/test_gdn_kernels.py --durations=30
+python -m pytest -v tests/cp/test_gdn.py --durations=30
+python -m pytest -v tests/cp/test_conv.py --durations=30
+python -m pytest -v tests/modules/test_conv.py --durations=30
+python -m pytest -v tests/layers/test_gated_deltanet.py --durations=30
+python -m pytest -v tests/cp/test_intracard.py --durations=30
+python -m pytest -v tests/ops/test_gdn_qwen.py --durations=30
