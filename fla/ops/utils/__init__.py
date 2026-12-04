@@ -36,6 +36,7 @@ from fla.ops.utils.sinkhorn import sinkhorn
 from fla.ops.utils.softmax import softmax_bwd, softmax_fwd
 from fla.ops.utils.softplus import softplus
 from fla.ops.utils.solve_tril import solve_tril
+from fla.utils import IS_PPU
 
 __all__ = [
     "addmm",
@@ -72,3 +73,6 @@ __all__ = [
 
 if TritonAscendBackend.is_available():
     from fla.ops.utils import triton_ascend  # noqa: F401
+
+if IS_PPU:
+    from fla.ops.utils import backends  # noqa: F401
