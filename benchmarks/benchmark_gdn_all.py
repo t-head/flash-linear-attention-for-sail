@@ -104,6 +104,7 @@ bar covers. The CI gate does not set one. Exit codes: 0 pass, 2 regression, 3
 infra/config.
 """
 import argparse
+import contextlib
 import glob
 import json
 import os
@@ -304,9 +305,11 @@ def measure_cp(d, warmup, repeats, profile_iters=0):
 
     # On PPU the dispatch wrapper routes to the backend module, which holds its
     # own all_gather reference; stub both so the collective stays out of the timing.
+    # A base arm cut from before the backend split has only the mainline reference.
     ccp_ppu = None
     if IS_PPU:
-        import fla.ops.cp.backends.ppu.chunk_delta_h as ccp_ppu
+        with contextlib.suppress(ModuleNotFoundError):
+            import fla.ops.cp.backends.ppu.chunk_delta_h as ccp_ppu
 
     g, w, u, dv = _cp_inputs(d)
     hv = u.shape[2]
