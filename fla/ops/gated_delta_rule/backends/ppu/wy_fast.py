@@ -20,14 +20,28 @@ from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 RECOMPUTE_W_U_NUM_WARPS = [2, 4, 8]
 
 
+def _prune_rwu_fwd_configs(configs, named_args, **kwargs):
+    """The 128-column tile was measured at H >= 64. Below that it is a candidate
+    upstream's 64x64 sweep does not have, and autotune can pick it on a reading
+    that does not hold in steady state."""
+    if kwargs.get('H', 0) < 64:
+        return [c for c in configs if c.kwargs.get('BV', 64) <= 64]
+    return configs
+
+
 def _rwu_fwd_autotune_kwargs():
-    # Issue #29: each PPU board autotunes over only its own winners; other devices keep the shared union.
+    # Issue #29: each PPU board autotunes over only its own tiles, never the other board's.
+    kwargs = {'key': ['H', 'HV', 'K', 'V', 'BT', 'IS_VARLEN']}
     if IS_PPU_810E:
+        # Its 64x64 tile keeps the whole warp/stage sweep: at GQA (HV != H) the winner
+        # is a combination the group=1 measurements behind the two winners never covered.
         configs = [
-            # --- PPU 810E best configs ---
-            triton.Config({'BK': 64, 'BV': 64}, num_warps=4, num_stages=4),   # H <= 48
-            triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=1),  # H >= 64
+            triton.Config({'BK': 64, 'BV': 64}, num_warps=num_warps, num_stages=num_stages)
+            for num_warps in RECOMPUTE_W_U_NUM_WARPS
+            for num_stages in [2, 3, 4]
         ]
+        configs.append(triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=1))  # H >= 64
+        kwargs['prune_configs_by'] = {'early_config_prune': _prune_rwu_fwd_configs}
     elif IS_PPU_M890:
         configs = [
             # --- PPU M890P best configs ---
@@ -42,7 +56,7 @@ def _rwu_fwd_autotune_kwargs():
             for num_warps in RECOMPUTE_W_U_NUM_WARPS
             for num_stages in [2, 3, 4]
         ]
-    return {'configs': configs, 'key': ['H', 'HV', 'K', 'V', 'BT', 'IS_VARLEN']}
+    return {'configs': configs, **kwargs}
 
 
 @triton.heuristics({
