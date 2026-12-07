@@ -42,7 +42,7 @@ jobs:
       - name: Runner regression tests
         run: |
           pip3 install pytest junit-xml
-          python -m pytest -q --noconftest tests/test_pr_fla_ut.py
+          python -m pytest -q --noconftest tests/test_pr_fla_ut.py tests/benchmarks/test_perf_gate_pairing.py
 
   ai-code-review:
     name: AI Code Review (Copilot Gate)

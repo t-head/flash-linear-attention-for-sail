@@ -1243,48 +1243,66 @@ def is_fla_kernel(name):
     return any(m in n for m in FLA_MARKERS)
 
 
-def short(name):
-    # compact display name: keep the triton kernel symbol
-    if "chunk_gated_delta_rule_fwd_kernel_h_blockdim64" in name:
-        return "fwd_h_blockdim64"
-    if "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64" in name:
-        return "bwd_dhu_blockdim64"
-    if "chunk_gated_delta_rule_fwd_kkt_solve_kernel" in name:
-        return "fwd_kkt_solve"
-    if "chunk_fwd_kernel_o" in name:
-        return "fwd_o"
-    if "chunk_bwd_kernel_o" in name:
-        return "bwd_o"
-    if "recompute_w_u_fwd_kernel" in name:
-        return "recompute_w_u"
-    if "prepare_wy_repr_bwd_kernel" in name:
-        return "prepare_wy_bwd"
-    if "chunk_bwd_kernel_dqkwg" in name:
-        return "bwd_dqkwg"
-    if "chunk_bwd_kernel_dw" in name:
-        return "bwd_dw"
-    if "chunk_bwd_kernel_dv_local" in name:
-        return "bwd_dv_local"
-    if "chunk_local_cumsum_scalar_kernel" in name:
-        return "local_cumsum"
-    if "chunk_gated_delta_rule_fwd_intra" in name:
-        return "fwd_intra"
+# One logical kernel reaches the profiler under several symbols: a backend may
+# rename it, split it into stages, or lift a part of it into a kernel of its own.
+# The label is what the two arms are paired on, so every symbol doing the same
+# work has to land on the same label -- and the rows sharing one are summed.
+KERNEL_LABELS = (
+    ("chunk_gated_delta_rule_fwd_kernel_h_blockdim64", "fwd_h_blockdim64"),
+    ("chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64", "bwd_dhu_blockdim64"),
+    ("chunk_gated_delta_rule_fwd_kkt_solve_kernel", "fwd_kkt_solve"),
+    ("chunk_fwd_kernel_o", "fwd_o"),
+    ("chunk_bwd_kernel_o", "bwd_o"),
+    ("recompute_w_u_fwd_kernel", "recompute_w_u"),
+    ("prepare_wy_repr_bwd_kernel", "prepare_wy_bwd"),
+    ("chunk_bwd_kernel_dqkwg", "bwd_dqkwg"),
+    # PPU lifts dw out of dqkwg into its own kernel; together they are the work
+    # the other arm does in dqkwg alone, so they are judged as one row.
+    ("chunk_bwd_kernel_dw", "bwd_dqkwg"),
+    ("chunk_bwd_kernel_dv_local", "bwd_dv_local"),
+    ("chunk_local_cumsum_scalar_kernel", "local_cumsum"),
+    ("chunk_gated_delta_rule_fwd_intra", "fwd_intra"),
     # CP pre-process wrappers: the raw names only differ past the truncation
     # point, so they get a readable label of their own.
-    if "chunk_gated_delta_rule_fwd_h_pre_process" in name:
-        return "cp_pre_fwd"
-    if "chunk_gated_delta_rule_bwd_dhu_pre_process" in name:
-        return "cp_pre_bwd"
-    if "merge_fwd_bwd_kernel" in name:
-        return "cp_merge"
+    ("chunk_gated_delta_rule_fwd_h_pre_process", "cp_pre_fwd"),
+    ("chunk_gated_delta_rule_bwd_dhu_pre_process", "cp_pre_bwd"),
+    ("merge_fwd_bwd_kernel", "cp_merge"),
     # v0.6.0 CP kernel names (the wrappers above keep their old names).
-    if "chunk_cp_fwd_bwd_kernel_merge" in name:
-        return "cp_merge"
-    if "chunk_cp_fwd_kernel_h" in name:
-        return "cp_pre_fwd"
-    if "chunk_cp_bwd_kernel_dh" in name:
-        return "cp_pre_bwd"
+    ("chunk_cp_fwd_bwd_kernel_merge", "cp_merge"),
+    ("chunk_cp_fwd_kernel_h", "cp_pre_fwd"),
+    ("chunk_cp_bwd_kernel_dh", "cp_pre_bwd"),
+    # The PPU CP pre-process family: one merged kernel, or the staged split of
+    # the same work, against v0.6.0's chunk_cp_{fwd_kernel_h,bwd_kernel_dh}.
+    ("pre_process_fwd_kernel_merged", "cp_pre_fwd"),
+    ("pre_process_fwd_stage1_h", "cp_pre_fwd"),
+    ("pre_process_fwd_stage2_m", "cp_pre_fwd"),
+    ("pre_process_bwd_kernel_merged", "cp_pre_bwd"),
+    ("pre_process_bwd_stage1_dh", "cp_pre_bwd"),
+    ("pre_process_bwd_stage2_dm_v2", "cp_pre_bwd"),
+)
+
+
+def short(name):
+    for marker, label in KERNEL_LABELS:
+        if marker in name:
+            return label
     return name[:44]
+
+
+def canon_rows(rec, phase):
+    """Profile rows folded onto their label, summing the symbols that share it.
+
+    Pairing per symbol would compare a part against a whole wherever one arm
+    splits a kernel, and report both halves as launched by one arm only.
+    """
+    out = {}
+    for name, row in profile_rows(rec, phase).items():
+        if not is_fla_kernel(name):
+            continue
+        cur = out.setdefault(short(name), {"ms": 0.0, "count": 0.0})
+        cur["ms"] += row.get("ms") or 0.0
+        cur["count"] += row.get("count") or 0.0
+    return out
 
 
 def _read_json(path):
@@ -1539,9 +1557,12 @@ def kernel_gain_rows(sb, so, pts, tol_rel, tol_abs, phases=("fwd", "bwd")):
     apart, and its 370 us reading only 0.4 us apart -- a 2% relative bound
     would fail the short reading on noise and pass the long one.
 
-    Only kernels launched by both arms can be paired. One that an arm does not
-    launch at all is reported separately instead of judged: its cost moved
-    rather than changed, and the e2e total is what prices that move.
+    Rows are paired on the kernel label, not the profiler symbol, and symbols
+    sharing a label are summed: an arm that renames a kernel or splits it into
+    stages is still doing the same work. Only labels launched by both arms can
+    be paired. One that an arm does not launch at all is reported separately
+    instead of judged: its cost moved rather than changed, and the e2e total is
+    what prices that move.
 
     ``phases`` selects which profiles participate: the e2e fwd/bwd of the
     module grid and the cp fwd/bwd of the pre-process wrappers. The CP kernels
@@ -1554,21 +1575,19 @@ def kernel_gain_rows(sb, so, pts, tol_rel, tol_abs, phases=("fwd", "bwd")):
             names = set()
             for src in (sb, so):
                 for sweep in src:
-                    names |= set(profile_rows(sweep.get((H, HV, T)), ph))
+                    names |= set(canon_rows(sweep.get((H, HV, T)), ph))
             for name in sorted(names):
-                if not is_fla_kernel(name):
-                    continue
                 pairs, in_base, in_opt = [], False, False
                 for s_b, s_o in zip(sb, so):
-                    pb = profile_rows(s_b.get((H, HV, T)), ph).get(name)
-                    po = profile_rows(s_o.get((H, HV, T)), ph).get(name)
+                    pb = canon_rows(s_b.get((H, HV, T)), ph).get(name)
+                    po = canon_rows(s_o.get((H, HV, T)), ph).get(name)
                     in_base = in_base or bool((pb or {}).get("ms"))
                     in_opt = in_opt or bool((po or {}).get("ms"))
                     if (pb or {}).get("ms") and (po or {}).get("ms"):
                         pairs.append((pb["ms"], po["ms"]))
                 if not pairs:
                     unpaired.append(_with_hv(dict(
-                        H=H, T=T, phase=ph, kernel=short(name),
+                        H=H, T=T, phase=ph, kernel=name,
                         why="launched by one arm only" if in_base != in_opt
                         else "never timed in the same sweep"), H, HV))
                     continue
@@ -1590,7 +1609,7 @@ def kernel_gain_rows(sb, so, pts, tol_rel, tol_abs, phases=("fwd", "bwd")):
                 # twice the breach or wider reads as unstable.
                 spread = max(margins) - min(margins) if len(margins) > 1 else 0.0
                 rows.append(dict(
-                    H=H, HV=HV, T=T, phase=ph, kernel=name, short=short(name),
+                    H=H, HV=HV, T=T, phase=ph, kernel=name, short=name,
                     speedup=median([b / o for b, o in pairs]),
                     base_ms=base_ms, opt_ms=opt_ms,
                     delta_ms=median(deltas), margin_ms=median(margins),
