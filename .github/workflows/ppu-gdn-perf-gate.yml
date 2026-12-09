@@ -645,6 +645,10 @@ jobs:
           container_options: |
             cpus: "${{ matrix.cpus }}"
             memory: "${{ matrix.memory }}"
+          # NAS roots are read-only by cluster-run policy; the per-run result
+          # base lives outside the run working directory -> explicit rw. The
+          # verdict store is cross-run (replay by head sha), so it needs its own.
+          host_volumes: /wl_nas/devops/fla-ci/perf/${{ github.run_id }}/${{ github.run_attempt }}:/mnt/wl_nas/devops/fla-ci/perf/${{ github.run_id }}/${{ github.run_attempt }}:rw,/wl_nas/devops/fla-ci/perf/heads:/mnt/wl_nas/devops/fla-ci/perf/heads:rw
           command: |
             set -uo pipefail
             cd /workspace/source
