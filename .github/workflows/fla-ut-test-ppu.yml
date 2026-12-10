@@ -118,6 +118,9 @@ jobs:
           container_options: |
             cpus: "${{ matrix.runner == 'ZW-810E' && '11' || '31' }}"
             memory: "${{ matrix.runner == 'ZW-810E' && '112Gi' || '256Gi' }}"
+          # NAS roots are read-only by cluster-run policy; the per-run result
+          # base lives outside the run working directory -> explicit rw.
+          host_volumes: /wl_nas/devops/fla-ci/${{ github.run_id }}/${{ github.run_attempt }}:/mnt/wl_nas/devops/fla-ci/${{ github.run_id }}/${{ github.run_attempt }}:rw
           command: |
             set -euo pipefail
             cd /workspace/source
