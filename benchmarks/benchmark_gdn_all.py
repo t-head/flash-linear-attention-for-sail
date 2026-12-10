@@ -886,7 +886,9 @@ def cmd_bench(args):
                     print(f"[grid] {pfx} T={T:6d}  ERROR {rec['error']}", flush=True)
                 results.append(rec)
                 cleanup_cuda()
-    _dump_json(args.out, dict(meta=meta, results=results))
+    winners = autotune_winners()
+    _dump_json(args.out, dict(meta=meta, results=results, autotune=winners))
+    print(f"[autotune] recorded {len(winners)} kernel winner(s)", flush=True)
     print("[done] wrote", args.out, flush=True)
     return 0
 
@@ -1323,6 +1325,26 @@ def canon_rows(rec, phase):
         cur = out.setdefault(short(name), {"ms": 0.0, "count": 0.0})
         cur["ms"] += row.get("ms") or 0.0
         cur["count"] += row.get("count") or 0.0
+    return out
+
+
+def autotune_winners():
+    """Chosen config per autotuned kernel, keyed by the autotuner's own key tuple.
+
+    The arms can carry different candidate lists, so a per-kernel speed difference
+    is only interpretable once the winner on each side is known.
+    """
+    from triton.runtime.autotuner import Autotuner
+    out = {}
+    for name, mod in list(sys.modules.items()):
+        if not name.startswith("fla.") or mod is None:
+            continue
+        for obj in vars(mod).values():
+            # @triton.heuristics wraps the autotuner, which wraps the JITFunction
+            tuner = obj if isinstance(obj, Autotuner) else getattr(obj, "fn", None)
+            if not isinstance(tuner, Autotuner) or not tuner.cache:
+                continue
+            out[tuner.fn.__name__] = {repr(k): str(v) for k, v in tuner.cache.items()}
     return out
 
 
