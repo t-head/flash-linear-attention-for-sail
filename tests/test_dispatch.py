@@ -633,3 +633,142 @@ def test_dispatch_gluon(monkeypatch, direction, env_var):
     kwargs = {'weight': x, 'bias': None, 'residual': None} if direction == 'fwd' else {'dy': x, 'dht': None}
     inspect.signature(entry).bind(x=x, **kwargs)
     assert entry(x=x, **kwargs) is result
+
+
+@pytest.mark.parametrize(
+    ('option', 'value'),
+    [
+        ('use_qk_l2norm_in_kernel', False),
+        ('use_beta_sigmoid_in_kernel', True),
+        ('allow_neg_eigval', True),
+        ('state_v_first', True),
+        ('cu_seqlens', object()),
+        ('cu_seqlens_cpu', object()),
+        ('chunk_indices', object()),
+        ('cp_context', object()),
+        ('use_gate_in_kernel', True),
+        ('A_log', object()),
+        ('dt_bias', object()),
+        ('chunk_size', 16),
+        ('head_first', True),
+    ],
+)
+def test_ppu_gdn_verifier_optional_boundaries(monkeypatch, option, value):
+    from fla.ops.gated_delta_rule.backends.ppu import PPUGDNBackend
+
+    def tensor(shape, dtype):
+        return SimpleNamespace(
+            shape=shape, ndim=len(shape), dtype=dtype, device=torch.device('cuda'), is_contiguous=lambda: True,
+        )
+
+    monkeypatch.setenv('PPU_ENABLE_FP32_MMA', '1')
+    monkeypatch.setattr(torch.cuda, 'get_device_name', lambda _: 'M890P')
+    kwargs = dict(
+        q=tensor((1, 33, 16, 128), torch.bfloat16),
+        k=tensor((1, 33, 16, 128), torch.bfloat16),
+        v=tensor((1, 33, 48, 128), torch.bfloat16),
+        g=tensor((1, 33, 48), torch.float32),
+        beta=tensor((1, 33, 48), torch.float32),
+        initial_state=tensor((1, 48, 128, 128), torch.float32),
+        use_qk_l2norm_in_kernel=True,
+    )
+    backend = PPUGDNBackend()
+    assert backend.chunk_gated_delta_rule_verifier(**kwargs) == (True, None)
+    kwargs[option] = value
+    accepted, reason = backend.chunk_gated_delta_rule_verifier(**kwargs)
+    assert not accepted and reason
+
+
+def test_ppu_gdn_optional_import(run_python):
+    run_python(
+        """
+        import sys
+        from fla.ops.gated_delta_rule.backends.ppu import PPUGDNBackend
+        assert not PPUGDNBackend().is_enabled()
+        assert 'fla.ops.gated_delta_rule.backends.ppu.chunk' not in sys.modules
+        """,
+        FLA_PPU_GDN='0',
+    )
+
+
+def _ppu_gdn_verifier_inputs(HV):
+    shapes = ((1, 33, 16, 128), (1, 33, 16, 128), (1, 33, HV, 128), (1, 33, HV), (1, 33, HV), (1, HV, 128, 128))
+    return {
+        name: SimpleNamespace(
+            shape=shape,
+            ndim=len(shape),
+            dtype=torch.bfloat16 if index < 3 else torch.float32,
+            device=torch.device('cuda'),
+            is_contiguous=lambda: True,
+        )
+        for index, (name, shape) in enumerate(zip(('q', 'k', 'v', 'g', 'beta', 'initial_state'), shapes))
+    }
+
+
+@pytest.mark.parametrize('HV', [16, 40, 64])
+def test_ppu_gdn_verifier_unsupported_value_heads(monkeypatch, HV):
+    from fla.ops.gated_delta_rule.backends.ppu import PPUGDNBackend
+
+    monkeypatch.setenv('PPU_ENABLE_FP32_MMA', '1')
+    monkeypatch.setattr(torch.cuda, 'get_device_name', lambda _: 'M890P')
+    accepted, reason = PPUGDNBackend().chunk_gated_delta_rule_verifier(
+        **_ppu_gdn_verifier_inputs(HV), use_qk_l2norm_in_kernel=True,
+    )
+    assert not accepted and reason
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+@pytest.mark.parametrize(
+    ('argument', 'attribute', 'value'),
+    [
+        ('q', 'dtype', torch.float16),
+        ('k', 'dtype', torch.float16),
+        ('v', 'dtype', torch.float16),
+        ('g', 'dtype', torch.bfloat16),
+        ('beta', 'dtype', torch.bfloat16),
+        ('initial_state', 'dtype', torch.bfloat16),
+        ('q', 'shape', (1, 33, 15, 128)),
+        ('v', 'shape', (1, 33, 48, 64)),
+        ('g', 'shape', (1, 32, 48)),
+        ('initial_state', 'shape', (2, 48, 128, 128)),
+        ('initial_state', 'shape', (1, 16, 128, 128)),
+        ('q', 'device', torch.device('cpu')),
+        ('k', 'device', torch.device('cpu')),
+        ('initial_state', 'is_contiguous', lambda: False),
+    ],
+)
+def test_ppu_gdn_verifier_tensor_boundaries(monkeypatch, HV, argument, attribute, value):
+    from fla.ops.gated_delta_rule.backends.ppu import PPUGDNBackend
+
+    kwargs = _ppu_gdn_verifier_inputs(HV)
+    monkeypatch.setenv('PPU_ENABLE_FP32_MMA', '1')
+    monkeypatch.setattr(torch.cuda, 'get_device_name', lambda _: 'M890P')
+    backend = PPUGDNBackend()
+    assert backend.chunk_gated_delta_rule_verifier(**kwargs, use_qk_l2norm_in_kernel=True) == (True, None)
+    setattr(kwargs[argument], attribute, value)
+    accepted, reason = backend.chunk_gated_delta_rule_verifier(**kwargs, use_qk_l2norm_in_kernel=True)
+    assert not accepted and reason
+
+
+@pytest.mark.parametrize('enabled,available,accepted', [(True, True, True), (False, True, True), (True, False, True),
+                                                        (True, True, False)])
+def test_ppu_gdn_routing(monkeypatch, enabled, available, accepted, enable_dispatch):
+    from fla.ops.gated_delta_rule.backends.ppu import PPUGDNBackend
+
+    backend = PPUGDNBackend()
+    monkeypatch.setenv('FLA_PPU_GDN', '1' if enabled else '0')
+    monkeypatch.setattr(backend, 'is_available', lambda: available)
+    monkeypatch.setattr(backend, 'chunk_gated_delta_rule_verifier', lambda *args, **kwargs: (accepted, None))
+    monkeypatch.setattr(backend, 'chunk_gated_delta_rule', lambda *args, **kwargs: ('ppu', args, kwargs))
+    registry = BackendRegistry('ppu_gdn_test')
+    registry.register(backend)
+
+    @registry.dispatch
+    def chunk_gated_delta_rule(*args, **kwargs):
+        return 'default', args, kwargs
+
+    inputs = (object(), object(), object(), object(), object())
+    options = dict(initial_state=object(), output_final_state=True, use_qk_l2norm_in_kernel=True)
+    route, actual_inputs, actual_options = chunk_gated_delta_rule(*inputs, **options)
+    assert route == ('ppu' if enabled and available and accepted else 'default')
+    assert actual_inputs == inputs and actual_options == options
