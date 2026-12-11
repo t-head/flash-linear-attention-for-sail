@@ -104,6 +104,7 @@ bar covers. The CI gate does not set one. Exit codes: 0 pass, 2 regression, 3
 infra/config.
 """
 import argparse
+import contextlib
 import glob
 import json
 import os
@@ -300,6 +301,15 @@ def measure_cp(d, warmup, repeats, profile_iters=0):
     import torch.distributed as dist
 
     import fla.ops.cp.chunk_delta_h as ccp
+    from fla.utils import IS_PPU
+
+    # On PPU the dispatch wrapper routes to the backend module, which holds its
+    # own all_gather reference; stub both so the collective stays out of the timing.
+    # A base arm cut from before the backend split has only the mainline reference.
+    ccp_ppu = None
+    if IS_PPU:
+        with contextlib.suppress(ModuleNotFoundError):
+            import fla.ops.cp.backends.ppu.chunk_delta_h as ccp_ppu
 
     g, w, u, dv = _cp_inputs(d)
     hv = u.shape[2]
@@ -308,6 +318,7 @@ def measure_cp(d, warmup, repeats, profile_iters=0):
         CP_FAKE_RANKS, hv, kd, vd + kd, dtype=torch.float32, device=u.device)
     ctx = _cp_context(d["cu_seqlens"])
     orig_gather = ccp.all_gather_into_tensor
+    orig_gather_ppu = ccp_ppu.all_gather_into_tensor if ccp_ppu is not None else None
     orig_rank = dist.get_rank
 
     def stub(t, group=None):
@@ -317,6 +328,8 @@ def measure_cp(d, warmup, repeats, profile_iters=0):
         return CP_FAKE_RANK
 
     ccp.all_gather_into_tensor = stub
+    if ccp_ppu is not None:
+        ccp_ppu.all_gather_into_tensor = stub
     dist.get_rank = fake_rank
     try:
         def fwd_fn():
@@ -341,6 +354,8 @@ def measure_cp(d, warmup, repeats, profile_iters=0):
             out["profile"] = {"fwd": {}, "bwd": {}}
     finally:
         ccp.all_gather_into_tensor = orig_gather
+        if ccp_ppu is not None:
+            ccp_ppu.all_gather_into_tensor = orig_gather_ppu
         dist.get_rank = orig_rank
     out["total"] = out["fwd"] + out["bwd"]
     return out
@@ -611,8 +626,14 @@ def _kkt_solve_fn(ctx):
     """Launch the fused kkt+solve_tril kernel alone (bypasses fwd_intra)."""
     import torch
 
-    from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_kkt_solve_kernel
     from fla.ops.utils import prepare_chunk_indices
+    from fla.utils import IS_PPU
+    # kernel-unit launch: on PPU the tuned kernel lives in the backend copy,
+    # while the mainline module keeps the upstream kernel
+    if IS_PPU:
+        from fla.ops.gated_delta_rule.backends.ppu.chunk_fwd import chunk_gated_delta_rule_fwd_kkt_solve_kernel
+    else:
+        from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_kkt_solve_kernel
     d = ctx.d
     k, beta, cu = d["k"], d["beta"], d["cu_seqlens"]
     Bs, T, H, K = k.shape
@@ -855,6 +876,24 @@ def cmd_bench(args):
                         except Exception as e:  # noqa: BLE001 - keep the e2e numbers
                             rec["cp_error"] = f"{type(e).__name__}: {e}"
                             print(f"[cp] {pfx} T={T:6d}  ERROR {rec['cp_error']}", flush=True)
+                    # recompute_w_u reads A and g, which each arm's own producers
+                    # compute by a different algorithm. Record what those tensors
+                    # hold, so a kernel-time difference can be told from a data
+                    # difference; k is the control that must come out identical.
+                    try:
+                        from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
+                        from fla.ops.utils import chunk_local_cumsum
+                        from fla.ops.utils.constant import RCP_LN2
+                        g_cum = chunk_local_cumsum(d["g"], chunk_size=CHUNK, scale=RCP_LN2,
+                                                   cu_seqlens=d["cu_seqlens"])
+                        _, _, A_mat = chunk_gated_delta_rule_fwd_intra(
+                            k=d["k"], v=d["v"], g=g_cum, beta=d["beta"],
+                            cu_seqlens=d["cu_seqlens"], chunk_size=CHUNK)
+                        rec["inputs"] = {"A": _tensor_stats(A_mat), "g": _tensor_stats(g_cum),
+                                         "k": _tensor_stats(d["k"])}
+                        del g_cum, A_mat
+                    except Exception as e:  # noqa: BLE001 - a diagnostic must not lose the point
+                        rec["inputs_error"] = f"{type(e).__name__}: {e}"
                     del d, fwd_fn, bwd_fn
                     print(f"[grid] {pfx} T={T:6d}  e2e_fwd={rec['e2e']['fwd']:.3f} "
                           f"e2e_bwd={rec['e2e']['bwd']:.3f} total={rec['e2e']['total']:.3f} "
@@ -865,7 +904,9 @@ def cmd_bench(args):
                     print(f"[grid] {pfx} T={T:6d}  ERROR {rec['error']}", flush=True)
                 results.append(rec)
                 cleanup_cuda()
-    _dump_json(args.out, dict(meta=meta, results=results))
+    winners = autotune_winners()
+    _dump_json(args.out, dict(meta=meta, results=results, autotune=winners))
+    print(f"[autotune] recorded {len(winners)} kernel winner(s)", flush=True)
     print("[done] wrote", args.out, flush=True)
     return 0
 
@@ -1302,6 +1343,41 @@ def canon_rows(rec, phase):
         cur = out.setdefault(short(name), {"ms": 0.0, "count": 0.0})
         cur["ms"] += row.get("ms") or 0.0
         cur["count"] += row.get("count") or 0.0
+    return out
+
+
+def _tensor_stats(x):
+    """Zero/subnormal counts and the absolute range of one tensor.
+
+    bf16 and fp32 share the fp32 exponent range, so one threshold covers both:
+    below it a value is subnormal and can take a slow arithmetic path.
+    """
+    a = x.detach().abs()
+    pos = a > 0
+    n = int(pos.sum().item())
+    return dict(dtype=str(x.dtype), numel=a.numel(), zeros=a.numel() - n,
+                subnormal=int((pos & (a < 2.0 ** -126)).sum().item()),
+                min_abs=float(a.masked_fill(~pos, float("inf")).min()) if n else 0.0,
+                max_abs=float(a.max()))
+
+
+def autotune_winners():
+    """Chosen config per autotuned kernel, keyed by the autotuner's own key tuple.
+
+    The arms can carry different candidate lists, so a per-kernel speed difference
+    is only interpretable once the winner on each side is known.
+    """
+    from triton.runtime.autotuner import Autotuner
+    out = {}
+    for name, mod in list(sys.modules.items()):
+        if not name.startswith("fla.") or mod is None:
+            continue
+        for obj in vars(mod).values():
+            # @triton.heuristics wraps the autotuner, which wraps the JITFunction
+            tuner = obj if isinstance(obj, Autotuner) else getattr(obj, "fn", None)
+            if not isinstance(tuner, Autotuner) or not tuner.cache:
+                continue
+            out[tuner.fn.__name__] = {repr(k): str(v) for k, v in tuner.cache.items()}
     return out
 
 

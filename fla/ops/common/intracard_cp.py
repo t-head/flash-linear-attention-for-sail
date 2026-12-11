@@ -22,6 +22,7 @@ from typing import NamedTuple
 import torch
 import triton
 
+from fla.backends import dispatch
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
 from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h
 from fla.ops.cp.chunk_merge import chunk_cp_fwd_bwd_kernel_merge
@@ -71,6 +72,8 @@ _intracard_cache: OrderedDict[tuple, _CacheEntry] = OrderedDict()
 _INTRACARD_CACHE_MAXSIZE = 32
 
 
+# Fork-additive PPU dispatch point, pending an upstream RFC.
+@dispatch('common')
 def _raw_chunk_gated_delta_rule_fwd_h(
     k: torch.Tensor,
     w: torch.Tensor,
@@ -223,6 +226,8 @@ def prepare_subseq_cu_seqlens(
     return boundaries, split_info, total_subseqs
 
 
+# Fork-additive PPU dispatch point, pending an upstream RFC.
+@dispatch('common')
 def intracard_pre_scan(
     k: torch.Tensor,
     w: torch.Tensor,

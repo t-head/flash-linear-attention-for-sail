@@ -12,8 +12,10 @@ import triton.language as tl
 
 from fla.modules.causal_conv1d.ops import causal_conv1d_bwd_kernel, causal_conv1d_fwd_kernel
 from fla.modules.token_shift import token_shift_bwd_kernel_long, token_shift_fwd_kernel_long
+from fla.ops.common.backends.ppu.chunk_delta_h import _prune_dhu_configs
 from fla.ops.gla.chunk import chunk_gla_bwd_kernel_inter
-from fla.ops.utils.cache import AutotuneKey, fla_cache_autotune
+from fla.ops.utils import cache as cache_module
+from fla.ops.utils.cache import AutotuneKey, FlaCacheMode, fla_cache_autotune
 from fla.utils import device
 
 
@@ -110,3 +112,63 @@ def test_gla_cached_config_respects_pruning(monkeypatch, BK, num_warps, accepted
         assert autotuner.cache[key.autotune_key].all_kwargs() == cfg.all_kwargs()
     else:
         assert key.autotune_key not in autotuner.cache
+
+
+@fla_cache_autotune(
+    configs=[triton.Config({'BK': BK}, num_warps=4, num_stages=1) for BK in [32, 64, 128]],
+    key=['K'],
+    prune_configs_by={'early_config_prune': _prune_dhu_configs},
+)
+@triton.jit
+def _cached_coverage_kernel(y, K: tl.constexpr, BK: tl.constexpr):
+    tl.store(y, BK)
+
+
+@pytest.mark.parametrize('cache_source', ['strict', 'always'])
+@pytest.mark.parametrize(('K', 'cached_bk'), [(128, 32), (160, 32), (192, 32), (192, 64), (256, 64)])
+def test_fla_cache_autotune_validates_cached_config(K, cached_bk, cache_source, monkeypatch):
+    """An unsafe disk-cached config must be pruned, a valid one kept."""
+    tuner = _cached_coverage_kernel
+    cached = triton.Config({'BK': cached_bk}, num_warps=4, num_stages=1)
+    config_data = {
+        'kwargs': cached.kwargs,
+        'num_warps': cached.num_warps,
+        'num_stages': cached.num_stages,
+        'num_ctas': cached.num_ctas,
+    }
+    y = torch.zeros(1, dtype=torch.int32, device=device)
+    key = AutotuneKey.build(tuner.arg_names, tuner.keys, (y,), {'K': K})
+    monkeypatch.setattr(cache_module, 'FLA_CACHE_MODE', FlaCacheMode(cache_source))
+    monkeypatch.setattr(cache_module, 'load_cached_config', lambda *args: config_data)
+    monkeypatch.setattr(tuner, 'cache', {})
+
+    tuner[(1,)](y, K=K)
+    allowed = _prune_dhu_configs(tuner.configs, {}, K=K)
+    assert tuner.best_config in allowed
+    assert y.item() == tuner.best_config.kwargs['BK']
+    assert tuner.cache[key.autotune_key] == tuner.best_config
+    if cached in allowed:
+        assert tuner.best_config == cached
+    else:
+        assert tuner.best_config != cached
+
+
+@pytest.mark.parametrize(('K', 'cached_bk'), [(128, 32), (192, 64), (256, 128)])
+def test_fla_cache_autotune_reuses_in_process_cache(K, cached_bk, monkeypatch):
+    """The in-process cache is only ever written with prune-valid configs, so it is reused as is."""
+    tuner = _cached_coverage_kernel
+    cached = triton.Config({'BK': cached_bk}, num_warps=4, num_stages=1)
+    y = torch.zeros(1, dtype=torch.int32, device=device)
+    key = AutotuneKey.build(tuner.arg_names, tuner.keys, (y,), {'K': K})
+    monkeypatch.setattr(cache_module, 'FLA_CACHE_MODE', FlaCacheMode.DISABLED)
+
+    def no_disk_lookup(*args):
+        raise AssertionError('an in-process cache hit must not read the disk cache')
+
+    monkeypatch.setattr(cache_module, 'load_cached_config', no_disk_lookup)
+    monkeypatch.setattr(tuner, 'cache', {key.autotune_key: cached})
+
+    # positional launch: the key must still resolve K for the prune
+    tuner[(1,)](y, K)
+    assert tuner.best_config == cached
+    assert y.item() == cached_bk

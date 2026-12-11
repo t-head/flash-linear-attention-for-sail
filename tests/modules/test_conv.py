@@ -630,21 +630,26 @@ def test_conv_non_contiguous_qkv(
     ],
 )
 @pytest.mark.parametrize('layout', ['strided', 'broadcast'])
-def test_conv_non_contiguous_dy(B: int, T: int, D: int, W: int, activation: str | None, dtype: torch.dtype, layout: str):
+@pytest.mark.parametrize('has_bias', [False, True])
+def test_conv_non_contiguous_dy(B: int, T: int, D: int, W: int, activation: str | None, dtype: torch.dtype, layout: str, has_bias: bool):
     torch.manual_seed(42)
     weight = torch.randn(D, W, device=device, dtype=dtype).requires_grad_(True)
     h0 = torch.randn(B, D, W, device=device, dtype=dtype).requires_grad_(True)
+    bias = torch.randn(D, device=device, dtype=dtype).requires_grad_(True) if has_bias else None
     ref_x = torch.randn(B, T, D, device=device, dtype=dtype, requires_grad=True)
     tri_x = ref_x.detach().clone().requires_grad_(True)
 
-    ref, _ = causal_conv1d(x=ref_x, weight=weight, initial_state=h0, activation=activation)
+    ref, _ = causal_conv1d(x=ref_x, weight=weight, bias=bias, initial_state=h0, activation=activation)
     dy = torch.randn_like(ref) if layout == 'strided' else torch.ones_like(ref)
     ref.backward(dy)
     ref_dx, ref_x.grad = ref_x.grad, None
     ref_dw, weight.grad = weight.grad, None
     ref_dh0, h0.grad = h0.grad, None
+    if has_bias:
+        ref_db, bias.grad = bias.grad, None
 
-    tri, _ = causal_conv1d(x=tri_x, weight=weight, initial_state=h0, activation=activation)
+    tri, _ = causal_conv1d(x=tri_x, weight=weight, bias=bias, initial_state=h0, activation=activation)
+    assert_close("y", ref, tri, 1e-3)
     if layout == 'strided':
         dy = torch.cat([dy, torch.zeros_like(dy), torch.zeros_like(dy)], dim=-1)[..., :D]
         assert not dy.is_contiguous()
@@ -654,10 +659,14 @@ def test_conv_non_contiguous_dy(B: int, T: int, D: int, W: int, activation: str 
     tri_dx, tri_x.grad = tri_x.grad, None
     tri_dw, weight.grad = weight.grad, None
     tri_dh0, h0.grad = h0.grad, None
+    if has_bias:
+        tri_db, bias.grad = bias.grad, None
 
     assert_close("dx", ref_dx, tri_dx, 1e-3)
     assert_close("dw", ref_dw, tri_dw, 1e-3)
     assert_close("dh0", ref_dh0, tri_dh0, 1e-3)
+    if has_bias:
+        assert_close("db", ref_db, tri_db, 1e-3)
 
 
 @pytest.mark.skipif(not IS_NVIDIA, reason='Gluon convolution requires NVIDIA')
@@ -718,6 +727,8 @@ def test_conv_backend_parity(
 
     monkeypatch.setenv('FLA_GLUON', '0')
     monkeypatch.setenv('FLA_CONV_GLUON', '0')
+    # parity is against the mainline kernel, not the PPU backend's rounding
+    monkeypatch.setattr('fla.utils.IS_PPU', False)
     ref, ref_ht = causal_conv1d(
         x=x,
         weight=weight,

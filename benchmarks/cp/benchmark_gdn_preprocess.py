@@ -11,7 +11,7 @@ Micro-benchmark for the GDN Context-Parallel (CP) pre-process kernels.
 Target kernels (v0.6.0 layout):
   - chunk_cp_fwd_kernel_h   (fla/ops/cp/chunk_fwd.py; computes h[K,V] and m[K,K])
   - chunk_cp_bwd_kernel_dh  (fla/ops/cp/chunk_bwd.py; computes dh[K,V] and dm[K,K])
-On the pre-split fork trees these lived in fla/ops/cp/chunk_delta_h.py as
+On the PPU backend these live in fla/ops/cp/backends/ppu/chunk_delta_h.py as
 pre_process_fwd_kernel_merged / pre_process_bwd_kernel_merged.
 
 Unlike the benchmarks/ops GDN runner (which does NOT pass a cp_context and
@@ -58,6 +58,8 @@ from datetime import datetime
 
 import torch
 import triton
+
+from fla.utils import IS_PPU
 
 # RCP_LN2 = 1 / ln(2); GDN passes g already scaled by this into chunk cumsum.
 RCP_LN2 = 1.4426950408889634
@@ -194,7 +196,10 @@ def _bv_is_autotuned(kernel):
 
 def _split_stage_kernels(phase):
     """Stage kernels of the split path, or None on trees that predate it."""
-    from fla.ops.cp import chunk_delta_h as m
+    try:
+        from fla.ops.cp.backends.ppu import chunk_delta_h as m
+    except ImportError:
+        return None
     names = {
         "fwd": ("pre_process_fwd_stage1_h", "pre_process_fwd_stage2_m"),
         "bwd": ("pre_process_bwd_stage1_dh", "pre_process_bwd_stage2_dm_v2"),
@@ -232,6 +237,21 @@ def make_fwd_launch(inp, T, H, variant="merged"):
                 T=T, H=H, HV=HV, K=K, V=V, BT=BT, BK1=BK, USE_BG=False,
             )
         return launch, (stage1, stage2), hm
+
+    if IS_PPU:
+        # PPU merged pre-process with its measured BLOCK_SIZE/num_warps autotune space
+        from fla.ops.cp.backends.ppu.chunk_delta_h import pre_process_fwd_kernel_merged as ppu_merged
+
+        def ppu_grid(meta):
+            return ((triton.cdiv(V, meta["BLOCK_SIZE"]) + triton.cdiv(K, meta["BLOCK_SIZE"])) * HV,)
+
+        def launch():
+            ppu_merged[ppu_grid](
+                k=inp["k"], v=inp["v"], w=inp["w"], g=inp["g"], gk=None, bg=None,
+                u=inp["v"], hm=hm, cu_seqlens=cu, T=T, H=H, HV=HV, K=K, V=V,
+                BT=BT, BK1=BK, MULTI_SEQS=False,
+            )
+        return launch, ppu_merged, hm
 
     if _bv_is_autotuned(chunk_cp_fwd_kernel_h):
 
@@ -288,6 +308,21 @@ def make_bwd_launch(inp, T, H, variant="merged"):
                 T=T, H=H, HV=HV, K=K, V=V, BT=BT, BK1=BK, USE_BG=False,
             )
         return launch, (stage1, stage2), dhm
+
+    if IS_PPU:
+        # PPU merged bwd pre-process; BLOCK_SIZE is host-picked as in chunk_cp_bwd_dh_ppu
+        from fla.ops.cp.backends.ppu.chunk_delta_h import pre_process_bwd_kernel_merged as ppu_merged
+        BS = 32 if K <= 64 else 64
+        ppu_grid = (triton.cdiv(V, BS) + triton.cdiv(K, BS), HV)
+
+        def launch():
+            ppu_merged[ppu_grid](
+                q=inp["q"], k=inp["k"], w=inp["w"], g=inp["g"], gk=None,
+                do=inp["do"], dhm=dhm, dv=inp["dv"], cu_seqlens=cu,
+                scale=inp["scale"], T=T, H=H, HV=HV, K=K, V=V,
+                BT=BT, BK1=BK, BLOCK_SIZE=BS, USE_BG=False,
+            )
+        return launch, ppu_merged, dhm
 
     # Mirror the production wrapper (chunk_cp_bwd_dh): BV is a hand-set constant,
     # USE_BG is passed explicitly (the bwd heuristics do not derive it).
@@ -434,8 +469,11 @@ def run_kernel_mode(args, device, dtype):
 # ---------------------------------------------------------------------------
 def _select_variant(variant, H):
     """Pin the CP pre-process gates so one arm of the A/B can be measured."""
-    from fla.ops.cp import chunk_delta_h as ck
-    if not hasattr(ck, "_SPLIT_HEADS"):
+    try:
+        from fla.ops.cp.backends.ppu import chunk_delta_h as ck
+    except ImportError:
+        ck = None
+    if ck is None or not hasattr(ck, "_SPLIT_HEADS"):
         # v0.6.0 upstream has no merged/split gate: the CP wrappers always run
         # the chunk_cp_* kernels, so both arms measure the production path.
         print(f"[cp-e2e] variant={variant}: no split gate in this tree; "
