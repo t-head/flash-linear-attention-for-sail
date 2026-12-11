@@ -876,6 +876,24 @@ def cmd_bench(args):
                         except Exception as e:  # noqa: BLE001 - keep the e2e numbers
                             rec["cp_error"] = f"{type(e).__name__}: {e}"
                             print(f"[cp] {pfx} T={T:6d}  ERROR {rec['cp_error']}", flush=True)
+                    # recompute_w_u reads A and g, which each arm's own producers
+                    # compute by a different algorithm. Record what those tensors
+                    # hold, so a kernel-time difference can be told from a data
+                    # difference; k is the control that must come out identical.
+                    try:
+                        from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
+                        from fla.ops.utils import chunk_local_cumsum
+                        from fla.ops.utils.constant import RCP_LN2
+                        g_cum = chunk_local_cumsum(d["g"], chunk_size=CHUNK, scale=RCP_LN2,
+                                                   cu_seqlens=d["cu_seqlens"])
+                        _, _, A_mat = chunk_gated_delta_rule_fwd_intra(
+                            k=d["k"], v=d["v"], g=g_cum, beta=d["beta"],
+                            cu_seqlens=d["cu_seqlens"], chunk_size=CHUNK)
+                        rec["inputs"] = {"A": _tensor_stats(A_mat), "g": _tensor_stats(g_cum),
+                                         "k": _tensor_stats(d["k"])}
+                        del g_cum, A_mat
+                    except Exception as e:  # noqa: BLE001 - a diagnostic must not lose the point
+                        rec["inputs_error"] = f"{type(e).__name__}: {e}"
                     del d, fwd_fn, bwd_fn
                     print(f"[grid] {pfx} T={T:6d}  e2e_fwd={rec['e2e']['fwd']:.3f} "
                           f"e2e_bwd={rec['e2e']['bwd']:.3f} total={rec['e2e']['total']:.3f} "
@@ -1326,6 +1344,21 @@ def canon_rows(rec, phase):
         cur["ms"] += row.get("ms") or 0.0
         cur["count"] += row.get("count") or 0.0
     return out
+
+
+def _tensor_stats(x):
+    """Zero/subnormal counts and the absolute range of one tensor.
+
+    bf16 and fp32 share the fp32 exponent range, so one threshold covers both:
+    below it a value is subnormal and can take a slow arithmetic path.
+    """
+    a = x.detach().abs()
+    pos = a > 0
+    n = int(pos.sum().item())
+    return dict(dtype=str(x.dtype), numel=a.numel(), zeros=a.numel() - n,
+                subnormal=int((pos & (a < 2.0 ** -126)).sum().item()),
+                min_abs=float(a.masked_fill(~pos, float("inf")).min()) if n else 0.0,
+                max_abs=float(a.max()))
 
 
 def autotune_winners():
