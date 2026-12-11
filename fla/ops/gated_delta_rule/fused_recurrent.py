@@ -62,6 +62,12 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     HAS_DT_BIAS: tl.constexpr,
     APPLY_BETA_SIGMOID: tl.constexpr,
     ALLOW_NEG_EIGVAL: tl.constexpr,
+    state_indices=None,
+    SINGLE_TOKEN: tl.constexpr = False,
+    PRECOMPUTED_DECAY: tl.constexpr = False,
+    Q_STRIDE: tl.constexpr = 0,
+    K_STRIDE: tl.constexpr = 0,
+    V_STRIDE: tl.constexpr = 0,
 ):
     pid = tl.program_id(0).to(tl.int64)
     NV = tl.cdiv(V, BV)
@@ -69,17 +75,33 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
 
-    if IS_VARLEN:
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        T = eos - bos
+    if SINGLE_TOKEN and state_indices is not None and not IS_VARLEN:
+        # Validation has already mapped each packed token to its pool slot, including graph padding.
+        bos = i_n
+        slot = tl.load(state_indices + i_n).to(tl.int64)
+        if slot < 0:
+            return
+        i_nh = slot * HV + i_hv
     else:
-        bos, eos = i_n * T, i_n * T + T
+        if IS_VARLEN:
+            bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+            T = eos - bos
+        else:
+            bos, eos = i_n * T, i_n * T + T
+        if state_indices is not None:
+            # Empty requests can have sentinel indices.
+            if T == 0:
+                return
+            i_nh = tl.load(state_indices + i_n).to(tl.int64) * HV + i_hv
+    sq: tl.constexpr = Q_STRIDE if Q_STRIDE else H * K
+    sk: tl.constexpr = K_STRIDE if K_STRIDE else H * K
+    sv: tl.constexpr = V_STRIDE if V_STRIDE else HV * V
     o_k = tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
 
-    p_q = q + (bos * H + i_h) * K + o_k
-    p_k = k + (bos * H + i_h) * K + o_k
-    p_v = v + (bos * HV + i_hv) * V + o_v
+    p_q = q + bos * sq + i_h * K + o_k
+    p_k = k + bos * sk + i_h * K + o_k
+    p_v = v + bos * sv + i_hv * V + o_v
     if USE_G:
         p_g = g + bos * HV + i_hv
     if USE_GK:
@@ -111,7 +133,7 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
             p_h0 = h0 + i_nh * K*V + o_k[:, None] * V + o_v[None, :]
         b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
-    for _ in tl.range(0, T):
+    for _ in tl.range(0, 1 if SINGLE_TOKEN else T):
         b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
@@ -135,7 +157,7 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
                 if HAS_DT_BIAS:
                     b_g = b_g + tl.load(dt_bias + i_hv).to(tl.float32)
                 b_g = -exp(b_A) * softplus(b_g)
-            b_h *= exp(b_g)
+            b_h *= b_g if PRECOMPUTED_DECAY else exp(b_g)
 
         if USE_GK:
             b_gk = tl.load(p_gk, mask=mask_k, other=0).to(tl.float32)
@@ -161,9 +183,9 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
             b_o = tl.sum(b_h * b_q[:, None], 0)
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
-        p_q += H*K
-        p_k += H*K
-        p_v += HV*V
+        p_q += sq
+        p_k += sk
+        p_v += sv
         if USE_G:
             p_g += HV
         if USE_GK:
@@ -199,22 +221,30 @@ def fused_recurrent_gated_delta_rule_fwd(
     allow_neg_eigval: bool = False,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
+    *,
+    state_indices: torch.Tensor | None = None,
+    single_token: bool = False,
+    precomputed_decay: bool = False,
+    output: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK = triton.next_power_of_2(K)
     BV = min(8, triton.next_power_of_2(V)) if gv is None else triton.next_power_of_2(V)
+    if single_token and cu_seqlens is None and state_indices is not None:
+        N = T
     NV = triton.cdiv(V, BV)
 
-    o = torch.empty_like(v)
-    if output_final_state:
-        if state_v_first:
-            final_state = q.new_empty(N, HV, V, K, dtype=torch.float32)
-        else:
-            final_state = q.new_empty(N, HV, K, V, dtype=torch.float32)
+    if state_indices is not None:
+        o = output if output is not None else torch.zeros(v.shape, dtype=v.dtype, device=v.device)
+        final_state = initial_state
     else:
+        o = torch.empty_like(v)
         final_state = None
+        if output_final_state:
+            shape = (N, HV, V, K) if state_v_first else (N, HV, K, V)
+            final_state = q.new_empty(shape, dtype=torch.float32)
 
     grid = (NV * N * HV,)
     fused_recurrent_gated_delta_rule_fwd_kernel[grid](
@@ -244,6 +274,12 @@ def fused_recurrent_gated_delta_rule_fwd(
         APPLY_BETA_SIGMOID=use_beta_sigmoid_in_kernel,
         ALLOW_NEG_EIGVAL=allow_neg_eigval,
         STATE_V_FIRST=state_v_first,
+        state_indices=state_indices,
+        SINGLE_TOKEN=single_token,
+        PRECOMPUTED_DECAY=precomputed_decay,
+        Q_STRIDE=q.stride(1) if state_indices is not None else 0,
+        K_STRIDE=k.stride(1) if state_indices is not None else 0,
+        V_STRIDE=v.stride(1) if state_indices is not None else 0,
         num_warps=1,
         num_stages=3,
     )

@@ -1,0 +1,14 @@
+{
+  "kernel_name": "_wy_bwd_kernel",
+  "triton_version": "3.9.0",
+  "autotune_entries": {
+    "3a33aad6dfd8bfde59d5ba38104cbdde": {
+      "autotune_key": [16, 32, "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.float32"],
+      "config": {"kwargs": {}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
+    },
+    "ab68cbc879bc1c91e212dc95a95fda9d": {
+      "autotune_key": [16, 48, "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.float32"],
+      "config": {"kwargs": {}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
+    }
+  }
+}
