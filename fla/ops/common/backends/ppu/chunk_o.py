@@ -16,7 +16,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices
-from fla.ops.utils.cache import fla_cache_autotune
+from fla.ops.utils.cache import AutotuneKey, fla_cache_autotune
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.ops.utils.ppu import sum_group_heads
 from fla.utils import autotune_cache_kwargs
@@ -655,11 +655,14 @@ def chunk_bwd_dqkwg_ppu(
 
     # BK is autotuned; allocate dg with NK_MAX to accommodate all BK configs.
     # Dynamic grid: each config uses its own NK = cdiv(K, BK), no extra programs.
-    # restore_value + torch.zeros keeps the extra dg slices zero for configs with NK < NK_MAX.
+    # restore_value zero-fills the unused dg slices while autotune benchmarks.
+    # On a cache hit no benchmark/restore runs, so a cached config with NK == NK_MAX
+    # fully stores every slice and the initial zero-fill is dead: skip it. The first
+    # call and any cached NK < NK_MAX config still zero-fill below.
     NK_MAX = triton.cdiv(K, _DQKWG_BK_MIN)
     dq = q.new_empty(B, T, HV, K)
     dk = k.new_empty(B, T, HV, K)
-    dg = torch.zeros(NK_MAX, *g.shape, dtype=torch.float32, device=g.device) if g is not None else None
+    dg = torch.empty(NK_MAX, *g.shape, dtype=torch.float32, device=g.device) if g is not None else None
     dw = torch.empty_like(w) if w is not None else None
 
     def grid(meta):
@@ -683,7 +686,8 @@ def chunk_bwd_dqkwg_ppu(
             BT=BT,
             STATE_V_FIRST=state_v_first,
         )
-    chunk_bwd_kernel_dqkwg[grid](
+
+    dqkwg_kwargs = dict(
         q=q,
         k=k,
         v=v,
@@ -709,6 +713,23 @@ def chunk_bwd_dqkwg_ppu(
         BT=BT,
         STATE_V_FIRST=state_v_first,
     )
+    if dg is not None:
+        # Reconstruct the autotuner's cache key (launch kwargs + heuristic flags,
+        # in the order triton.heuristics appends them) to read the chosen config.
+        # A miss falls back to zero-filling, so this is safe by construction.
+        autotuner = chunk_bwd_kernel_dqkwg.fn
+        key_kwargs = dict(
+            dqkwg_kwargs,
+            USE_G=g is not None,
+            USE_G_GAMMA=g_gamma is not None,
+            USE_DW=False,
+            IS_VARLEN=cu_seqlens is not None,
+        )
+        key = AutotuneKey.build(autotuner.arg_names, autotuner.keys, (), key_kwargs)
+        best = autotuner.cache.get(key.autotune_key)
+        if best is None or triton.cdiv(K, best.kwargs['BK']) != NK_MAX:
+            dg.zero_()
+    chunk_bwd_kernel_dqkwg[grid](**dqkwg_kwargs)
 
     if H != HV:
         dq = sum_group_heads(dq, HV // H)
