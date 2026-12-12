@@ -1328,19 +1328,49 @@ def prepare_wy_repr_bwd_ref(
 def test_prepare_wy_repr_bwd_config_guard(K):
     """PPU sweeps the WY bwd tiles in the autotuner and drops the small BK tiles once K > 192."""
     from fla.ops.gated_delta_rule.backends.ppu import wy_fast as ppu_wy_fast
+    from fla.utils import IS_PPU_M890
 
     options = ppu_wy_fast._wy_bwd_autotune_kwargs()
     configs = options['configs']
+    # The extra M890 tiles are board-gated, so pin each board's own list instead of
+    # one shared list: on M890 the guard must also cover the appended BV sweep.
     expected = [
         (32, 32, 2, 2), (32, 32, 2, 4), (16, 32, 4, 3), (16, 32, 4, 4),
         (64, 32, 4, 2), (64, 32, 4, 3), (128, 32, 8, 2), (128, 32, 8, 3),
     ]
+    # K > 192 keeps BK >= 64 only; the appended M890 tiles interleave BK values,
+    # so the surviving list is pinned per board rather than sliced off the front.
+    expected_kept = [
+        (64, 32, 4, 2), (64, 32, 4, 3), (128, 32, 8, 2), (128, 32, 8, 3),
+    ]
+    if IS_PPU_M890:
+        expected += [
+            (32, 64, 4, 2), (32, 64, 4, 3), (32, 64, 8, 2), (32, 64, 8, 3),
+            (64, 64, 4, 2), (64, 64, 4, 3), (64, 64, 8, 2), (64, 64, 8, 3),
+            (32, 128, 4, 2), (32, 128, 4, 3), (32, 128, 8, 2), (32, 128, 8, 3),
+            (64, 128, 4, 2), (64, 128, 4, 3), (64, 128, 8, 2), (64, 128, 8, 3),
+            (16, 16, 2, 2), (16, 16, 2, 3), (16, 16, 2, 4),
+            (16, 16, 4, 2), (16, 16, 4, 3), (16, 16, 4, 4),
+            (32, 16, 2, 2), (32, 16, 2, 3), (32, 16, 2, 4),
+            (32, 16, 4, 2), (32, 16, 4, 3), (32, 16, 4, 4),
+            (64, 16, 2, 2), (64, 16, 2, 3), (64, 16, 2, 4),
+            (64, 16, 4, 2), (64, 16, 4, 3), (64, 16, 4, 4),
+        ]
+        expected_kept = [
+            (64, 32, 4, 2), (64, 32, 4, 3), (128, 32, 8, 2), (128, 32, 8, 3),
+            (64, 64, 4, 2), (64, 64, 4, 3), (64, 64, 8, 2), (64, 64, 8, 3),
+            (64, 128, 4, 2), (64, 128, 4, 3), (64, 128, 8, 2), (64, 128, 8, 3),
+            (64, 16, 2, 2), (64, 16, 2, 3), (64, 16, 2, 4),
+            (64, 16, 4, 2), (64, 16, 4, 3), (64, 16, 4, 4),
+        ]
     assert [(c.kwargs['BK'], c.kwargs['BV'], c.num_warps, c.num_stages) for c in configs] == expected
     assert options['key'] == ['H', 'HV', 'K', 'V', 'BT', 'IS_VARLEN']
     prune = options['prune_configs_by']['early_config_prune']
     assert prune is ppu_wy_fast._prune_wy_bwd_configs
     kept = prune(configs, {}, K=K)
-    assert kept == (configs[4:] if K > 192 else configs)
+    assert [(c.kwargs['BK'], c.kwargs['BV'], c.num_warps, c.num_stages) for c in kept] == (
+        expected_kept if K > 192 else expected
+    )
 
 
 @pytest.mark.parametrize('ppu', [False, True])
