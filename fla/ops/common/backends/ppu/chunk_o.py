@@ -16,10 +16,10 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices
-from fla.ops.utils.cache import fla_cache_autotune
+from fla.ops.utils.cache import AutotuneKey, fla_cache_autotune
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.ops.utils.ppu import sum_group_heads
-from fla.utils import autotune_cache_kwargs
+from fla.utils import IS_PPU_M890, autotune_cache_kwargs
 
 # Minimum BK value in chunk_bwd_kernel_dqkwg autotune configs.
 # Must match the smallest BK in the autotune configs below.
@@ -153,6 +153,34 @@ def _prune_dqkwg_configs(configs, named_args, **kwargs):
     return configs
 
 
+def _dqkwg_autotune_configs():
+    """dqkwg candidate space; M890 pairs BK=128 with a narrow V tile.
+
+    BK=128 halves NK and with it the per-program prologue/epilogue (the [BT,BT]
+    b_ds masking/exp2 and the q/k loads). That only pays at BV=32: wider V tiles
+    stage enough shared memory to cap residency at one block per CU, while BV=32
+    leaves room for two. Registers/thread are unchanged.
+    """
+    configs = [
+        triton.Config({'BK': 128, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
+        for ns in [2, 3, 4, 5, 6]
+        for mr in [128, 192, 255]
+    ] + [
+        triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
+        for ns in [5, 6]
+        for mr in [192]
+    ]
+    if IS_PPU_M890:
+        # Only measured winners are listed: every extra candidate is compiled and
+        # benchmarked on the first call at a new autotune key.
+        configs += [
+            triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=ns, maxnreg=mr)
+            for ns in [3, 4]
+            for mr in [128, 192]
+        ]
+    return configs
+
+
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
@@ -241,15 +269,7 @@ def chunk_bwd_kernel_dw(
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=[
-        triton.Config({'BK': 128, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
-        for ns in [2, 3, 4, 5, 6]
-        for mr in [128, 192, 255]
-    ] + [
-        triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
-        for ns in [5, 6]
-        for mr in [192]
-    ],
+    configs=_dqkwg_autotune_configs(),
     key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_G_GAMMA', 'USE_DW', 'STATE_V_FIRST'],
     prune_configs_by={'early_config_prune': _prune_dqkwg_configs},
     restore_value=['dg'],
@@ -489,8 +509,18 @@ def chunk_bwd_kernel_dv_local(
     USE_G_GAMMA: tl.constexpr,
     USE_A: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    HEAD_MAJOR: tl.constexpr,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    if HEAD_MAJOR:
+        # Blocks dispatch program_id(0)-fastest, so the plain order co-schedules NT time
+        # chunks of one head. Head-major order co-schedules the heads of one time chunk
+        # instead: they share the GQA group's q/k rows and their do/dv rows are adjacent.
+        # Each block still does the same work.
+        nt = tl.num_programs(0).to(tl.int64)
+        i_b, i_h = i_bh // HV, i_bh % HV
+        lin = i_h * nt + i_t
+        i_t, i_bh = lin // HV, i_b * HV + lin % HV
     i_b, i_h = i_bh // HV, i_bh % HV
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -600,6 +630,8 @@ def chunk_bwd_dv_local_ppu(
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
 ) -> torch.Tensor:
+    from fla.utils import IS_PPU_M890
+
     B, T, H, K, V, HV = *k.shape, do.shape[-1], do.shape[2]
     BT = chunk_size
     if chunk_indices is None and cu_seqlens is not None:
@@ -625,6 +657,7 @@ def chunk_bwd_dv_local_ppu(
         K=K,
         V=V,
         BT=BT,
+        HEAD_MAJOR=IS_PPU_M890,
         **_dv_local_tile_kwargs(K, V),
     )
     return dv
@@ -655,11 +688,14 @@ def chunk_bwd_dqkwg_ppu(
 
     # BK is autotuned; allocate dg with NK_MAX to accommodate all BK configs.
     # Dynamic grid: each config uses its own NK = cdiv(K, BK), no extra programs.
-    # restore_value + torch.zeros keeps the extra dg slices zero for configs with NK < NK_MAX.
+    # restore_value zero-fills the unused dg slices while autotune benchmarks.
+    # On a cache hit no benchmark/restore runs, so a cached config with NK == NK_MAX
+    # fully stores every slice and the initial zero-fill is dead: skip it. The first
+    # call and any cached NK < NK_MAX config still zero-fill below.
     NK_MAX = triton.cdiv(K, _DQKWG_BK_MIN)
     dq = q.new_empty(B, T, HV, K)
     dk = k.new_empty(B, T, HV, K)
-    dg = torch.zeros(NK_MAX, *g.shape, dtype=torch.float32, device=g.device) if g is not None else None
+    dg = torch.empty(NK_MAX, *g.shape, dtype=torch.float32, device=g.device) if g is not None else None
     dw = torch.empty_like(w) if w is not None else None
 
     def grid(meta):
@@ -683,7 +719,8 @@ def chunk_bwd_dqkwg_ppu(
             BT=BT,
             STATE_V_FIRST=state_v_first,
         )
-    chunk_bwd_kernel_dqkwg[grid](
+
+    dqkwg_kwargs = dict(
         q=q,
         k=k,
         v=v,
@@ -709,6 +746,23 @@ def chunk_bwd_dqkwg_ppu(
         BT=BT,
         STATE_V_FIRST=state_v_first,
     )
+    if dg is not None:
+        # Reconstruct the autotuner's cache key (launch kwargs + heuristic flags,
+        # in the order triton.heuristics appends them) to read the chosen config.
+        # A miss falls back to zero-filling, so this is safe by construction.
+        autotuner = chunk_bwd_kernel_dqkwg.fn
+        key_kwargs = dict(
+            dqkwg_kwargs,
+            USE_G=g is not None,
+            USE_G_GAMMA=g_gamma is not None,
+            USE_DW=False,
+            IS_VARLEN=cu_seqlens is not None,
+        )
+        key = AutotuneKey.build(autotuner.arg_names, autotuner.keys, (), key_kwargs)
+        best = autotuner.cache.get(key.autotune_key)
+        if best is None or triton.cdiv(K, best.kwargs['BK']) != NK_MAX:
+            dg.zero_()
+    chunk_bwd_kernel_dqkwg[grid](**dqkwg_kwargs)
 
     if H != HV:
         dq = sum_group_heads(dq, HV // H)
