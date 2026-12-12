@@ -19,6 +19,11 @@ from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 
 RECOMPUTE_W_U_NUM_WARPS = [2, 4, 8]
 
+# M890P: heads vary fastest so the GQA-group heads sharing a k tile run
+# back-to-back and hit L2 (the chunk-fastest order spaces them NT apart).
+# The launchers read this same constant so the grid order cannot drift.
+_SWAP_GRID = tl.constexpr(IS_PPU_M890)
+
 
 def _prune_rwu_fwd_configs(configs, named_args, **kwargs):
     """The 128-column tile was measured at H >= 64. Below that it is a candidate
@@ -89,7 +94,10 @@ def recompute_w_u_fwd_kernel(
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    if _SWAP_GRID:
+        i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    else:
+        i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -195,7 +203,10 @@ def prepare_wy_repr_bwd_kernel(
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    if _SWAP_GRID:
+        i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    else:
+        i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -327,7 +338,8 @@ def recompute_w_u_fwd_ppu(
 
     w = k.new_empty(B, T, HV, K)
     u = torch.empty_like(v)
-    recompute_w_u_fwd_kernel[(NT, B*HV)](
+    grid = (B*HV, NT) if _SWAP_GRID.value else (NT, B*HV)
+    recompute_w_u_fwd_kernel[grid](
         k=k,
         v=v,
         beta=beta,
@@ -368,7 +380,8 @@ def prepare_wy_repr_bwd_ppu(
     dv = torch.empty_like(v)
     dg = torch.empty_like(g) if g is not None else None
     db = torch.empty_like(beta)
-    prepare_wy_repr_bwd_kernel[(NT, B * HV)](
+    grid = (B * HV, NT) if _SWAP_GRID.value else (NT, B * HV)
+    prepare_wy_repr_bwd_kernel[grid](
         k=k,
         v=v,
         beta=beta,
