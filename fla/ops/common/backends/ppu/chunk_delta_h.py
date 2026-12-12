@@ -26,34 +26,25 @@ from fla.utils import IS_PPU_M890, autotune_cache_kwargs
 # PPU-verified expanded num_warps space (seq=8K, heads=16..128).
 GATED_DELTA_RULE_FWD_H_NUM_WARPS = [4, 8, 16]
 
-# The grid is B*HV*cdiv(V,BV) with a sequential chunk loop, so at B=1 and small HV
-# even BV=32 leaves CUs idle on the 39-CU M890P. BV=16 doubles the program count
-# without touching any reduction order. M890-only: 810E keeps the swept list.
-# num_warps=2 and num_stages=1 on the narrow tiles never won a measured shape.
-_FWD_H_BV = [16, 32, 64, 128] if IS_PPU_M890 else [32, 64, 128]
-
-# The chunk loop carries h, but the w/k/v/g loads of chunk i+1 do not depend on
-# it, so deeper software pipelining can hide more of the load latency that keeps
-# the narrow-tile winner scheduler-starved. M890-only: 810E keeps [2, 3, 4].
-_FWD_H_NUM_STAGES = [2, 3, 4, 5, 6] if IS_PPU_M890 else [2, 3, 4]
-
 # 810E keeps the historical list (no BK kwarg; the kernel's BK defaults to 64,
 # which specializes to exactly the previous fixed 64-wide K split).
 _FWD_H_CONFIGS = [
     triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
     for num_warps in GATED_DELTA_RULE_FWD_H_NUM_WARPS
-    for num_stages in _FWD_H_NUM_STAGES
-    for BV in _FWD_H_BV
+    for num_stages in [2, 3, 4]
+    for BV in [32, 64, 128]
 ]
 if IS_PPU_M890:
-    # BK=128 folds the two 64-wide K blocks into one: half the w/k aiu_loads,
-    # half the h stores and half the dots per chunk, attacking the memory-pipe
-    # pressure of the narrow-BV winner. Same fp32 accumulation, same k order.
+    # BV=16 doubles the program count the sequential chunk loop needs at small HV;
+    # BK=128 folds the two 64-wide K blocks into one, halving the w/k loads, h
+    # stores and dots per chunk. Same fp32 accumulation and k order. Listed
+    # explicitly because every candidate is compiled on the first call at a new key.
     _FWD_H_CONFIGS += [
-        triton.Config({'BV': BV, 'BK': 128}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in GATED_DELTA_RULE_FWD_H_NUM_WARPS
-        for num_stages in _FWD_H_NUM_STAGES
-        for BV in _FWD_H_BV
+        triton.Config({'BV': 16, 'BK': 128}, num_warps=4, num_stages=2),
+        triton.Config({'BV': 16, 'BK': 128}, num_warps=4, num_stages=3),
+        triton.Config({'BV': 16, 'BK': 128}, num_warps=8, num_stages=3),
+        triton.Config({'BV': 16, 'BK': 128}, num_warps=8, num_stages=4),
+        triton.Config({'BV': 32, 'BK': 128}, num_warps=8, num_stages=3),
     ]
 
 
@@ -432,26 +423,13 @@ _DHU_CONFIGS = [
     triton.Config({'BV': 128, 'BK': 64}, num_warps=4, num_stages=2),
 ]
 if IS_PPU_M890:
-    # Same grid-fill rationale as _FWD_H_BV: BV=16/32 raise the program count at
-    # small HV. K coverage stays with _prune_dhu_configs (4*BK >= K, BK >= 128
-    # for K > 192), which drops the narrow-BK entries on wide heads.
+    # BK=64 halves the number of statically unrolled [BK,BV] fp32 K groups, and the
+    # narrower BV tiles raise the program count at small HV. K coverage stays with
+    # _prune_dhu_configs (4*BK >= K, BK >= 128 for K > 192). Only measured winners
+    # are listed: each extra candidate is compiled on the first call at a new key.
     _DHU_CONFIGS += [
-        triton.Config({'BV': 32, 'BK': 32}, num_warps=4, num_stages=2),
-        triton.Config({'BV': 32, 'BK': 32}, num_warps=4, num_stages=1),
-        triton.Config({'BV': 32, 'BK': 32}, num_warps=8, num_stages=2),
-        triton.Config({'BV': 32, 'BK': 64}, num_warps=4, num_stages=2),
-        triton.Config({'BV': 32, 'BK': 64}, num_warps=8, num_stages=2),
-        triton.Config({'BV': 32, 'BK': 128}, num_warps=8, num_stages=2),
-        triton.Config({'BV': 16, 'BK': 32}, num_warps=2, num_stages=2),
-        triton.Config({'BV': 16, 'BK': 32}, num_warps=4, num_stages=2),
-        triton.Config({'BV': 16, 'BK': 32}, num_warps=4, num_stages=1),
-        triton.Config({'BV': 16, 'BK': 64}, num_warps=2, num_stages=2),
         triton.Config({'BV': 16, 'BK': 64}, num_warps=4, num_stages=2),
-        triton.Config({'BV': 16, 'BK': 128}, num_warps=4, num_stages=2),
-        triton.Config({'BV': 16, 'BK': 128}, num_warps=8, num_stages=2),
-        # K is unrolled into ceil(K/BK) static [BK,BV] fp32 accumulators, so at K=128
-        # BK=64 replaces four 32-wide groups with two 64-wide ones: half the load/store/dot
-        # groups per chunk for the same accumulator total, grid and bytes moved.
+        triton.Config({'BV': 32, 'BK': 64}, num_warps=8, num_stages=2),
         triton.Config({'BV': 64, 'BK': 64}, num_warps=8, num_stages=2),
     ]
 

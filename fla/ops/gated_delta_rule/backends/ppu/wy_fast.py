@@ -19,9 +19,8 @@ from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 
 RECOMPUTE_W_U_NUM_WARPS = [2, 4, 8]
 
-# M890P: heads vary fastest so the GQA-group heads sharing a k tile run
-# back-to-back and hit L2 (the chunk-fastest order spaces them NT apart).
-# The launchers read this same constant so the grid order cannot drift.
+# M890P: heads on the fastest grid axis run the GQA-group heads sharing a k tile
+# back-to-back. The launchers read this same constant so the grid cannot drift.
 _SWAP_GRID = tl.constexpr(IS_PPU_M890)
 
 
@@ -164,25 +163,11 @@ def _wy_bwd_autotune_kwargs():
         triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=3),
     ]
     if IS_PPU_M890:
-        # M890P: the fine V tile BK32/BV16 (nw2/ns3) is the measured winner at every
-        # goal shape. It trades theoretical occupancy for locality and latency
-        # hiding (L2 hit 5.8->26.1%, No-Eligible 48.8->33.8% at HV32), so the space
-        # offers finer and wider BV rather than only the board's dot-N width.
-        # Any BV != 32 repartitions the fp32 db/dA reductions (same precision,
-        # different order -- not bitwise-identical).
-        configs += [
-            triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-            for BV in [64, 128]
-            for BK in [32, 64]
-            for num_warps in [4, 8]
-            for num_stages in [2, 3]
-        ]
-        configs += [
-            triton.Config({'BK': BK, 'BV': 16}, num_warps=num_warps, num_stages=num_stages)
-            for BK in [16, 32, 64]
-            for num_warps in [2, 4]
-            for num_stages in [2, 3, 4]
-        ]
+        # A finer V tile trades occupancy for L2 locality and latency hiding on the
+        # GQA-shared k tile. BV != 32 repartitions the fp32 db/dA reductions: same
+        # precision, different summation order. BK < 64, so early_config_prune still
+        # drops this tile once K > 192.
+        configs.append(triton.Config({'BK': 32, 'BV': 16}, num_warps=2, num_stages=3))
     return {
         'configs': configs,
         'key': ['H', 'HV', 'K', 'V', 'BT', 'IS_VARLEN'],
