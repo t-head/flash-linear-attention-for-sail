@@ -157,11 +157,9 @@ def _dqkwg_autotune_configs():
     """dqkwg candidate space; M890 pairs BK=128 with a narrow V tile.
 
     BK=128 halves NK and with it the per-program prologue/epilogue (the [BT,BT]
-    b_ds masking/exp2 and the q/k loads), ~20% fewer executed instructions. On
-    M890 that only pays at BV=32: at BK=128, BV=64/128 stage 131KB of shared
-    memory per block (Block Limit Shared Mem 1, occupancy 12.5%) while BV=32
-    stages <=107KB (limit 2, occupancy 25%). Registers/thread are unchanged --
-    the win is instruction count, not latency hiding.
+    b_ds masking/exp2 and the q/k loads). That only pays at BV=32: wider V tiles
+    stage enough shared memory to cap residency at one block per CU, while BV=32
+    leaves room for two. Registers/thread are unchanged.
     """
     configs = [
         triton.Config({'BK': 128, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
@@ -173,13 +171,12 @@ def _dqkwg_autotune_configs():
         for mr in [192]
     ]
     if IS_PPU_M890:
+        # Only measured winners are listed: every extra candidate is compiled and
+        # benchmarked on the first call at a new autotune key.
         configs += [
             triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=ns, maxnreg=mr)
-            for ns in [2, 3, 4]
-            for mr in [128, 192, 255]
-        ] + [
-            triton.Config({'BK': 64, 'BV': 32}, num_warps=8, num_stages=ns, maxnreg=192)
-            for ns in [4, 5]
+            for ns in [3, 4]
+            for mr in [128, 192]
         ]
     return configs
 
@@ -517,10 +514,9 @@ def chunk_bwd_kernel_dv_local(
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     if HEAD_MAJOR:
         # Blocks dispatch program_id(0)-fastest, so the plain order co-schedules NT time
-        # chunks of a single head. Head-major order co-schedules the heads of one time
-        # chunk instead: they share the GQA group's q/k rows and their do/dv rows are
-        # adjacent, which lifts cache reuse in a kernel that is memory-pipe bound
-        # (Mem Busy 99%, Max Bandwidth 61%). Each block still does the same work.
+        # chunks of one head. Head-major order co-schedules the heads of one time chunk
+        # instead: they share the GQA group's q/k rows and their do/dv rows are adjacent.
+        # Each block still does the same work.
         nt = tl.num_programs(0).to(tl.int64)
         i_b, i_h = i_bh // HV, i_bh % HV
         lin = i_h * nt + i_t
