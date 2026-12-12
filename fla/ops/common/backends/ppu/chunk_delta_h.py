@@ -449,6 +449,10 @@ if IS_PPU_M890:
         triton.Config({'BV': 16, 'BK': 64}, num_warps=4, num_stages=2),
         triton.Config({'BV': 16, 'BK': 128}, num_warps=4, num_stages=2),
         triton.Config({'BV': 16, 'BK': 128}, num_warps=8, num_stages=2),
+        # K is unrolled into ceil(K/BK) static [BK,BV] fp32 accumulators, so at K=128
+        # BK=64 replaces four 32-wide groups with two 64-wide ones: half the load/store/dot
+        # groups per chunk for the same accumulator total, grid and bytes moved.
+        triton.Config({'BV': 64, 'BK': 64}, num_warps=8, num_stages=2),
     ]
 
 
