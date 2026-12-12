@@ -152,18 +152,39 @@ def _prune_wy_bwd_configs(configs, named_args, **kwargs):
 
 
 def _wy_bwd_autotune_kwargs():
+    configs = [
+        triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=2),
+        triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=4),
+        triton.Config({'BK': 16, 'BV': 32}, num_warps=4, num_stages=3),
+        triton.Config({'BK': 16, 'BV': 32}, num_warps=4, num_stages=4),
+        # Large-K hardening tiles; only active when K > 192 via early_config_prune.
+        triton.Config({'BK': 64, 'BV': 32}, num_warps=4, num_stages=2),
+        triton.Config({'BK': 64, 'BV': 32}, num_warps=4, num_stages=3),
+        triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=2),
+        triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=3),
+    ]
+    if IS_PPU_M890:
+        # M890P: the fine V tile BK32/BV16 (nw2/ns3) is the measured winner at every
+        # goal shape. It trades theoretical occupancy for locality and latency
+        # hiding (L2 hit 5.8->26.1%, No-Eligible 48.8->33.8% at HV32), so the space
+        # offers finer and wider BV rather than only the board's dot-N width.
+        # Any BV != 32 repartitions the fp32 db/dA reductions (same precision,
+        # different order -- not bitwise-identical).
+        configs += [
+            triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
+            for BV in [64, 128]
+            for BK in [32, 64]
+            for num_warps in [4, 8]
+            for num_stages in [2, 3]
+        ]
+        configs += [
+            triton.Config({'BK': BK, 'BV': 16}, num_warps=num_warps, num_stages=num_stages)
+            for BK in [16, 32, 64]
+            for num_warps in [2, 4]
+            for num_stages in [2, 3, 4]
+        ]
     return {
-        'configs': [
-            triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=2),
-            triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=4),
-            triton.Config({'BK': 16, 'BV': 32}, num_warps=4, num_stages=3),
-            triton.Config({'BK': 16, 'BV': 32}, num_warps=4, num_stages=4),
-            # Large-K hardening tiles; only active when K > 192 via early_config_prune.
-            triton.Config({'BK': 64, 'BV': 32}, num_warps=4, num_stages=2),
-            triton.Config({'BK': 64, 'BV': 32}, num_warps=4, num_stages=3),
-            triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=2),
-            triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=3),
-        ],
+        'configs': configs,
         'key': ['H', 'HV', 'K', 'V', 'BT', 'IS_VARLEN'],
         'prune_configs_by': {'early_config_prune': _prune_wy_bwd_configs},
     }
