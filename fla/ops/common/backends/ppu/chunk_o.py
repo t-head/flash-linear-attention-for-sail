@@ -489,8 +489,19 @@ def chunk_bwd_kernel_dv_local(
     USE_G_GAMMA: tl.constexpr,
     USE_A: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    HEAD_MAJOR: tl.constexpr,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    if HEAD_MAJOR:
+        # Blocks dispatch program_id(0)-fastest, so the plain order co-schedules NT time
+        # chunks of a single head. Head-major order co-schedules the heads of one time
+        # chunk instead: they share the GQA group's q/k rows and their do/dv rows are
+        # adjacent, which lifts cache reuse in a kernel that is memory-pipe bound
+        # (Mem Busy 99%, Max Bandwidth 61%). Each block still does the same work.
+        nt = tl.num_programs(0).to(tl.int64)
+        i_b, i_h = i_bh // HV, i_bh % HV
+        lin = i_h * nt + i_t
+        i_t, i_bh = lin // HV, i_b * HV + lin % HV
     i_b, i_h = i_bh // HV, i_bh % HV
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -600,6 +611,8 @@ def chunk_bwd_dv_local_ppu(
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
 ) -> torch.Tensor:
+    from fla.utils import IS_PPU_M890
+
     B, T, H, K, V, HV = *k.shape, do.shape[-1], do.shape[2]
     BT = chunk_size
     if chunk_indices is None and cu_seqlens is not None:
@@ -625,6 +638,7 @@ def chunk_bwd_dv_local_ppu(
         K=K,
         V=V,
         BT=BT,
+        HEAD_MAJOR=IS_PPU_M890,
         **_dv_local_tile_kwargs(K, V),
     )
     return dv
