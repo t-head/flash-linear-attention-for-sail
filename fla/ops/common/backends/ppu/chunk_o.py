@@ -19,7 +19,7 @@ from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import AutotuneKey, fla_cache_autotune
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.ops.utils.ppu import sum_group_heads
-from fla.utils import autotune_cache_kwargs
+from fla.utils import IS_PPU_M890, autotune_cache_kwargs
 
 # Minimum BK value in chunk_bwd_kernel_dqkwg autotune configs.
 # Must match the smallest BK in the autotune configs below.
@@ -153,6 +153,37 @@ def _prune_dqkwg_configs(configs, named_args, **kwargs):
     return configs
 
 
+def _dqkwg_autotune_configs():
+    """dqkwg candidate space; M890 pairs BK=128 with a narrow V tile.
+
+    BK=128 halves NK and with it the per-program prologue/epilogue (the [BT,BT]
+    b_ds masking/exp2 and the q/k loads), ~20% fewer executed instructions. On
+    M890 that only pays at BV=32: at BK=128, BV=64/128 stage 131KB of shared
+    memory per block (Block Limit Shared Mem 1, occupancy 12.5%) while BV=32
+    stages <=107KB (limit 2, occupancy 25%). Registers/thread are unchanged --
+    the win is instruction count, not latency hiding.
+    """
+    configs = [
+        triton.Config({'BK': 128, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
+        for ns in [2, 3, 4, 5, 6]
+        for mr in [128, 192, 255]
+    ] + [
+        triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
+        for ns in [5, 6]
+        for mr in [192]
+    ]
+    if IS_PPU_M890:
+        configs += [
+            triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=ns, maxnreg=mr)
+            for ns in [2, 3, 4]
+            for mr in [128, 192, 255]
+        ] + [
+            triton.Config({'BK': 64, 'BV': 32}, num_warps=8, num_stages=ns, maxnreg=192)
+            for ns in [4, 5]
+        ]
+    return configs
+
+
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
@@ -241,15 +272,7 @@ def chunk_bwd_kernel_dw(
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=[
-        triton.Config({'BK': 128, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
-        for ns in [2, 3, 4, 5, 6]
-        for mr in [128, 192, 255]
-    ] + [
-        triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
-        for ns in [5, 6]
-        for mr in [192]
-    ],
+    configs=_dqkwg_autotune_configs(),
     key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_G_GAMMA', 'USE_DW', 'STATE_V_FIRST'],
     prune_configs_by={'early_config_prune': _prune_dqkwg_configs},
     restore_value=['dg'],
