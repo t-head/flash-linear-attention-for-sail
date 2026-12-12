@@ -20,10 +20,16 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2
 from fla.ops.utils.ppu import _aiu_enabled_for
-from fla.utils import autotune_cache_kwargs
+from fla.utils import IS_PPU_M890, autotune_cache_kwargs
 
 # PPU-verified expanded num_warps space (seq=8K, heads=16..128).
 GATED_DELTA_RULE_FWD_H_NUM_WARPS = [4, 8, 16]
+
+# The grid is B*HV*cdiv(V,BV) with a sequential chunk loop, so at B=1 and small HV
+# even BV=32 leaves CUs idle on the 39-CU M890P. BV=16 doubles the program count
+# without touching any reduction order. M890-only: 810E keeps the swept list.
+# num_warps=2 and num_stages=1 on the narrow tiles never won a measured shape.
+_FWD_H_BV = [16, 32, 64, 128] if IS_PPU_M890 else [32, 64, 128]
 
 
 @triton.heuristics({
@@ -39,7 +45,7 @@ GATED_DELTA_RULE_FWD_H_NUM_WARPS = [4, 8, 16]
         triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in GATED_DELTA_RULE_FWD_H_NUM_WARPS
         for num_stages in [2, 3, 4]
-        for BV in [32, 64, 128]
+        for BV in _FWD_H_BV
     ],
     key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
@@ -387,6 +393,44 @@ def _prune_dhu_configs(configs, named_args, **kwargs):
     return configs
 
 
+# PPU-verified best BK/BV configs (seq=8K, heads=16..128): BK is autotuned
+# jointly with BV, replacing the stock kernel's fixed 64-wide K split.
+_DHU_CONFIGS = [
+    triton.Config({'BV': 128, 'BK': 128}, num_warps=16, num_stages=2),
+    triton.Config({'BV': 128, 'BK': 32}, num_warps=8, num_stages=2),
+    # lower register pressure (nw=4, ns=1)
+    triton.Config({'BV': 128, 'BK': 32}, num_warps=4, num_stages=2),
+    triton.Config({'BV': 128, 'BK': 32}, num_warps=4, num_stages=1),
+    triton.Config({'BV': 128, 'BK': 32}, num_warps=8, num_stages=1),
+    # smaller BV=64 to halve shared mem & dh accumulator regs
+    triton.Config({'BV': 64, 'BK': 32}, num_warps=4, num_stages=2),
+    triton.Config({'BV': 64, 'BK': 32}, num_warps=4, num_stages=1),
+    triton.Config({'BV': 64, 'BK': 32}, num_warps=8, num_stages=2),
+    # BK=64 (fewer K-loop iterations)
+    triton.Config({'BV': 128, 'BK': 64}, num_warps=8, num_stages=2),
+    triton.Config({'BV': 128, 'BK': 64}, num_warps=4, num_stages=2),
+]
+if IS_PPU_M890:
+    # Same grid-fill rationale as _FWD_H_BV: BV=16/32 raise the program count at
+    # small HV. K coverage stays with _prune_dhu_configs (4*BK >= K, BK >= 128
+    # for K > 192), which drops the narrow-BK entries on wide heads.
+    _DHU_CONFIGS += [
+        triton.Config({'BV': 32, 'BK': 32}, num_warps=4, num_stages=2),
+        triton.Config({'BV': 32, 'BK': 32}, num_warps=4, num_stages=1),
+        triton.Config({'BV': 32, 'BK': 32}, num_warps=8, num_stages=2),
+        triton.Config({'BV': 32, 'BK': 64}, num_warps=4, num_stages=2),
+        triton.Config({'BV': 32, 'BK': 64}, num_warps=8, num_stages=2),
+        triton.Config({'BV': 32, 'BK': 128}, num_warps=8, num_stages=2),
+        triton.Config({'BV': 16, 'BK': 32}, num_warps=2, num_stages=2),
+        triton.Config({'BV': 16, 'BK': 32}, num_warps=4, num_stages=2),
+        triton.Config({'BV': 16, 'BK': 32}, num_warps=4, num_stages=1),
+        triton.Config({'BV': 16, 'BK': 64}, num_warps=2, num_stages=2),
+        triton.Config({'BV': 16, 'BK': 64}, num_warps=4, num_stages=2),
+        triton.Config({'BV': 16, 'BK': 128}, num_warps=4, num_stages=2),
+        triton.Config({'BV': 16, 'BK': 128}, num_warps=8, num_stages=2),
+    ]
+
+
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
     'USE_GK': lambda args: args['gk'] is not None,
@@ -395,23 +439,7 @@ def _prune_dhu_configs(configs, named_args, **kwargs):
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    # PPU-verified best BK/BV configs (seq=8K, heads=16..128): BK is autotuned
-    # jointly with BV, replacing the stock kernel's fixed 64-wide K split.
-    configs=[
-        triton.Config({'BV': 128, 'BK': 128}, num_warps=16, num_stages=2),
-        triton.Config({'BV': 128, 'BK': 32}, num_warps=8, num_stages=2),
-        # lower register pressure (nw=4, ns=1)
-        triton.Config({'BV': 128, 'BK': 32}, num_warps=4, num_stages=2),
-        triton.Config({'BV': 128, 'BK': 32}, num_warps=4, num_stages=1),
-        triton.Config({'BV': 128, 'BK': 32}, num_warps=8, num_stages=1),
-        # smaller BV=64 to halve shared mem & dh accumulator regs
-        triton.Config({'BV': 64, 'BK': 32}, num_warps=4, num_stages=2),
-        triton.Config({'BV': 64, 'BK': 32}, num_warps=4, num_stages=1),
-        triton.Config({'BV': 64, 'BK': 32}, num_warps=8, num_stages=2),
-        # BK=64 (fewer K-loop iterations)
-        triton.Config({'BV': 128, 'BK': 64}, num_warps=8, num_stages=2),
-        triton.Config({'BV': 128, 'BK': 64}, num_warps=4, num_stages=2),
-    ],
+    configs=_DHU_CONFIGS,
     # BV/BK stay out of the key since PPU shapes are fixed, so re-tuning per V
     # width is pure overhead.
     key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'STATE_V_FIRST'],
