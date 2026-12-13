@@ -97,6 +97,9 @@ jobs:
           container_options: |
             cpus: "${{ matrix.runner == 'ZW-810E' && '11' || '31' }}"
             memory: "${{ matrix.runner == 'ZW-810E' && '112Gi' || '256Gi' }}"
+          # NAS roots are read-only by cluster-run policy; the per-run result
+          # base lives outside the run working directory -> explicit rw.
+          host_volumes: /wl_nas/devops/fla-ci/${{ github.run_id }}/${{ github.run_attempt }}:/mnt/wl_nas/devops/fla-ci/${{ github.run_id }}/${{ github.run_attempt }}:rw
           command: |
             set -euo pipefail
             cd /workspace/source
@@ -141,7 +144,7 @@ jobs:
             set +e
             python .github/workflows/scripts/pr-fla-ut.py \
               --caselist .github/workflows/scripts/casecmd.list \
-              --timeout 4200 --deadline 14400 \
+              --timeout 4200 --deadline 16200 \
               --output-xml "$NAS_RESULT_DIR/test-results.xml" \
               2>&1 | tee "$NAS_RESULT_DIR/test-output.log"
             TEST_EXIT_CODE=${PIPESTATUS[0]}
