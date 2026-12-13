@@ -243,6 +243,7 @@ def chunk_bwd_kernel_dw(
     BV: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    TRANSPOSED: tl.constexpr,
 ):
     i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
     i_bh = tl.program_id(1).to(tl.int64)
@@ -264,32 +265,54 @@ def chunk_bwd_kernel_dw(
     h += (i_tg * HV + i_h).to(tl.int64) * K * V
     dw += (bos * HV + i_h) * K
 
-    b_dw = tl.zeros([BT, BK], dtype=tl.float32)
-
     o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
     m_t = o_t < T
     o_k = i_k * BK + tl.arange(0, BK)
     m_k = o_k < K
     m_qk = m_t[:, None] & m_k[None, :]
-    for i_v in range(tl.cdiv(V, BV)):
-        o_v = i_v * BV + tl.arange(0, BV)
-        m_v = o_v < V
-        m_hv = m_t[:, None] & m_v[None, :]
-        p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
-        if STATE_V_FIRST:
-            p_h = h + o_v[:, None] * K + o_k[None, :]
-        else:
-            p_h = h + o_v[:, None] + o_k[None, :] * V
-        m_h = m_v[:, None] & m_k[None, :]
-        # [BT, BV]
-        b_dv = tl.load(p_dv, mask=m_hv, other=0.0)
-        # [BV, BK]
-        b_h = tl.load(p_h, mask=m_h, other=0.0)
-        # [BT, BV] @ [BV, BK] -> [BT, BK]
-        b_dw += tl.dot(b_dv, b_h.to(b_dv.dtype))
+    if TRANSPOSED:
+        # Accumulate dw^T so h is read in its native [K, V] order; the transpose
+        # moves to the small dv operand and the store stays coalesced along K.
+        b_dw = tl.zeros([BK, BT], dtype=tl.float32)
+        for i_v in range(tl.cdiv(V, BV)):
+            o_v = i_v * BV + tl.arange(0, BV)
+            m_v = o_v < V
+            m_hv = m_t[:, None] & m_v[None, :]
+            p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
+            if STATE_V_FIRST:
+                p_h = h + o_v[None, :] * K + o_k[:, None]
+            else:
+                p_h = h + o_v[None, :] + o_k[:, None] * V
+            m_h = m_k[:, None] & m_v[None, :]
+            # [BT, BV]
+            b_dv = tl.load(p_dv, mask=m_hv, other=0.0)
+            # [BK, BV]
+            b_h = tl.load(p_h, mask=m_h, other=0.0)
+            # [BK, BV] @ [BV, BT] -> [BK, BT]
+            b_dw += tl.dot(b_h.to(b_dv.dtype), tl.trans(b_dv))
+        p_dw = dw + o_k[:, None] + o_t[None, :] * (HV*K)
+        tl.store(p_dw, -b_dw.to(p_dw.dtype.element_ty), mask=m_k[:, None] & m_t[None, :])
+    else:
+        b_dw = tl.zeros([BT, BK], dtype=tl.float32)
+        for i_v in range(tl.cdiv(V, BV)):
+            o_v = i_v * BV + tl.arange(0, BV)
+            m_v = o_v < V
+            m_hv = m_t[:, None] & m_v[None, :]
+            p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
+            if STATE_V_FIRST:
+                p_h = h + o_v[:, None] * K + o_k[None, :]
+            else:
+                p_h = h + o_v[:, None] + o_k[None, :] * V
+            m_h = m_v[:, None] & m_k[None, :]
+            # [BT, BV]
+            b_dv = tl.load(p_dv, mask=m_hv, other=0.0)
+            # [BV, BK]
+            b_h = tl.load(p_h, mask=m_h, other=0.0)
+            # [BT, BV] @ [BV, BK] -> [BT, BK]
+            b_dw += tl.dot(b_dv, b_h.to(b_dv.dtype))
 
-    p_dw = dw + o_t[:, None] * (HV*K) + o_k[None, :]
-    tl.store(p_dw, -b_dw.to(p_dw.dtype.element_ty), mask=m_qk)
+        p_dw = dw + o_t[:, None] * (HV*K) + o_k[None, :]
+        tl.store(p_dw, -b_dw.to(p_dw.dtype.element_ty), mask=m_qk)
 
 
 @triton.jit
@@ -758,6 +781,10 @@ def chunk_bwd_dqkwg_ppu(
             V=V,
             BT=BT,
             STATE_V_FIRST=state_v_first,
+            # Transposed accumulator: the native-order h load cuts shared-memory
+            # staging conflicts. It pays only at large HV; below that the
+            # narrow-BV native body stays faster.
+            TRANSPOSED=IS_PPU_810E and HV >= 32,
         )
 
     dqkwg_kwargs = dict(
