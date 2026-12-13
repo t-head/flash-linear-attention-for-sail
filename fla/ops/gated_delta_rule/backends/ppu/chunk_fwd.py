@@ -17,7 +17,7 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.ops.utils.op import exp2
 from fla.ops.utils.solve_tril import solve_tril
-from fla.utils import IS_PPU_M890, IS_TF32_SUPPORTED, autotune_cache_kwargs
+from fla.utils import IS_PPU_810E, IS_PPU_M890, IS_TF32_SUPPORTED, autotune_cache_kwargs
 
 if IS_TF32_SUPPORTED:
     SOLVE_TRIL_DOT_PRECISION = tl.constexpr('tf32')
@@ -34,7 +34,8 @@ SOLVE_TRIL_DIAG_PRECISION = tl.constexpr('tf32x3' if IS_TF32_SUPPORTED else 'iee
 # first call returns, and BK=128 is far more expensive to compile than it is to
 # run: on ZW-810E it turned the chunk_solve UT from 13 s into 211 s. BK=128 and
 # 4 stages never won a measured shape, so the 890P grid keeps the winner
-# (BK=64 / 1 warp / 2 stages) and drops them; other boards keep the upstream one.
+# (BK=64 / 1 warp / 2 stages) and drops them; other boards keep the upstream
+# grid, and the 810E adds a single-stage variant of its winner.
 if IS_PPU_M890:
     _KKT_SOLVE_CONFIGS = [
         triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
@@ -42,6 +43,16 @@ if IS_PPU_M890:
         for num_warps in [1, 2]
         for num_stages in [2, 3]
     ]
+elif IS_PPU_810E:
+    # The k loop runs only K/BK iterations, so there is little load latency to
+    # hide, while extra pipeline stages double-buffer the k tiles in shared
+    # memory and add TSM load conflicts on an already busy memory pipe. Keep
+    # the upstream grid and add a single-stage variant of its winner.
+    _KKT_SOLVE_CONFIGS = [
+        triton.Config({'BK': BK}, num_warps=num_warps)
+        for BK in [32, 64]
+        for num_warps in [1, 2, 4]
+    ] + [triton.Config({'BK': 64}, num_warps=1, num_stages=1)]
 else:
     _KKT_SOLVE_CONFIGS = [
         triton.Config({'BK': BK}, num_warps=num_warps)

@@ -19,7 +19,7 @@ from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import AutotuneKey, fla_cache_autotune
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.ops.utils.ppu import sum_group_heads
-from fla.utils import IS_PPU_M890, autotune_cache_kwargs
+from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 
 # Minimum BK value in chunk_bwd_kernel_dqkwg autotune configs.
 # Must match the smallest BK in the autotune configs below.
@@ -154,7 +154,7 @@ def _prune_dqkwg_configs(configs, named_args, **kwargs):
 
 
 def _dqkwg_autotune_configs():
-    """dqkwg candidate space; M890 pairs BK=128 with a narrow V tile.
+    """dqkwg candidate space; M890 and 810E pair BK=128 with a narrow V tile.
 
     BK=128 halves NK and with it the per-program prologue/epilogue (the [BT,BT]
     b_ds masking/exp2 and the q/k loads). That only pays at BV=32: wider V tiles
@@ -177,6 +177,11 @@ def _dqkwg_autotune_configs():
             triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=ns, maxnreg=mr)
             for ns in [3, 4]
             for mr in [128, 192]
+        ]
+    if IS_PPU_810E:
+        # Same mechanism, but only this one variant won a measured 810E shape.
+        configs += [
+            triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=4, maxnreg=128),
         ]
     return configs
 
@@ -638,7 +643,7 @@ def chunk_bwd_dv_local_ppu(
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
 ) -> torch.Tensor:
-    from fla.utils import IS_PPU_M890
+    from fla.utils import IS_PPU_810E, IS_PPU_M890
 
     B, T, H, K, V, HV = *k.shape, do.shape[-1], do.shape[2]
     BT = chunk_size
@@ -665,7 +670,9 @@ def chunk_bwd_dv_local_ppu(
         K=K,
         V=V,
         BT=BT,
-        HEAD_MAJOR=IS_PPU_M890,
+        # Head-major dispatch needs enough value heads per chunk to pay off;
+        # at small HV the reordered window regresses in the full bwd pipeline.
+        HEAD_MAJOR=IS_PPU_M890 or (IS_PPU_810E and HV >= 8),
         **_dv_local_tile_kwargs(K, V),
     )
     return dv
