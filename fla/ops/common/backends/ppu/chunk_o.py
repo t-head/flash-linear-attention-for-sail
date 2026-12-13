@@ -186,18 +186,43 @@ def _dqkwg_autotune_configs():
     return configs
 
 
+def _dw_autotune_configs():
+    """dw candidate space.
+
+    M890P pins the steady-state launch geometry (nw=4/ns=3, BV=64): the kernel
+    is memory-pipe bound and the runtime pick among near-tied configs is
+    unstable, so the pick is forced rather than benchmarked. BK is pruned to the
+    K tile so non-128 K still adapts. 810E keeps the full sweep it was tuned on.
+    """
+    if IS_PPU_M890:
+        return [
+            triton.Config({'BK': bk, 'BV': 64}, num_warps=4, num_stages=3)
+            for bk in [64, 128]
+        ]
+    return [
+        triton.Config({'BK': bk, 'BV': bv}, num_warps=nw, num_stages=ns)
+        for bk in [64, 128] for bv in [32, 64, 128]
+        for nw in [4, 8] for ns in [2, 3, 4]
+    ]
+
+
+def _prune_dw_configs(configs, named_args, **kwargs):
+    """Force the M890P dw pick to the K-matched tile, skipping the device sweep."""
+    if IS_PPU_M890:
+        bk = min(max(triton.next_power_of_2(kwargs.get('K', 128)), 16), 128)
+        sel = [c for c in configs if c.kwargs.get('BK') == bk]
+        if sel:
+            return sel
+    return configs
+
+
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=[
-        triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for BK in [64, 128]
-        for BV in [32, 64, 128]
-        for num_warps in [4, 8]
-        for num_stages in [2, 3, 4]
-    ],
+    configs=_dw_autotune_configs(),
     key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
+    prune_configs_by={'early_config_prune': _prune_dw_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
