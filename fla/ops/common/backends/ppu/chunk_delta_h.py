@@ -8,8 +8,8 @@
 """Gated delta rule chunk-state kernels for PPU (T-Head ZW boards).
 
 PPU variant of the shared blockdim64 kernels: AIU staging for the repeatedly-read
-k/w blocks, an expanded fwd config space (M890 also sweeps the K-split width BK),
-and a jointly autotuned BK/BV dhu sweep.
+k/w blocks, an expanded fwd config space (M890 also sweeps the K-split width BK
+and times the fwd_h candidates warm), and a jointly autotuned BK/BV dhu sweep.
 """
 
 import torch
@@ -57,6 +57,44 @@ if IS_PPU_810E:
     ]
 
 
+def _m890_fwd_h_bench(fn, quantiles=None, **kwargs):
+    """Time a fwd_h candidate warm, the way the op is actually called.
+
+    Triton's default benchmarker clears L2 before every repetition. This kernel
+    reads the w/k/v tiles its producers have just written and is bound by the
+    shared-memory pipe rather than DRAM, so a flushed sweep ranks the tiles by a
+    cost the kernel never pays in situ. Keeping the repetitions resident restores
+    the production ordering. Cold-path only: the autotuner calls this once per key.
+    """
+    fn()
+    torch.cuda.synchronize()
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(5):
+        fn()
+    end.record()
+    torch.cuda.synchronize()
+    estimate_ms = max(start.elapsed_time(end) / 5, 1e-3)
+    for _ in range(max(1, int(5.0 / estimate_ms))):
+        fn()
+    events = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+              for _ in range(max(8, int(20.0 / estimate_ms)))]
+    for s, e in events:
+        s.record()
+        fn()
+        e.record()
+    torch.cuda.synchronize()
+    times = sorted(s.elapsed_time(e) for s, e in events)
+
+    def q(p):
+        idx = p * (len(times) - 1)
+        lo = int(idx)
+        hi = min(lo + 1, len(times) - 1)
+        return times[lo] + (times[hi] - times[lo]) * (idx - lo)
+
+    return q(0.5) if quantiles is None else [q(p) for p in quantiles]
+
+
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
     'USE_GK': lambda args: args['gk'] is not None,
@@ -68,6 +106,7 @@ if IS_PPU_810E:
 @fla_cache_autotune(
     configs=_FWD_H_CONFIGS,
     key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
+    do_bench=_m890_fwd_h_bench if IS_PPU_M890 else None,
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
