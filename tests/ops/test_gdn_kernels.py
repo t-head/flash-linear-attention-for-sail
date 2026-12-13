@@ -1328,6 +1328,7 @@ def prepare_wy_repr_bwd_ref(
 def test_prepare_wy_repr_bwd_config_guard(K):
     """PPU sweeps the WY bwd tiles in the autotuner and drops the small BK tiles once K > 192."""
     from fla.ops.gated_delta_rule.backends.ppu import wy_fast as ppu_wy_fast
+    from fla.utils import IS_PPU_810E
 
     options = ppu_wy_fast._wy_bwd_autotune_kwargs()
     configs = options['configs']
@@ -1335,12 +1336,18 @@ def test_prepare_wy_repr_bwd_config_guard(K):
         (32, 32, 2, 2), (32, 32, 2, 4), (16, 32, 4, 3), (16, 32, 4, 4),
         (64, 32, 4, 2), (64, 32, 4, 3), (128, 32, 8, 2), (128, 32, 8, 3),
     ]
+    if IS_PPU_810E:
+        expected = expected + [(32, 16, 2, 3)]
     assert [(c.kwargs['BK'], c.kwargs['BV'], c.num_warps, c.num_stages) for c in configs] == expected
     assert options['key'] == ['H', 'HV', 'K', 'V', 'BT', 'IS_VARLEN']
     prune = options['prune_configs_by']['early_config_prune']
     assert prune is ppu_wy_fast._prune_wy_bwd_configs
-    kept = prune(configs, {}, K=K)
-    assert kept == (configs[4:] if K > 192 else configs)
+    kept = [(c.kwargs['BK'], c.kwargs['BV'], c.num_warps, c.num_stages) for c in prune(configs, {}, K=K)]
+    if K > 192:
+        # The 810E tile has BK=32, so the large-K survivor set is board-independent.
+        assert kept == [(64, 32, 4, 2), (64, 32, 4, 3), (128, 32, 8, 2), (128, 32, 8, 3)]
+    else:
+        assert kept == expected
 
 
 @pytest.mark.parametrize('ppu', [False, True])
