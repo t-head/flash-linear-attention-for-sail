@@ -221,6 +221,8 @@ def prepare_wy_repr_bwd_kernel(
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     SWAP_GRID: tl.constexpr,
+    EL: tl.constexpr,
+    EF: tl.constexpr,
 ):
     if SWAP_GRID:
         i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
@@ -254,14 +256,16 @@ def prepare_wy_repr_bwd_kernel(
         b_bg = b_b * b_g_exp
         b_dg = tl.zeros([BT], dtype=tl.float32)
 
+    # k/dw are re-read by the dk loop below; keep them resident while the
+    # streaming v/du pass runs. M890P only: the hint is a no-op elsewhere.
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = m_t[:, None] & (o_k[None, :] < K)
         p_k = k + (bos*H + i_h // (HV // H)) * K + o_t[:, None] * (H*K) + o_k[None, :]
         p_dw = dw + (bos*HV + i_h) * K + o_t[:, None] * (HV*K) + o_k[None, :]
         # [BT, BK]
-        b_k = tl.load(p_k, mask=m_k, other=0.0)
-        b_dw = tl.load(p_dw, mask=m_k, other=0.0)
+        b_k = tl.load(p_k, mask=m_k, other=0.0, eviction_policy=EL)
+        b_dw = tl.load(p_dw, mask=m_k, other=0.0, eviction_policy=EL)
         if USE_G:
             b_kbg = (b_k * b_bg[:, None]).to(b_dw.dtype)
         else:
@@ -277,9 +281,9 @@ def prepare_wy_repr_bwd_kernel(
         p_v = v + (bos*HV + i_h) * V + o_t[:, None] * (HV*V) + o_v[None, :]
         p_dv = dv + (bos*HV + i_h) * V + o_t[:, None] * (HV*V) + o_v[None, :]
         p_du = du + (bos*HV + i_h) * V + o_t[:, None] * (HV*V) + o_v[None, :]
-        b_v = tl.load(p_v, mask=m_v, other=0.0)
+        b_v = tl.load(p_v, mask=m_v, other=0.0, eviction_policy=EF)
         b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
-        b_du = tl.load(p_du, mask=m_v, other=0.0)
+        b_du = tl.load(p_du, mask=m_v, other=0.0, eviction_policy=EF)
         b_dA = tl.dot(b_du, tl.trans(b_vb), b_dA)
         b_dvb = tl.dot(b_A, b_du)
         b_dv = b_dvb * b_b[:, None]
@@ -424,6 +428,8 @@ def prepare_wy_repr_bwd_ppu(
         V=V,
         BT=BT,
         SWAP_GRID=swap,
+        EL="evict_last" if IS_PPU_M890 else "",
+        EF="evict_first" if IS_PPU_M890 else "",
     )
     if H != HV:
         dk = sum_group_heads(dk, HV // H)
