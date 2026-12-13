@@ -76,6 +76,14 @@ else:
         for num_warps in [1, 2, 4]
     ]
 
+# M890P: heads on the fastest grid axis run the GQA-group heads sharing a k tile
+# back-to-back. The launcher reads this same constant so the grid cannot drift.
+_SWAP_GRID = tl.constexpr(IS_PPU_M890)
+# Grid axes 1 and 2 are limited to 65535 blocks; axis 0 is not. Swapping puts NT on
+# axis 1, so the swap is only legal while NT fits there. Packed varlen inputs can
+# exceed it (one chunk per document), and those must keep NT on axis 0.
+_GRID_AXIS1_MAX = 65535
+
 
 @triton.jit
 def _nilpotent_inverse(b_N, m_I, BC: tl.constexpr, PRECISION: tl.constexpr):
@@ -156,6 +164,7 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     BK: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    SWAP_GRID: tl.constexpr = False,
 ):
     """
     Fused kernel: compute beta * K @ K^T (lower triangular) + solve_tril (I+A)^{-1} in one pass.
@@ -170,7 +179,10 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     4. Block merge to get full (I+A)^{-1}
     5. Write result to A (output)
     """
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    if SWAP_GRID:
+        i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    else:
+        i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
 
     if IS_VARLEN:
@@ -475,7 +487,9 @@ def chunk_gated_delta_rule_fwd_intra_ppu(
         BC = 16
         NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
         A = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype)
-        chunk_gated_delta_rule_fwd_kkt_solve_kernel[(NT, B * HV)](
+        swap = _SWAP_GRID.value and NT <= _GRID_AXIS1_MAX
+        grid = (B * HV, NT) if swap else (NT, B * HV)
+        chunk_gated_delta_rule_fwd_kkt_solve_kernel[grid](
             k=k,
             g=g,
             beta=beta,
@@ -488,6 +502,7 @@ def chunk_gated_delta_rule_fwd_intra_ppu(
             K=K,
             BT=BT,
             BC=BC,
+            SWAP_GRID=swap,
         )
     else:
         # Step 1: mathematically equivalent unfused kkt + solve_tril
