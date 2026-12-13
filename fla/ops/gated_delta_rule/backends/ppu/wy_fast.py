@@ -144,18 +144,25 @@ def _prune_wy_bwd_configs(configs, named_args, **kwargs):
 
 
 def _wy_bwd_autotune_kwargs():
+    configs = [
+        triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=2),
+        triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=4),
+        triton.Config({'BK': 16, 'BV': 32}, num_warps=4, num_stages=3),
+        triton.Config({'BK': 16, 'BV': 32}, num_warps=4, num_stages=4),
+        # Large-K hardening tiles; only active when K > 192 via early_config_prune.
+        triton.Config({'BK': 64, 'BV': 32}, num_warps=4, num_stages=2),
+        triton.Config({'BK': 64, 'BV': 32}, num_warps=4, num_stages=3),
+        triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=2),
+        triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=3),
+    ]
+    if IS_PPU_810E:
+        # Finer V tile with a deeper pipeline: smaller per-iteration operands
+        # hide load latency better (fewer stall cycles per issued instruction).
+        # Repartitions the fp32 db reduction (same precision, different
+        # summation order). BK=32 keeps it pruned at K > 192.
+        configs.append(triton.Config({'BK': 32, 'BV': 16}, num_warps=2, num_stages=3))
     return {
-        'configs': [
-            triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=2),
-            triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=4),
-            triton.Config({'BK': 16, 'BV': 32}, num_warps=4, num_stages=3),
-            triton.Config({'BK': 16, 'BV': 32}, num_warps=4, num_stages=4),
-            # Large-K hardening tiles; only active when K > 192 via early_config_prune.
-            triton.Config({'BK': 64, 'BV': 32}, num_warps=4, num_stages=2),
-            triton.Config({'BK': 64, 'BV': 32}, num_warps=4, num_stages=3),
-            triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=2),
-            triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=3),
-        ],
+        'configs': configs,
         'key': ['H', 'HV', 'K', 'V', 'BT', 'IS_VARLEN'],
         'prune_configs_by': {'early_config_prune': _prune_wy_bwd_configs},
     }
