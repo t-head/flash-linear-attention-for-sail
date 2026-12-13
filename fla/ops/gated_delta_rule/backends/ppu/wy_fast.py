@@ -42,9 +42,9 @@ def _rwu_fwd_autotune_kwargs():
             for num_stages in [2, 3, 4]
         ]
         configs.append(triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=1))  # H >= 64
-        # V=128 fits one full-width v pass, so the two-iteration BV=64 loop becomes a
-        # single wide dot and the memory pipe issues fewer, wider requests. BV is the
-        # dot's N dimension, so the BT contraction -- and the numerics -- are unchanged.
+        # V=128 fits one full-width v pass, collapsing the two-iteration BV=64 loop into
+        # a single wide dot: less loop overhead and better lane utilization on the memory
+        # pipe. BV is the dot's N dim, so the BT contraction and numerics are unchanged.
         configs.append(triton.Config({'BK': 64, 'BV': 128}, num_warps=4, num_stages=3))
         kwargs['prune_configs_by'] = {'early_config_prune': _prune_rwu_fwd_configs}
     elif IS_PPU_M890:
