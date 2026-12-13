@@ -138,6 +138,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     USE_AIU: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     BK: tl.constexpr = 64,
+    PREFETCH_V: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     NV = tl.cdiv(V, BV)
@@ -233,6 +234,22 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 m_h0_4 = m_k4[:, None] & m_v[None, :]
             b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
 
+    # The chunk recurrence is sequential, so a cold g/v load inside the loop puts
+    # its global latency on the critical path every iteration. On the narrow tiles
+    # carry both loads one chunk ahead: the extra registers fit there, while wide
+    # tiles already sit at the register cap and would spill the fp32 accumulators.
+    # The trailing prefetch past the last chunk is masked/clamped and never consumed.
+    if PREFETCH_V and BV <= 16:
+        o_t0 = tl.arange(0, BT).to(tl.int64)
+        m_t0 = o_t0 < T
+        p_v0 = v + o_t0[:, None] * (HV*V) + o_v[None, :]
+        b_v_reg = tl.load(p_v0, mask=m_t0[:, None] & m_v[None, :], other=0.0)
+        if USE_G:
+            last_idx0 = min(BT, T) - 1
+            b_g_last_reg = tl.load(g + (bos * HV + last_idx0 * HV + i_h).to(tl.int64)).to(tl.float32)
+            p_g0 = g + (bos * HV + i_h).to(tl.int64) + o_t0 * HV
+            b_g_reg = tl.load(p_g0, mask=m_t0, other=0.0).to(tl.float32)
+
     # main recurrence
     for i_t in range(NT):
         i_t_int64 = i_t.to(tl.int64)
@@ -273,7 +290,20 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), mask=m_h4)
 
         last_idx = min((i_t + 1) * BT, T) - 1
-        if USE_G:
+        if PREFETCH_V and BV <= 16:
+            b_v_in = b_v_reg
+            o_tn = o_t + BT
+            m_tn = o_tn < T
+            p_vn = v + o_tn[:, None] * (HV*V) + o_v[None, :]
+            b_v_reg = tl.load(p_vn, mask=m_tn[:, None] & m_v[None, :], other=0.0)
+            if USE_G:
+                b_g_last = b_g_last_reg
+                b_g = b_g_reg
+                last_idx_n = min((i_t + 2) * BT, T) - 1
+                b_g_last_reg = tl.load(g + (bos * HV + last_idx_n * HV + i_h).to(tl.int64)).to(tl.float32)
+                p_gn = g + (bos * HV + i_h).to(tl.int64) + o_tn * HV
+                b_g_reg = tl.load(p_gn, mask=m_tn, other=0.0).to(tl.float32)
+        elif USE_G:
             b_g_last = tl.load(g + (bos * HV + last_idx * HV + i_h).to(tl.int64)).to(tl.float32)
             p_g = g + (bos * HV + i_h).to(tl.int64) + o_t * HV
             b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
@@ -319,8 +349,11 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 b_v = tl.dot(b_w, tl.trans(b_h4).to(DT_W), b_v)
             else:
                 b_v = tl.dot(b_w, b_h4.to(DT_W), b_v)
-        p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
-        b_v = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v
+        if PREFETCH_V and BV <= 16:
+            b_v = b_v_in - b_v
+        else:
+            p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
+            b_v = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v
 
         if SAVE_NEW_VALUE:
             p_v = v_new + o_t[:, None] * (HV*V) + o_v[None, :]
@@ -920,6 +953,7 @@ def chunk_gated_delta_rule_fwd_h_ppu(
         BT=BT,
         STATE_V_FIRST=state_v_first,
         USE_AIU=_aiu_enabled_for(k, w),
+        PREFETCH_V=IS_PPU_810E,
     )
     return h, v_new, final_state
 
