@@ -422,7 +422,13 @@ def _prune_dhu_configs(configs, named_args, **kwargs):
         # BK=64 (fewer K-loop iterations)
         triton.Config({'BV': 128, 'BK': 64}, num_warps=8, num_stages=2),
         triton.Config({'BV': 128, 'BK': 64}, num_warps=4, num_stages=2),
-    ],
+    ] + ([
+        # 810E: the chunk recurrence is sequential per program, so at small HV the
+        # coarse-BV grids leave most CUs idle; a narrow BV tile raises the program
+        # count to fill the machine, and BK=64 halves the statically unrolled
+        # K-group instruction count per program.
+        triton.Config({'BV': 16, 'BK': 64}, num_warps=4, num_stages=2),
+    ] if IS_PPU_810E else []),
     # BV/BK stay out of the key since PPU shapes are fixed, so re-tuning per V
     # width is pure overhead.
     key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'STATE_V_FIRST'],
