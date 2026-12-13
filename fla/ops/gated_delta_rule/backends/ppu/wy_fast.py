@@ -21,11 +21,12 @@ RECOMPUTE_W_U_NUM_WARPS = [2, 4, 8]
 
 
 def _prune_rwu_fwd_configs(configs, named_args, **kwargs):
-    """The 128-column tile was measured at H >= 64. Below that it is a candidate
-    upstream's 64x64 sweep does not have, and autotune can pick it on a reading
-    that does not hold in steady state."""
+    """The nw8/ns1 128-column tile was measured at H >= 64; below that autotune can
+    pick it on a reading that does not hold in steady state. The nw4/ns3 128-column
+    tile is measured at the GQA shapes and stays for all H."""
     if kwargs.get('H', 0) < 64:
-        return [c for c in configs if c.kwargs.get('BV', 64) <= 64]
+        return [c for c in configs
+                if c.kwargs.get('BV', 64) <= 64 or (c.num_warps, c.num_stages) != (8, 1)]
     return configs
 
 
@@ -41,6 +42,10 @@ def _rwu_fwd_autotune_kwargs():
             for num_stages in [2, 3, 4]
         ]
         configs.append(triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=1))  # H >= 64
+        # V=128 fits one full-width v pass, so the two-iteration BV=64 loop becomes a
+        # single wide dot and the memory pipe issues fewer, wider requests. BV is the
+        # dot's N dimension, so the BT contraction -- and the numerics -- are unchanged.
+        configs.append(triton.Config({'BK': 64, 'BV': 128}, num_warps=4, num_stages=3))
         kwargs['prune_configs_by'] = {'early_config_prune': _prune_rwu_fwd_configs}
     elif IS_PPU_M890:
         configs = [
