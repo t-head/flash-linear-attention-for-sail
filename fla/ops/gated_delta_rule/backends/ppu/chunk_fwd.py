@@ -33,9 +33,10 @@ SOLVE_TRIL_DIAG_PRECISION = tl.constexpr('tf32x3' if IS_TF32_SUPPORTED else 'iee
 # fresh process pays for every config of every new (H, HV, K, BC) key before the
 # first call returns, and BK=128 is far more expensive to compile than it is to
 # run: on ZW-810E it turned the chunk_solve UT from 13 s into 211 s. BK=128 and
-# 4 stages never won a measured shape, so the 890P grid keeps the winner
+# 4 stages never won a measured 890P shape, so the 890P grid keeps the winner
 # (BK=64 / 1 warp / 2 stages) and drops them; other boards keep the upstream
-# grid, and the 810E adds a single-stage variant of its winner.
+# grid, and the 810E adds single-stage variants of its winner.
+_KKT_SOLVE_PRUNE = None
 if IS_PPU_M890:
     _KKT_SOLVE_CONFIGS = [
         triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
@@ -47,12 +48,27 @@ elif IS_PPU_810E:
     # The k loop runs only K/BK iterations, so there is little load latency to
     # hide, while extra pipeline stages double-buffer the k tiles in shared
     # memory and add TSM load conflicts on an already busy memory pipe. Keep
-    # the upstream grid and add a single-stage variant of its winner.
+    # the upstream grid and add single-stage variants of its winner. BK=128
+    # loads each full K row in one transaction instead of two half-row loads.
     _KKT_SOLVE_CONFIGS = [
         triton.Config({'BK': BK}, num_warps=num_warps)
         for BK in [32, 64]
         for num_warps in [1, 2, 4]
-    ] + [triton.Config({'BK': 64}, num_warps=1, num_stages=1)]
+    ] + [
+        triton.Config({'BK': 64}, num_warps=1, num_stages=1),
+        triton.Config({'BK': 128}, num_warps=1, num_stages=1),
+    ]
+
+    def _prune_kkt_solve_configs(configs, named_args, **kwargs):
+        # The full-width BK=128 tile needs enough value heads per chunk to pay
+        # off; at small HV autotune can pick it on a reading that does not hold
+        # in steady state, so keep it out of the sweep there.
+        hv = named_args.get('HV', kwargs.get('HV', 0))
+        if hv < 8:
+            return [c for c in configs if c.kwargs.get('BK') != 128]
+        return configs
+
+    _KKT_SOLVE_PRUNE = {'early_config_prune': _prune_kkt_solve_configs}
 else:
     _KKT_SOLVE_CONFIGS = [
         triton.Config({'BK': BK}, num_warps=num_warps)
@@ -120,6 +136,7 @@ def _tril_inverse_neumann(b_A, m_I, BC: tl.constexpr, PRECISION: tl.constexpr):
 @fla_cache_autotune(
     configs=_KKT_SOLVE_CONFIGS,
     key=['H', 'HV', 'K', 'BC'],
+    prune_configs_by=_KKT_SOLVE_PRUNE,
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
