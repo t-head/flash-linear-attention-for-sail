@@ -67,6 +67,7 @@ def chunk_fwd_kernel_o(
     USE_G_GAMMA: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    FOLD_O_SCALE: tl.constexpr,
 ):
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
@@ -138,9 +139,15 @@ def chunk_fwd_kernel_o(
     p_o = o + o_t[:, None] * (HV*V) + o_v[None, :]
 
     b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
-    # to fix mma -> mma layout conversion
-    # already solved by triton v3.2 or higher
-    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+    if FOLD_O_SCALE:
+        # Accumulate A@v into b_o and scale the sum once, so a second [BT, BV]
+        # fp32 temporary is not live alongside the inter-chunk accumulator.
+        # Measured equal to a separate fp32 add on 810E, so one form serves both.
+        b_o = tl.dot(b_A.to(b_v.dtype), b_v, b_o) * scale
+    else:
+        # to fix mma -> mma layout conversion
+        # already solved by triton v3.2 or higher
+        b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
 
 
@@ -702,6 +709,7 @@ def chunk_fwd_o_ppu(
         V=V,
         BT=BT,
         STATE_V_FIRST=state_v_first,
+        FOLD_O_SCALE=IS_PPU_810E or IS_PPU_M890,
     )
     return o
 
