@@ -434,7 +434,8 @@ _DHU_CONFIGS = [
 if IS_PPU_M890:
     # BK=64 halves the number of statically unrolled [BK,BV] fp32 K groups, and the
     # narrower BV tiles raise the program count at small HV. K coverage stays with
-    # _prune_dhu_configs (4*BK >= K, BK >= 128 for K > 192). Only measured winners
+    # _prune_dhu_configs (4*BK >= K, BK >= 128 for K > 192), so all three are pruned
+    # above K=192 and the wide-head list is the shared one. Only measured winners
     # are listed: each extra candidate is compiled on the first call at a new key.
     _DHU_CONFIGS += [
         triton.Config({'BV': 16, 'BK': 64}, num_warps=4, num_stages=2),
