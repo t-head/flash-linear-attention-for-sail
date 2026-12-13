@@ -25,11 +25,12 @@ _SWAP_GRID = tl.constexpr(IS_PPU_M890)
 
 
 def _prune_rwu_fwd_configs(configs, named_args, **kwargs):
-    """The 128-column tile was measured at H >= 64. Below that it is a candidate
-    upstream's 64x64 sweep does not have, and autotune can pick it on a reading
-    that does not hold in steady state."""
+    """The nw8/ns1 128-column tile was measured at H >= 64; below that autotune can
+    pick it on a reading that does not hold in steady state. The nw4/ns3 128-column
+    tile is measured at the GQA shapes and stays for all H."""
     if kwargs.get('H', 0) < 64:
-        return [c for c in configs if c.kwargs.get('BV', 64) <= 64]
+        return [c for c in configs
+                if c.kwargs.get('BV', 64) <= 64 or (c.num_warps, c.num_stages) != (8, 1)]
     return configs
 
 
@@ -45,6 +46,10 @@ def _rwu_fwd_autotune_kwargs():
             for num_stages in [2, 3, 4]
         ]
         configs.append(triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=1))  # H >= 64
+        # V=128 fits one full-width v pass, collapsing the two-iteration BV=64 loop into
+        # a single wide dot: less loop overhead and better lane utilization on the memory
+        # pipe. BV is the dot's N dim, so the BT contraction and numerics are unchanged.
+        configs.append(triton.Config({'BK': 64, 'BV': 128}, num_warps=4, num_stages=3))
         kwargs['prune_configs_by'] = {'early_config_prune': _prune_rwu_fwd_configs}
     elif IS_PPU_M890:
         configs = [
@@ -162,11 +167,13 @@ def _wy_bwd_autotune_kwargs():
         triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=2),
         triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=3),
     ]
-    if IS_PPU_M890:
-        # A finer V tile trades occupancy for L2 locality and latency hiding on the
-        # GQA-shared k tile. BV != 32 repartitions the fp32 db/dA reductions: same
-        # precision, different summation order. BK < 64, so early_config_prune still
-        # drops this tile once K > 192.
+    if IS_PPU_M890 or IS_PPU_810E:
+        # M890P: a finer V tile trades occupancy for L2 locality and latency hiding
+        # on the GQA-shared k tile. 810E is memory-pipe bound with the grid already
+        # full, so there the win is latency hiding alone, not L2.
+        # BV != 32 repartitions the fp32 db/dA reductions: same precision, different
+        # summation order. BK < 64, so early_config_prune still drops this tile once
+        # K > 192.
         configs.append(triton.Config({'BK': 32, 'BV': 16}, num_warps=2, num_stages=3))
     return {
         'configs': configs,
