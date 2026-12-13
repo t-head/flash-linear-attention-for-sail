@@ -16,7 +16,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices
-from fla.ops.utils.cache import fla_cache_autotune
+from fla.ops.utils.cache import AutotuneKey, fla_cache_autotune
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.ops.utils.ppu import sum_group_heads
 from fla.utils import IS_PPU_810E, autotune_cache_kwargs
@@ -636,6 +636,27 @@ def chunk_bwd_dv_local_ppu(
     return dv
 
 
+def _dqkwg_dg_fully_written(kw, K, NK_MAX):
+    """True only when the cached dqkwg config for this exact key writes every dg slice.
+
+    Rebuilds the autotuner key the way CachedAutotuner.run does (launch kwargs plus
+    the heuristic values the Heuristics wrapper appends). A cache miss, a key that
+    does not match, or any error yields False so the caller keeps the zero-fill path.
+    """
+    try:
+        at = chunk_bwd_kernel_dqkwg.fn
+        hkw = dict(kw)
+        hkw['USE_G'] = hkw['g'] is not None
+        hkw['USE_G_GAMMA'] = hkw['g_gamma'] is not None
+        hkw['USE_DW'] = hkw['dw'] is not None
+        hkw['IS_VARLEN'] = hkw['cu_seqlens'] is not None
+        key = AutotuneKey.build(at.arg_names, at.keys, (), hkw)
+        best = at.cache.get(key.autotune_key)
+        return best is not None and triton.cdiv(K, best.kwargs['BK']) == NK_MAX
+    except Exception:
+        return False
+
+
 def chunk_bwd_dqkwg_ppu(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -661,11 +682,11 @@ def chunk_bwd_dqkwg_ppu(
 
     # BK is autotuned; allocate dg with NK_MAX to accommodate all BK configs.
     # Dynamic grid: each config uses its own NK = cdiv(K, BK), no extra programs.
-    # restore_value + torch.zeros keeps the extra dg slices zero for configs with NK < NK_MAX.
+    # restore_value + zero-fill keeps the extra dg slices zero for configs with NK < NK_MAX.
     NK_MAX = triton.cdiv(K, _DQKWG_BK_MIN)
     dq = q.new_empty(B, T, HV, K)
     dk = k.new_empty(B, T, HV, K)
-    dg = torch.zeros(NK_MAX, *g.shape, dtype=torch.float32, device=g.device) if g is not None else None
+    dg = torch.empty(NK_MAX, *g.shape, dtype=torch.float32, device=g.device) if g is not None else None
     dw = torch.empty_like(w) if w is not None else None
 
     def grid(meta):
@@ -689,32 +710,17 @@ def chunk_bwd_dqkwg_ppu(
             BT=BT,
             STATE_V_FIRST=state_v_first,
         )
-    chunk_bwd_kernel_dqkwg[grid](
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        g_gamma=g_gamma,
-        h=h,
-        do=do,
-        dh=dh,
-        dw=None,
-        dq=dq,
-        dk=dk,
-        dv=None,
-        dg=dg,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        scale=scale,
-        B=B,
-        T=T,
-        H=H,
-        HV=HV,
-        K=K,
-        V=V,
-        BT=BT,
-        STATE_V_FIRST=state_v_first,
+    kw = dict(
+        q=q, k=k, v=v, g=g, g_gamma=g_gamma, h=h, do=do, dh=dh,
+        dw=None, dq=dq, dk=dk, dv=None, dg=dg,
+        cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, scale=scale,
+        B=B, T=T, H=H, HV=HV, K=K, V=V, BT=BT, STATE_V_FIRST=state_v_first,
     )
+    # Skip the dg memset only on a cached config that writes every NK_MAX slice;
+    # otherwise zero-fill before the launch so restore_value benchmarking sees zeros.
+    if dg is not None and not (IS_PPU_810E and _dqkwg_dg_fully_written(kw, K, NK_MAX)):
+        dg.zero_()
+    chunk_bwd_kernel_dqkwg[grid](**kw)
 
     if H != HV:
         dq = sum_group_heads(dq, HV // H)
