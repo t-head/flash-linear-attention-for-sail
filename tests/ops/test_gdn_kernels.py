@@ -1349,18 +1349,18 @@ def prepare_wy_repr_bwd_ref(
 def test_prepare_wy_repr_bwd_config_guard(K):
     """PPU sweeps the WY bwd tiles in the autotuner and drops the small BK tiles once K > 192."""
     from fla.ops.gated_delta_rule.backends.ppu import wy_fast as ppu_wy_fast
-    from fla.utils import IS_PPU_M890
+    from fla.utils import IS_PPU_810E, IS_PPU_M890
 
     options = ppu_wy_fast._wy_bwd_autotune_kwargs()
     configs = options['configs']
-    # The extra M890 tile is board-gated, so pin each board's own list.
+    # The extra M890/810E tile is board-gated, so pin each board's own list.
     expected = [
         (32, 32, 2, 2), (32, 32, 2, 4), (16, 32, 4, 3), (16, 32, 4, 4),
         (64, 32, 4, 2), (64, 32, 4, 3), (128, 32, 8, 2), (128, 32, 8, 3),
     ]
-    if IS_PPU_M890:
+    if IS_PPU_M890 or IS_PPU_810E:
         expected += [(32, 16, 2, 3)]
-    # K > 192 keeps BK >= 64 only. The appended M890 tile has BK = 32, so both
+    # K > 192 keeps BK >= 64 only. The appended tile has BK = 32, so both
     # boards keep the same four large-K tiles there; pin them rather than slice.
     expected_kept = [
         (64, 32, 4, 2), (64, 32, 4, 3), (128, 32, 8, 2), (128, 32, 8, 3),
