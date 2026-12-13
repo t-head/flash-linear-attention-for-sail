@@ -19,7 +19,7 @@ from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.ops.utils.ppu import sum_group_heads
-from fla.utils import autotune_cache_kwargs
+from fla.utils import IS_PPU_810E, autotune_cache_kwargs
 
 # Minimum BK value in chunk_bwd_kernel_dqkwg autotune configs.
 # Must match the smallest BK in the autotune configs below.
@@ -257,7 +257,13 @@ def _gated_qk_dot(ds, x):
         triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
         for ns in [5, 6]
         for mr in [192]
-    ],
+    ] + ([
+        # 810E: BK=128 halves the K-tile count, so the per-program [BT,BT] ds
+        # masking/exp2 and the q/k loads run once instead of twice. Pairing it
+        # with a narrow BV=32 V tile keeps shared-memory staging small enough to
+        # co-schedule two blocks per CU, which the wide BV=128 tile cannot.
+        triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=4, maxnreg=128),
+    ] if IS_PPU_810E else []),
     key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_G_GAMMA', 'USE_DW', 'STATE_V_FIRST'],
     prune_configs_by={'early_config_prune': _prune_dqkwg_configs},
     restore_value=['dg'],
