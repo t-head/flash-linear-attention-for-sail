@@ -154,12 +154,14 @@ def _prune_dqkwg_configs(configs, named_args, **kwargs):
 
 
 def _dqkwg_autotune_configs():
-    """dqkwg candidate space; M890 and 810E pair BK=128 with a narrow V tile.
+    """dqkwg candidate space; 810E pairs BK=128 with a narrow V tile.
 
     BK=128 halves NK and with it the per-program prologue/epilogue (the [BT,BT]
-    b_ds masking/exp2 and the q/k loads). That only pays at BV=32: wider V tiles
-    stage enough shared memory to cap residency at one block per CU, while BV=32
-    leaves room for two. Registers/thread are unchanged.
+    b_ds masking/exp2 and the q/k loads). With q/k pre-loaded before the V loop
+    their tiles join the loop's shared-memory staging, and only BV=32 leaves
+    room for two blocks per CU; with the epilogue load (QK_EPILOGUE) the wide
+    BV tile fits as well and wins on M890. The BV=32 variants stay listed for
+    narrow-V shapes.
     """
     configs = [
         triton.Config({'BK': 128, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
@@ -328,6 +330,7 @@ def _gated_qk_dot(ds, x):
     'USE_G_GAMMA': lambda args: args['g_gamma'] is not None,
     'USE_DW': lambda args: args['dw'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'QK_EPILOGUE': lambda args: IS_PPU_M890,
 })
 @fla_cache_autotune(
     configs=_dqkwg_autotune_configs(),
@@ -368,6 +371,7 @@ def chunk_bwd_kernel_dqkwg(
     USE_DW: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    QK_EPILOGUE: tl.constexpr,
 ):
     i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
     i_bh = tl.program_id(1).to(tl.int64)
@@ -416,12 +420,13 @@ def chunk_bwd_kernel_dqkwg(
     o_k = i_k * BK + tl.arange(0, BK)
     m_k = o_k < K
     m_qk = m_t[:, None] & m_k[None, :]
-    # Pre-load q, k before the V loop to overlap their loads with the V-loop MMAs
-    # (they are only consumed in the gated branches after the loop).
-    p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
-    p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
-    b_q = tl.load(p_q, mask=m_qk, other=0.0)
-    b_k = tl.load(p_k, mask=m_qk, other=0.0)
+    if not QK_EPILOGUE:
+        # Pre-load q, k before the V loop to overlap their loads with the V-loop MMAs
+        # (they are only consumed in the gated branches after the loop).
+        p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
+        p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
+        b_q = tl.load(p_q, mask=m_qk, other=0.0)
+        b_k = tl.load(p_k, mask=m_qk, other=0.0)
     for i_v in range(tl.cdiv(V, BV)):
         o_v = i_v * BV + tl.arange(0, BV)
         m_v = o_v < V
@@ -453,6 +458,15 @@ def chunk_bwd_kernel_dqkwg(
             p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
             b_dv = tl.load(p_dv, mask=m_hv, other=0.0, cache_modifier='.cg')
             b_dw = tl.dot(b_dv.to(b_v.dtype), b_h.to(b_v.dtype), b_dw)
+
+    if QK_EPILOGUE:
+        # q/k are only consumed in the gated epilogue. Loading them here keeps
+        # their tiles out of the V-loop shared-memory staging, so a wide BV tile
+        # no longer caps residency at one block per CU.
+        p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
+        p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
+        b_q = tl.load(p_q, mask=m_qk, other=0.0)
+        b_k = tl.load(p_k, mask=m_qk, other=0.0)
 
     if USE_DW:
         p_dw = dw + o_t[:, None] * (HV*K) + o_k[None, :]
