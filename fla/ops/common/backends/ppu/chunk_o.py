@@ -703,10 +703,10 @@ def chunk_bwd_dqkwg_ppu(
 
     # BK is autotuned; allocate dg with NK_MAX to accommodate all BK configs.
     # Dynamic grid: each config uses its own NK = cdiv(K, BK), no extra programs.
-    # restore_value zero-fills the unused dg slices while autotune benchmarks.
-    # On a cache hit no benchmark/restore runs, so a cached config with NK == NK_MAX
-    # fully stores every slice and the initial zero-fill is dead: skip it. The first
-    # call and any cached NK < NK_MAX config still zero-fill below.
+    # restore_value only clones dg and copies it back around autotune benchmarking;
+    # the slices [NK, NK_MAX) that a config does not write are zeroed by the explicit
+    # zero-fill below. On a warm cache hit no benchmark runs, so a config with
+    # NK == NK_MAX stores every slice and that zero-fill is dead: skip it.
     NK_MAX = triton.cdiv(K, _DQKWG_BK_MIN)
     dq = q.new_empty(B, T, HV, K)
     dk = k.new_empty(B, T, HV, K)
@@ -768,7 +768,9 @@ def chunk_bwd_dqkwg_ppu(
         # a different config: should_check_fla_cache() is true in FLA_CACHE_MODE=always
         # even on a warm cache, and a rejected disk config pops the entry and re-sweeps.
         # A wider BK writes fewer dg slices, so the skip is only safe when the config
-        # read here is the one that will run.
+        # read here is the one that will run. An absent BK is unknown, not narrowest.
+        # Varlen always zero-fills: stores are masked to each sequence, so rows past
+        # cu_seqlens[-1] would stay uninitialized, and reading that bound costs a sync.
         autotuner = chunk_bwd_kernel_dqkwg.fn
         key_kwargs = dict(
             dqkwg_kwargs,
@@ -779,7 +781,8 @@ def chunk_bwd_dqkwg_ppu(
         )
         key = AutotuneKey.build(autotuner.arg_names, autotuner.keys, (), key_kwargs)
         best = autotuner.cache.get(key.autotune_key)
-        if (best is None or triton.cdiv(K, best.kwargs['BK']) != NK_MAX
+        bk = best.kwargs.get('BK') if best is not None else None
+        if (cu_seqlens is not None or bk is None or triton.cdiv(K, bk) != NK_MAX
                 or autotuner.should_check_fla_cache(key)):
             dg.zero_()
     chunk_bwd_kernel_dqkwg[grid](**dqkwg_kwargs)
