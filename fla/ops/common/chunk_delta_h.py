@@ -9,7 +9,7 @@ import triton.language as tl
 from fla.ops.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.op import exp, exp2
-from fla.utils import IS_NVIDIA_HOPPER, IS_PPU, USE_CUDA_GRAPH, autotune_cache_kwargs, check_shared_mem
+from fla.utils import IS_NVIDIA_HOPPER, IS_PPU, IS_PPU_810E, USE_CUDA_GRAPH, autotune_cache_kwargs, check_shared_mem
 
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8, 16]
 
@@ -854,7 +854,9 @@ def chunk_gated_delta_rule_bwd_dhu(
     dv2 = torch.empty_like(dv)
 
     # Whether the tile itself is AIU-loadable depends on the autotuned BK, so the kernel decides.
-    use_aiu = aiu_operands_ok(k)
+    # The 810E codegen turns the AIU k loads of this kernel into an illegal TSM access for some
+    # state configurations, so that board keeps the plain tl.load path.
+    use_aiu = aiu_operands_ok(k) and not IS_PPU_810E
 
     def grid(meta): return (triton.cdiv(V, meta['BV']), N*H)
     chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64[grid](
