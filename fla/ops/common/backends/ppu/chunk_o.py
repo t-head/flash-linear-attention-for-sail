@@ -259,9 +259,21 @@ def chunk_bwd_kernel_dw(
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     TRANSPOSED: tl.constexpr,
+    HEAD_MAJOR: tl.constexpr,
 ):
     i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
     i_bh = tl.program_id(1).to(tl.int64)
+    if HEAD_MAJOR:
+        # Blocks dispatch program_id(0)-fastest, so the plain order co-schedules the K
+        # tiles and time chunks of one head, whose dv/h rows are far apart. Head-major
+        # order co-schedules the heads of one (K tile, chunk) instead: adjacent heads
+        # read adjacent dv and h rows. Each block still does the same work.
+        nk = tl.cdiv(K, BK)
+        n0 = tl.num_programs(0).to(tl.int64)
+        nbh = tl.num_programs(1).to(tl.int64)
+        lin = i_bh * n0 + i_t * nk + i_k
+        i_bh = lin % nbh
+        i_k, i_t = (lin // nbh) % nk, (lin // nbh) // nk
     i_b, i_h = i_bh // HV, i_bh % HV
 
     if IS_VARLEN:
@@ -820,6 +832,7 @@ def chunk_bwd_dqkwg_ppu(
             # staging conflicts. It pays only at large HV; below that the
             # narrow-BV native body stays faster.
             TRANSPOSED=IS_PPU_810E and HV >= 32,
+            HEAD_MAJOR=IS_PPU_810E or (IS_PPU_M890 and HV >= 16),
         )
 
     dqkwg_kwargs = dict(
