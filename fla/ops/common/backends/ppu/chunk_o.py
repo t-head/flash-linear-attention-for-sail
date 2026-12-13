@@ -764,7 +764,11 @@ def chunk_bwd_dqkwg_ppu(
     if dg is not None:
         # Reconstruct the autotuner's cache key (launch kwargs + heuristic flags,
         # in the order triton.heuristics appends them) to read the chosen config.
-        # A miss falls back to zero-filling, so this is safe by construction.
+        # A miss zero-fills, and so does any case where the launch may still settle on
+        # a different config: should_check_fla_cache() is true in FLA_CACHE_MODE=always
+        # even on a warm cache, and a rejected disk config pops the entry and re-sweeps.
+        # A wider BK writes fewer dg slices, so the skip is only safe when the config
+        # read here is the one that will run.
         autotuner = chunk_bwd_kernel_dqkwg.fn
         key_kwargs = dict(
             dqkwg_kwargs,
@@ -775,7 +779,8 @@ def chunk_bwd_dqkwg_ppu(
         )
         key = AutotuneKey.build(autotuner.arg_names, autotuner.keys, (), key_kwargs)
         best = autotuner.cache.get(key.autotune_key)
-        if best is None or triton.cdiv(K, best.kwargs['BK']) != NK_MAX:
+        if (best is None or triton.cdiv(K, best.kwargs['BK']) != NK_MAX
+                or autotuner.should_check_fla_cache(key)):
             dg.zero_()
     chunk_bwd_kernel_dqkwg[grid](**dqkwg_kwargs)
 
