@@ -154,14 +154,16 @@ def _prune_dqkwg_configs(configs, named_args, **kwargs):
 
 
 def _dqkwg_autotune_configs():
-    """dqkwg candidate space; 810E pairs BK=128 with a narrow V tile.
+    """dqkwg candidate space; the PPU boards add narrow-V BK=128 tiles.
 
     BK=128 halves NK and with it the per-program prologue/epilogue (the [BT,BT]
-    b_ds masking/exp2 and the q/k loads). With q/k pre-loaded before the V loop
-    their tiles join the loop's shared-memory staging, and only BV=32 leaves
-    room for two blocks per CU; with the epilogue load (QK_EPILOGUE) the wide
-    BV tile fits as well and wins on M890. The BV=32 variants stay listed for
-    narrow-V shapes.
+    b_ds masking/exp2 and the q/k loads). Wide V tiles stage enough shared memory
+    to cap residency at one block per CU; narrow V tiles leave room for two.
+    On M890 the epilogue q/k load (QK_EPILOGUE) keeps those tiles out of the loop
+    staging, so the wide BV tile fits as well and wins. On 810E the hoisted dg
+    reduction (HOIST_DG) additionally makes BV=16 pay: it removes the per-iteration
+    cross-warp reduction that would otherwise scale with the doubled V-loop trip
+    count.
     """
     configs = [
         triton.Config({'BK': 128, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
@@ -181,9 +183,13 @@ def _dqkwg_autotune_configs():
             for mr in [128, 192]
         ]
     if IS_PPU_810E:
-        # Same mechanism, but only this one variant won a measured 810E shape.
+        # Both variants won measured 810E shapes. BV=16 only pays together with
+        # the hoisted dg reduction (HOIST_DG): the narrower V tile doubles the
+        # loop trip count, so the per-iteration cross-warp reduction it removes
+        # is what makes the smaller staging buffers worthwhile.
         configs += [
             triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=4, maxnreg=128),
+            triton.Config({'BK': 128, 'BV': 16}, num_warps=8, num_stages=6, maxnreg=128),
         ]
     return configs
 
@@ -372,10 +378,15 @@ def chunk_bwd_kernel_dqkwg(
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     QK_EPILOGUE: tl.constexpr,
+    HOIST_DG: tl.constexpr,
 ):
     i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
     i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
+
+    # The dg hoist only pays when the V loop has multiple trips; at BV >= V it
+    # would just hold a register tile for a single reduction.
+    HOIST: tl.constexpr = HOIST_DG.value and (V.value > BV.value)
 
     all = (B * T).to(tl.int64)
     if IS_VARLEN:
@@ -414,6 +425,10 @@ def chunk_bwd_kernel_dqkwg(
     b_dk = tl.zeros([BT, BK], dtype=tl.float32)
     b_ds = tl.zeros([BT, BT], dtype=tl.float32)
     b_dw = tl.zeros([BT, BK], dtype=tl.float32) if USE_DW else None
+    # On 810E, accumulate the h*dh product in registers and reduce once after the
+    # V loop: the per-iteration full reduction costs a cross-warp smem round trip
+    # and barrier inside the loop. Same fp32 precision, different summation order.
+    b_hd = tl.zeros([BV, BK], dtype=tl.float32) if (USE_G and HOIST) else None
 
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
@@ -447,7 +462,10 @@ def chunk_bwd_kernel_dqkwg(
         b_h = tl.load(p_h, mask=m_h, other=0.0, cache_modifier='.cg')
         b_dh = tl.load(p_dh, mask=m_h, other=0.0, cache_modifier='.cg')
         if USE_G:
-            b_dg_last += (tl.sum(b_h * b_dh))
+            if HOIST:
+                b_hd += b_h * b_dh
+            else:
+                b_dg_last += (tl.sum(b_h * b_dh))
         # [BT, BV] @ [BV, BT] -> [BT, BT]
         b_ds = tl.dot(b_do, tl.trans(b_v), b_ds)
         # [BT, BV] @ [BV, BK] -> [BT, BK]
@@ -458,6 +476,9 @@ def chunk_bwd_kernel_dqkwg(
             p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
             b_dv = tl.load(p_dv, mask=m_hv, other=0.0, cache_modifier='.cg')
             b_dw = tl.dot(b_dv.to(b_v.dtype), b_h.to(b_v.dtype), b_dw)
+
+    if USE_G and HOIST:
+        b_dg_last += tl.sum(b_hd)
 
     if QK_EPILOGUE:
         # q/k are only consumed in the gated epilogue. Loading them here keeps
@@ -826,6 +847,7 @@ def chunk_bwd_dqkwg_ppu(
         V=V,
         BT=BT,
         STATE_V_FIRST=state_v_first,
+        HOIST_DG=IS_PPU_810E,
     )
     if dg is not None:
         # Reconstruct the autotuner's cache key (launch kwargs + heuristic flags,
