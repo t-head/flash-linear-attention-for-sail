@@ -22,6 +22,10 @@ RECOMPUTE_W_U_NUM_WARPS = [2, 4, 8]
 # M890P: heads on the fastest grid axis run the GQA-group heads sharing a k tile
 # back-to-back. The launchers read this same constant so the grid cannot drift.
 _SWAP_GRID = tl.constexpr(IS_PPU_M890)
+# Grid axes 1 and 2 are limited to 65535 blocks; axis 0 is not. Swapping puts NT on
+# axis 1, so the swap is only legal while NT fits there. Packed varlen inputs can
+# exceed it (one chunk per document), and those must keep NT on axis 0.
+_GRID_AXIS1_MAX = 65535
 
 
 def _prune_rwu_fwd_configs(configs, named_args, **kwargs):
@@ -97,8 +101,9 @@ def recompute_w_u_fwd_kernel(
     BV: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    SWAP_GRID: tl.constexpr,
 ):
-    if _SWAP_GRID:
+    if SWAP_GRID:
         i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     else:
         i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
@@ -215,8 +220,9 @@ def prepare_wy_repr_bwd_kernel(
     BV: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    SWAP_GRID: tl.constexpr,
 ):
-    if _SWAP_GRID:
+    if SWAP_GRID:
         i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     else:
         i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
@@ -351,7 +357,8 @@ def recompute_w_u_fwd_ppu(
 
     w = k.new_empty(B, T, HV, K)
     u = torch.empty_like(v)
-    grid = (B*HV, NT) if _SWAP_GRID.value else (NT, B*HV)
+    swap = _SWAP_GRID.value and NT <= _GRID_AXIS1_MAX
+    grid = (B*HV, NT) if swap else (NT, B*HV)
     recompute_w_u_fwd_kernel[grid](
         k=k,
         v=v,
@@ -368,6 +375,7 @@ def recompute_w_u_fwd_ppu(
         K=K,
         V=V,
         BT=BT,
+        SWAP_GRID=swap,
     )
     return w, u
 
@@ -393,7 +401,8 @@ def prepare_wy_repr_bwd_ppu(
     dv = torch.empty_like(v)
     dg = torch.empty_like(g) if g is not None else None
     db = torch.empty_like(beta)
-    grid = (B * HV, NT) if _SWAP_GRID.value else (NT, B * HV)
+    swap = _SWAP_GRID.value and NT <= _GRID_AXIS1_MAX
+    grid = (B * HV, NT) if swap else (NT, B * HV)
     prepare_wy_repr_bwd_kernel[grid](
         k=k,
         v=v,
@@ -414,6 +423,7 @@ def prepare_wy_repr_bwd_ppu(
         K=K,
         V=V,
         BT=BT,
+        SWAP_GRID=swap,
     )
     if H != HV:
         dk = sum_group_heads(dk, HV // H)
