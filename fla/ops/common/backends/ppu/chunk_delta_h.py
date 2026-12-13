@@ -21,7 +21,7 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2
 from fla.ops.utils.ppu import _aiu_enabled_for
-from fla.utils import IS_PPU_M890, autotune_cache_kwargs
+from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 
 # PPU-verified expanded num_warps space (seq=8K, heads=16..128).
 GATED_DELTA_RULE_FWD_H_NUM_WARPS = [4, 8, 16]
@@ -45,6 +45,15 @@ if IS_PPU_M890:
         triton.Config({'BV': 16, 'BK': 128}, num_warps=8, num_stages=3),
         triton.Config({'BV': 16, 'BK': 128}, num_warps=8, num_stages=4),
         triton.Config({'BV': 32, 'BK': 128}, num_warps=8, num_stages=3),
+    ]
+if IS_PPU_810E:
+    # The chunk recurrence is sequential per program, so at low HV the BV>=32 grid
+    # leaves most of the 64 CUs idle. BV=16 doubles the program count without
+    # changing the reduction order; each program re-loads the same w/k tiles, so
+    # it only pays where grid fill dominates and is left to autotune per shape.
+    _FWD_H_CONFIGS += [
+        triton.Config({'BV': 16}, num_warps=2, num_stages=2),
+        triton.Config({'BV': 16}, num_warps=4, num_stages=2),
     ]
 
 
@@ -431,6 +440,14 @@ if IS_PPU_M890:
         triton.Config({'BV': 16, 'BK': 64}, num_warps=4, num_stages=2),
         triton.Config({'BV': 32, 'BK': 64}, num_warps=8, num_stages=2),
         triton.Config({'BV': 64, 'BK': 64}, num_warps=8, num_stages=2),
+    ]
+if IS_PPU_810E:
+    # The chunk recurrence is sequential per program, so at small HV the coarse-BV
+    # grids leave most CUs idle; a narrow BV tile raises the program count to fill
+    # the machine, and BK=64 halves the statically unrolled K-group instruction
+    # count per program.
+    _DHU_CONFIGS += [
+        triton.Config({'BV': 16, 'BK': 64}, num_warps=4, num_stages=2),
     ]
 
 
