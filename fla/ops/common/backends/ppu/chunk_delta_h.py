@@ -20,10 +20,26 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2
 from fla.ops.utils.ppu import _aiu_enabled_for
-from fla.utils import autotune_cache_kwargs
+from fla.utils import IS_PPU_810E, autotune_cache_kwargs
 
 # PPU-verified expanded num_warps space (seq=8K, heads=16..128).
 GATED_DELTA_RULE_FWD_H_NUM_WARPS = [4, 8, 16]
+
+_FWD_H_CONFIGS = [
+    triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
+    for num_warps in GATED_DELTA_RULE_FWD_H_NUM_WARPS
+    for num_stages in [2, 3, 4]
+    for BV in [32, 64, 128]
+]
+if IS_PPU_810E:
+    # The chunk recurrence is sequential per program, so at low HV the BV>=32 grid
+    # leaves most of the 64 CUs idle. BV=16 doubles the program count without
+    # changing the reduction order; each program re-loads the same w/k tiles, so
+    # it only pays where grid fill dominates and is left to autotune per shape.
+    _FWD_H_CONFIGS += [
+        triton.Config({'BV': 16}, num_warps=2, num_stages=2),
+        triton.Config({'BV': 16}, num_warps=4, num_stages=2),
+    ]
 
 
 @triton.heuristics({
@@ -35,12 +51,7 @@ GATED_DELTA_RULE_FWD_H_NUM_WARPS = [4, 8, 16]
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=[
-        triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in GATED_DELTA_RULE_FWD_H_NUM_WARPS
-        for num_stages in [2, 3, 4]
-        for BV in [32, 64, 128]
-    ],
+    configs=_FWD_H_CONFIGS,
     key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
 )
@@ -798,12 +809,14 @@ def chunk_gated_delta_rule_fwd_h_ppu(
             chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
     assert K <= 256, "current kernel does not support head dimension larger than 256."
 
+    # new_empty is safe: with STORE_FINAL_STATE the kernel's K tiles and NV programs
+    # cover every element of final_state, so no prior zeroing is ever read.
     if state_v_first:
         h = k.new_empty(B, NT, HV, V, K)
-        final_state = k.new_zeros(N, HV, V, K, dtype=torch.float32) if output_final_state else None
+        final_state = k.new_empty(N, HV, V, K, dtype=torch.float32) if output_final_state else None
     else:
         h = k.new_empty(B, NT, HV, K, V)
-        final_state = k.new_zeros(N, HV, K, V, dtype=torch.float32) if output_final_state else None
+        final_state = k.new_empty(N, HV, K, V, dtype=torch.float32) if output_final_state else None
 
     v_new = torch.empty_like(u) if save_new_value else None
     def grid(meta): return (triton.cdiv(V, meta['BV']) * N * HV,)
