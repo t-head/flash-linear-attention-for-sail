@@ -479,10 +479,19 @@ def _prune_dhu_configs(configs, named_args, **kwargs):
     whole head; K > 192 keeps BK=128 to avoid the extra bf16 dot error of narrower tiles.
     Cached configs written before BK existed carry only BV, cannot be checked for
     coverage, and are dropped so the cache entry is retired and re-tuned."""
-    K = {**named_args, **kwargs}['K']
+    a = {**named_args, **kwargs}
+    K = a['K']
     configs = [c for c in configs if 'BK' in c.kwargs and 4 * c.kwargs['BK'] >= K]
     if K > 192:
         return [c for c in configs if c.kwargs['BK'] >= 128]
+    hv = a.get('HV')
+    if IS_PPU_810E and hv is not None and hv <= 8:
+        # At small HV the sweep does not reliably rank the narrow tile first, and
+        # falling back to a wide one gives up most of the backward-pass gain.
+        sel = [c for c in configs
+               if (c.kwargs.get('BV'), c.kwargs.get('BK'), c.num_warps, c.num_stages) == (16, 64, 4, 2)]
+        if sel:
+            return sel
     return configs
 
 
