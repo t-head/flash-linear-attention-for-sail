@@ -7,6 +7,26 @@
 
 </div>
 
+# FLA for sail
+
+FLA for sail brings [Flash Linear Attention (FLA)](https://github.com/fla-org/flash-linear-attention) to T-Head PPUs. We currently focus on optimizing Gated DeltaNet (GDN) for the ZW-810E and ZW-M890P. Our goal is to contribute PPU support back to the open-source FLA project.
+
+## FLA for sail changelog
+
+- **[v0.6.0](https://github.com/t-head/flash-linear-attention-for-sail/tree/v0.6.0) (in development)** — Ports the GDN optimizations to FLA 0.6.0 and uses FLA's backend dispatch to select PPU kernels for GDN, context parallelism, and short convolutions.
+- **[0.5.2+v0.1.0](https://github.com/t-head/flash-linear-attention-for-sail/tree/0.5.2+v0.1.0)** — Optimized GDN training on FLA 0.5.2, including grouped-query head reductions and context-parallel preprocessing. Added PPU unit tests and a performance gate to CI.
+- **[0.4.1+v0.1.0](https://github.com/t-head/flash-linear-attention-for-sail/tree/0.4.1+v0.1.0)** — Optimized the GDN backward pass on FLA 0.4.1 and added correctness tests for Qwen GDN configurations.
+
+## Contributing to FLA for sail
+
+We accept only PPU-related PRs. We welcome changes that improve performance, preserve numerical accuracy, or fix bugs. Please submit changes for other hardware platforms to [upstream FLA](https://github.com/fla-org/flash-linear-attention).
+
+Fork this repository and open a pull request against the branch marked **in development** in the [changelog](#fla-for-sail-changelog).
+
+[Contribution guide](CONTRIBUTING.md#developing-fla-for-sail) · [如何贡献到FLA for sail](CONTRIBUTING.md#如何贡献到fla-for-sail)
+
+## Upstream Flash Linear Attention
+
 <p>
   💥 Flash Linear Attention brings together hardware-efficient building blocks, training-ready layers, and components for modern sequence models, spanning linear attention, sparse attention, state space models, and hybrid LLM architectures. All implementations are platform-agnostic and verified on NVIDIA, AMD, and Intel hardware. Pull requests are welcome!
 </p>

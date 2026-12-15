@@ -1,9 +1,11 @@
 # Contributing
 
-Contributions to Flash Linear Attention are welcome. This guide defines the development, validation, and pull request conventions. Start with the core principles, then follow the setup and verification steps relevant to your change.
+FLA for sail accepts only PPU-related pull requests, including performance optimizations, changes that preserve numerical accuracy, and bug fixes. Please submit changes for other hardware platforms to [upstream FLA](https://github.com/fla-org/flash-linear-attention).
 
 ## Table of Contents
 
+* [Developing FLA for sail](#developing-fla-for-sail)
+* [如何贡献到FLA for sail](#如何贡献到fla-for-sail)
 * [Report Bugs](#report-bugs)
 * [Ask Questions](#ask-questions)
 * [Core Principles](#core-principles)
@@ -41,9 +43,25 @@ Contributions to Flash Linear Attention are welcome. This guide defines the deve
 * [Environment Variables](#environment-variables)
 * [License](#license)
 
+## Developing FLA for sail
+
+`main` tracks upstream FLA. For each release we port to PPU, we create a development branch named `vX.Y.Z` from the matching upstream release tag. All PPU changes for that FLA version target this branch.
+
+Once the port is complete and meets our performance and numerical accuracy targets, we tag the first PPU release as `vX.Y.Z+v0.1.0`. Updates on the same branch increment only the PPU revision, for example `vX.Y.Z+v0.2.0`.
+
+To contribute, find the branch marked **in development** in the [FLA for sail changelog](README.md#fla-for-sail-changelog). [Set up your fork](#setup), run the relevant [tests](#testing) and [benchmarks](#benchmarking), then [submit a PR](#submit-pull-requests) to that branch. The [CI checks](#ci-pipeline) depend on the target branch and the files you change.
+
+## 如何贡献到FLA for sail
+
+`main` 跟踪上游 FLA。每次为 PPU 适配一个 FLA 版本时，我们都会从上游对应的发布标签创建同名开发分支 `vX.Y.Z`。该版本的所有 PPU 改动都提交到这个分支。
+
+适配完成且性能和数值精度达标后，我们为首个 PPU 版本打上 `vX.Y.Z+v0.1.0` 标签。同一分支后续发布时只递增 PPU 版本号，例如 `vX.Y.Z+v0.2.0`。
+
+要参与贡献，请先在 [FLA for sail 更新日志](README.md#fla-for-sail-changelog)中找到标记为 **in development** 的分支。[配置好你的 Fork](#setup)，运行相关[测试](#testing)和[基准测试](#benchmarking)，然后向该分支[提交 PR](#submit-pull-requests)。所需的 [CI 检查](#ci-pipeline)取决于目标分支和你修改的文件。
+
 ## Report Bugs
 
-If you run into any weird behavior while using `fla`, feel free to open a new [issue](https://github.com/fla-org/flash-linear-attention/issues)! Please run a **search before opening** a new issue, to make sure that someone else hasn't already reported or solved the bug you've found.
+Search the [PPU issue tracker](https://github.com/t-head/flash-linear-attention-for-sail/issues) before opening a new issue. Include the affected branch or release tag and PPU model in your report.
 
 Any issue you open should include:
 
@@ -52,7 +70,7 @@ Any issue you open should include:
 
 ## Ask Questions
 
-Please ask questions in [issues](https://github.com/fla-org/flash-linear-attention/issues) or on [Discord](https://discord.gg/vDaJTmKNcS). Check [FAQs.md](FAQs.md) first for common questions.
+Check [FAQs.md](FAQs.md) first. For PPU questions, use this repository's [issues](https://github.com/t-head/flash-linear-attention-for-sail/issues).
 
 ## Core Principles
 
@@ -68,33 +86,26 @@ Read these before changing any kernel — they are the bar every PR is held to.
 
 ### Prerequisites
 
-- Python >= 3.10
-- PyTorch >= 2.7.0
-- A supported NVIDIA, AMD, or Intel GPU, or Ascend NPU, to execute accelerator kernels. Documentation and applicable host-side checks do not require an accelerator.
+Use the Python and package requirements in the target branch's `pyproject.toml`. To run kernels, use a PPU with compatible PyTorch and Triton builds. The branch's PPU unit test workflow lists the environment used in CI. Documentation and host-side checks do not require a PPU.
 
 ### Setup
 
-1. Fork flash-linear-attention ([fork](https://github.com/fla-org/flash-linear-attention/fork)) on GitHub and clone the repository.
+1. [Fork this repository](https://github.com/t-head/flash-linear-attention-for-sail/fork) and clone your fork. In the clone, add the T-Head repository as `upstream`. Replace `vX.Y.Z` with the active branch from the [changelog](README.md#fla-for-sail-changelog).
 
     ```bash
-    git clone git@github.com:<your username>/flash-linear-attention.git
-    cd flash-linear-attention
-
-    git remote add upstream git@github.com:fla-org/flash-linear-attention.git
+    target_branch=vX.Y.Z
+    git remote add upstream git@github.com:t-head/flash-linear-attention-for-sail.git
+    git fetch upstream
+    git switch --no-track -c my-ppu-change "upstream/$target_branch"
     ```
 
-2. Install in development mode with a backend extra (`cuda` / `rocm` / `xpu` / `npu` / `cpu`):
+2. Install the checked-out version in your PPU environment with its test dependencies.
 
     ```bash
-    pip install -e '.[cuda,test]'
+    python -m pip install -e '.[test]'
     ```
 
-    Follow [INSTALL.md](INSTALL.md) for the chosen backend before the editable install. ROCm, XPU, and CPU use their matching PyTorch package indexes; Ascend NPU requires CANN and its own `torch_npu` / `triton-ascend` packages. Select the corresponding extra, such as `.[rocm,test]` or `.[npu,test]`.
-
-    > [!TIP]
-    > For CUDA components that compile native extensions, check the PyTorch/CUDA toolkit compatibility and that `nvcc` is available in your `PATH`.
-
-3. Setup the [`pre-commit`](https://pre-commit.com) hooks:
+3. Set up the [`pre-commit`](https://pre-commit.com) hooks.
 
     ```bash
     pip install pre-commit
@@ -116,6 +127,8 @@ FLA_CI_ENV=0 pytest tests/
 ```
 
 ## Project Structure
+
+Use the layout and file names on your target branch. The examples below illustrate the usual organization and may differ between FLA versions.
 
 Organize code by responsibility. Use one file for a self-contained component and a package when it needs multiple cohesive implementation files. Keep each backend with its owning operation; add shared code only for behavior that is actually shared. Avoid wrapper-only layers and directories reserved for hypothetical extensions.
 
@@ -394,12 +407,13 @@ Kernel changes and other changes that can affect performance — including autot
 
 Benchmark only against a **green test gate**. A kernel that runs faster but fails its `tests/ops/test_<op>.py` (forward, backward, and NaN-poisoned init) is not an improvement, so confirm correctness first — see [Testing](#testing).
 
-**Op microbenchmark** — times forward and forward+backward across a shape sweep, and compares against a git ref (it builds a throwaway worktree, so your working tree is untouched):
+Use the benchmark for the affected operator on your target branch. For a PR comparison, use the merge base with the development branch selected during [setup](#setup). If you opened a new shell, set `target_branch` again. On branches that include `benchmarks.ops.run`, the following example measures GDN forward and forward+backward across a shape sweep.
 
 ```bash
-FLA_BENCH_BASE=$(git rev-parse origin/main)
-python -m benchmarks.ops.run --op chunk_gla --base "$FLA_BENCH_BASE"
+git fetch upstream
+FLA_BENCH_BASE=$(git merge-base HEAD "upstream/$target_branch")
 python -m benchmarks.ops.run --list
+python -m benchmarks.ops.run --op chunk_gdn --base "$FLA_BENCH_BASE"
 ```
 
 Resolve the baseline to a commit SHA: a checked-out branch cannot be reused by the comparison worktree, and slash-containing refs are unsuitable for its temporary directory names. Record that SHA with the results. The default sweep uses BF16 and per-operator shapes; add relevant dtype and dense/varlen coverage explicitly. New ops are registered in `benchmarks/ops/registry.py`.
@@ -407,7 +421,7 @@ Resolve the baseline to a commit SHA: a checked-out branch cannot be reused by t
 **Correctness-gated driver** — runs the op's pytest file before benchmarking and stops on a failing test run by default. Keep references and tolerances fixed and verify that the changed path ran: the driver does not freeze files or reject an all-skipped suite. The `fla-optimization-loop` skill defines that iteration discipline:
 
 ```bash
-FLA_CI_ENV=0 python -m benchmarks.ops.verify --op chunk_gla --base "$FLA_BENCH_BASE"
+FLA_CI_ENV=0 python -m benchmarks.ops.verify --op chunk_gdn --test-file tests/ops/test_gdn.py --base "$FLA_BENCH_BASE"
 ```
 
 **Model-level throughput and generation (CUDA):**
@@ -428,7 +442,9 @@ For profiling (Nsight Compute, hot-instruction analysis), see the `fla-nvidia-pe
 
 ## Submit Pull Requests
 
-Open pull requests against `main`. Search existing issues and PRs before starting. For a new operator, model, public API, or algorithm, discuss the direction in an issue or draft PR first. Precision changes, relaxed tolerances, and replacement numerical algorithms need an RFC issue before a PR; ordinary tiling or scheduling changes within the same precision do not.
+Search existing issues and PRs before starting. For a new operator, model, public API, or algorithm, discuss the direction in an issue or draft PR first. Precision changes, relaxed tolerances, and replacement numerical algorithms need an RFC issue before a PR; ordinary tiling or scheduling changes within the same precision do not.
+
+Push your topic branch to your fork and open a PR in `t-head/flash-linear-attention-for-sail`. Select the same [development branch](#developing-fla-for-sail) you used during setup as the base. Report your test and benchmark results in the [PR description](#pr-description) and pass all required [CI checks](#ci-pipeline).
 
 - **Keep the scope focused**: one PR should do one thing. If you have multiple unrelated changes, please split them into separate PRs.
 - **Use Draft PRs**: open a draft for design feedback or incomplete work. Mark it ready when the implementation, applicable tests, and performance evidence are available. Describe missing validation honestly; do not tick a checklist item for work you intend to do later.
@@ -538,15 +554,15 @@ For further examples of contribution guidance, see [PyTorch](https://github.com/
 
 ### CI Pipeline
 
-The PR checks include:
+Check `.github/workflows/` on the **target branch** for the applicable tests, PPU models, performance thresholds, and approval requirements. The following checks vary by branch. Verify which jobs actually ran on the latest commit before reporting coverage.
 
 - **PR metadata** — Title prefix, the first four completed checklist items, a justification for checked minor PRs, and the acknowledgement and justification for PRs above 500 changed lines. Editing the PR body re-runs this check; missing evidence may leave a draft red.
 - **Linting** — Ruff + autopep8 via pre-commit
 - **License header check** — Ensures copyright headers are present
-- **Accelerator tests** — H100 smoke tests give early feedback. The full H100 pipeline is gated by maintainer permissions or review approval for external contributions; other backends have their own workflows. Check the actual jobs and tested commit before claiming coverage.
-- **Benchmarks** — Eligible benchmark jobs compare performance and publish results as a PR comment. They do not replace measurements for workloads or backends outside their coverage.
+- **PPU unit tests** — All required tests for the affected paths must pass on each PPU model selected by CI.
+- **Performance gate** — Check the benchmark report for regressions against the baseline. Resolve failures on blocking checks and explain any regressions in advisory reports. Include your own measurements for workloads outside CI coverage.
 
-See [.github/workflows](.github/workflows) for current triggers and supported runners. For documentation-only changes, `[skip test]` in the commit message skips tests in workflows using the shared CI setup; it does not skip every accelerator workflow or benchmark. Do not use it to avoid validation of code changes.
+Some workflows require approval from a reviewer with write access before running on a fork PR. If you push another commit, check whether you need fresh approval. A skipped job provides no test or performance evidence.
 
 ### Responding to Review
 
