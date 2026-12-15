@@ -31,7 +31,7 @@ from fla.ops.gated_delta_rule.naive import naive_recurrent_gated_delta_rule
 from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fwd
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.ppu import group_heads_sum_kernel, sum_group_heads
-from fla.utils import IS_NVIDIA_BLACKWELL, IS_PPU, assert_close, device
+from fla.utils import IS_NVIDIA_BLACKWELL, IS_PPU, IS_PPU_810E, IS_PPU_M890, assert_close, device
 
 
 def _make_wy_inverse(B: int, T: int, HV: int, BT: int, dtype: torch.dtype) -> torch.Tensor:
@@ -789,6 +789,61 @@ def test_chunk_gated_delta_rule_fwd_h(
     assert_close('final_state', fs_ref, fs_tri, 0.005)
 
 
+@pytest.mark.parametrize(
+    ('m890', 'hv', 'allow_wide'),
+    [
+        pytest.param(False, 8, False, id='810E'),
+        pytest.param(True, 12, True, id='M890P-small'),
+        pytest.param(True, 16, False, id='M890P-large'),
+    ],
+)
+def test_chunk_gated_delta_rule_fwd_h_prune_configs(m890, hv, allow_wide, monkeypatch):
+    from fla.ops.common.backends.ppu import chunk_delta_h
+
+    monkeypatch.setattr(chunk_delta_h, 'IS_PPU_M890', m890)
+    legacy = triton.Config({'BV': 32})
+    narrow, default, wide = [triton.Config({'BV': 32, 'BK': bk}) for bk in (32, 64, 128)]
+    # A disk entry is appended to the candidates before pruning. BK=32 leaves 32 rows unwritten at K=160.
+    configs = [legacy, default, wide, narrow]
+    expected = [legacy, default, wide] if allow_wide else [legacy, default]
+    prune = chunk_delta_h._prune_fwd_h_configs
+    assert prune(configs, {}, K=160, HV=hv) == expected
+    assert prune(configs, {'K': 160, 'HV': hv}) == expected
+
+
+@pytest.mark.skipif(not (IS_PPU_810E or IS_PPU_M890), reason='PPU narrow forward tiles')
+@pytest.mark.parametrize('K', [128, 160], ids=['aligned', 'partial'])
+def test_chunk_gated_delta_rule_fwd_h_empty_sequence(K, monkeypatch):
+    from fla.ops.common.backends.ppu.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
+
+    torch.manual_seed(42)
+    T, H, HV, V = 128, 2, 4, 64
+    k = torch.randn(1, T, H, K, dtype=torch.bfloat16, device=device) * 0.05
+    w = torch.randn(1, T, HV, K, dtype=torch.bfloat16, device=device) * 0.05
+    u = torch.randn(1, T, HV, V, dtype=torch.bfloat16, device=device)
+    g = _make_gate(1, T, HV)
+    h0 = torch.randn(2, HV, K, V, dtype=torch.float32, device=device)
+    cu_seqlens = torch.tensor([0, 0, T], dtype=torch.long, device=device)
+    h_ref, vn_ref, fs_ref = chunk_gated_delta_rule_fwd_h_ref(k, w, u, g, h0[1:])
+
+    # Fast autotuning normally skips the 810E gate prefetch and M890P wide K tiles.
+    tuner = chunk_gated_delta_rule_fwd_kernel_h_blockdim64.fn
+    configs = [c for c in tuner.configs if c.kwargs['BV'] == 16 or c.kwargs.get('BK') == 128]
+    assert configs
+    for config in configs:
+        with monkeypatch.context() as patch:
+            patch.setattr(tuner, 'configs', [config])
+            patch.setattr(tuner, 'cache', {})
+            h, vn, fs = chunk_gated_delta_rule_fwd_h(
+                k=k, w=w, u=u, g=g, initial_state=h0, output_final_state=True, cu_seqlens=cu_seqlens,
+            )
+            assert tuner.best_config is config
+        torch.testing.assert_close(fs[0], h0[0], rtol=0, atol=0)
+        assert_close('h', h_ref, h, 0.005)
+        assert_close('v_new', vn_ref, vn, 0.005)
+        assert_close('final_state', fs_ref, fs[1:], 0.005)
+
+
 def _uniform_cu_seqlens(n_docs: int, doc_len: int) -> torch.Tensor:
     return torch.arange(n_docs + 1, dtype=torch.long, device=device) * doc_len
 
@@ -1179,6 +1234,44 @@ def test_chunk_bwd_dqkwg_fp32_gate_cancellation(q_delta: float, k_delta: float):
     assert torch.equal(dq, k / 8)
     assert torch.equal(dk, q / 8)
     assert torch.equal(dg, torch.zeros_like(g))
+
+
+@pytest.mark.skipif(not (IS_PPU_810E or IS_PPU_M890), reason='PPU narrow backward tiles')
+@pytest.mark.parametrize(
+    ('K', 'V', 'varlen'),
+    [pytest.param(128, 128, False, id='dense'), pytest.param(160, 77, True, id='varlen-partial-kv')],
+)
+def test_chunk_bwd_dqkwg_narrow_tiles(K, V, varlen, monkeypatch):
+    from fla.ops.common.backends.ppu.chunk_o import chunk_bwd_kernel_dqkwg
+
+    torch.manual_seed(42)
+    T, H, HV, BT = 192, 2, 4, 64
+    scale = K ** -0.5
+    # The packed split is chunk-aligned so the dense per-chunk reference still applies.
+    cu_seqlens = torch.tensor([0, BT, T], dtype=torch.long, device=device) if varlen else None
+    q = torch.randn(1, T, H, K, dtype=torch.bfloat16, device=device)
+    k = torch.randn_like(q)
+    v = torch.randn(1, T, HV, V, dtype=torch.bfloat16, device=device)
+    do = torch.randn_like(v)
+    h = torch.randn(1, T // BT, HV, K, V, dtype=torch.bfloat16, device=device)
+    dh = torch.randn_like(h)
+    g = torch.randn(1, T, HV, dtype=torch.float32, device=device) * 0.1
+    dq_ref, dk_ref, _, dg_ref = chunk_bwd_dqkwg_ref(q, k, v, do, h, dh, None, None, g, scale, BT)
+
+    tuner = chunk_bwd_kernel_dqkwg.fn
+    configs = [c for c in tuner.configs if c.kwargs['BV'] in (16, 32)]
+    assert {c.kwargs['BV'] for c in configs} == ({16, 32} if IS_PPU_810E else {32})
+    for config in configs:
+        with monkeypatch.context() as patch:
+            patch.setattr(tuner, 'configs', [config])
+            patch.setattr(tuner, 'cache', {})
+            dq, dk, _, dg = chunk_bwd_dqkwg(
+                q=q, k=k, v=v, do=do, h=h, dh=dh, g=g, scale=scale, chunk_size=BT, cu_seqlens=cu_seqlens,
+            )
+            assert tuner.best_config is config
+        assert_close('dq', dq_ref, dq, 0.006)
+        assert_close('dk', dk_ref, dk, 0.006)
+        assert_close('dg', dg_ref, dg, 0.006)
 
 
 def gdn_fwd_torch(
