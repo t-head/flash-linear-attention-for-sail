@@ -57,6 +57,16 @@ if IS_PPU_810E:
     ]
 
 
+def _prune_fwd_h_configs(configs, named_args, **kwargs):
+    """The narrow-tile candidates pay only where the sequential chunk loop leaves
+    CUs idle. Past that they are never picked, and listing them still perturbs the
+    sweep's ranking of the wide tiles, so they are dropped there."""
+    hv = {**named_args, **kwargs}.get('HV')
+    if IS_PPU_M890 and hv is not None and hv > 12:
+        return [c for c in configs if 'BK' not in c.kwargs]
+    return configs
+
+
 def _m890_fwd_h_bench(fn, quantiles=None, **kwargs):
     """Time a fwd_h candidate warm, the way the op is actually called.
 
@@ -107,6 +117,7 @@ def _m890_fwd_h_bench(fn, quantiles=None, **kwargs):
     configs=_FWD_H_CONFIGS,
     key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
     do_bench=_m890_fwd_h_bench if IS_PPU_M890 else None,
+    prune_configs_by={'early_config_prune': _prune_fwd_h_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
