@@ -59,20 +59,11 @@ if IS_PPU_810E:
 
 def _prune_fwd_h_configs(configs, named_args, **kwargs):
     """The narrow-tile candidates pay only where the sequential chunk loop leaves
-    CUs idle; past that they are never picked, so compiling them is pure cost.
-    At HV=16 the warm sweep ranks two near-equal wide tiles inconsistently between
-    runs and the slower one costs in situ, so that cell is pinned to the tile the
-    flushed sweep selects."""
+    CUs idle. Above that they are never picked, so compiling them on the first call
+    at a new key is pure cost."""
     hv = {**named_args, **kwargs}.get('HV')
-    if not IS_PPU_M890 or hv is None:
-        return configs
-    if hv > 12:
-        configs = [c for c in configs if 'BK' not in c.kwargs]
-    if hv == 16:
-        sel = [c for c in configs
-               if (c.kwargs.get('BV'), c.num_warps, c.num_stages) == (32, 8, 4)]
-        if sel:
-            return sel
+    if IS_PPU_M890 and hv is not None and hv > 12:
+        return [c for c in configs if 'BK' not in c.kwargs]
     return configs
 
 
