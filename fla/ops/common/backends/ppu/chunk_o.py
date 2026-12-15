@@ -142,7 +142,9 @@ def chunk_fwd_kernel_o(
     if FOLD_O_SCALE:
         # Accumulate A@v into b_o and scale the sum once, so a second [BT, BV]
         # fp32 temporary is not live alongside the inter-chunk accumulator.
-        # Measured equal to a separate fp32 add on 810E, so one form serves both.
+        # On 810E the folded form wins at the power-of-two value-head counts but
+        # regresses under GQA at HV=24, so the launcher drops it there and above
+        # HV=32; the separate form below is the faster one in those regions.
         b_o = tl.dot(b_A.to(b_v.dtype), b_v, b_o) * scale
     else:
         # to fix mma -> mma layout conversion
@@ -721,7 +723,7 @@ def chunk_fwd_o_ppu(
         V=V,
         BT=BT,
         STATE_V_FIRST=state_v_first,
-        FOLD_O_SCALE=IS_PPU_810E or IS_PPU_M890,
+        FOLD_O_SCALE=IS_PPU_M890 or (IS_PPU_810E and HV <= 32 and not (HV == 24 and H < HV)),
     )
     return o
 
