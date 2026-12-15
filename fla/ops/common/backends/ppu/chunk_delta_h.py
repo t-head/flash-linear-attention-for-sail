@@ -238,6 +238,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     # its global latency on the critical path every iteration. On the narrow tiles
     # carry both loads one chunk ahead: the extra registers fit there, while wide
     # tiles already sit at the register cap and would spill the fp32 accumulators.
+    # Only worth it under GQA: at H == HV the carried tiles cost more than the
+    # latency they hide, at every sequence length measured.
     # The trailing prefetch past the last chunk is masked/clamped and never consumed.
     if PREFETCH_V and BV <= 16:
         o_t0 = tl.arange(0, BT).to(tl.int64)
@@ -962,7 +964,7 @@ def chunk_gated_delta_rule_fwd_h_ppu(
         BT=BT,
         STATE_V_FIRST=state_v_first,
         USE_AIU=_aiu_enabled_for(k, w),
-        PREFETCH_V=IS_PPU_810E,
+        PREFETCH_V=IS_PPU_810E and H < HV,
     )
     return h, v_new, final_state
 
