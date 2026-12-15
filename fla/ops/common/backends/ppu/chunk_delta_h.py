@@ -58,13 +58,12 @@ if IS_PPU_810E:
 
 
 def _prune_fwd_h_configs(configs, named_args, **kwargs):
-    """The narrow-tile candidates pay only where the sequential chunk loop leaves
-    CUs idle. Above that they are never picked, so compiling them on the first call
-    at a new key is pure cost."""
+    """Validate external cache entries as well as the built-in tiles."""
     hv = {**named_args, **kwargs}.get('HV')
-    if IS_PPU_M890 and hv is not None and hv > 12:
-        return [c for c in configs if 'BK' not in c.kwargs]
-    return configs
+    # Four K blocks must cover every supported head (K <= 256). Legacy entries
+    # omit BK and use the kernel default. Only small M890P grids use BK=128.
+    allowed_bk = (64, 128) if IS_PPU_M890 and (hv is None or hv <= 12) else (64,)
+    return [c for c in configs if c.kwargs.get('BK', 64) in allowed_bk]
 
 
 def _m890_fwd_h_bench(fn, quantiles=None, **kwargs):
@@ -259,7 +258,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         b_v_reg = tl.load(p_v0, mask=m_t0[:, None] & m_v[None, :], other=0.0)
         if USE_G:
             last_idx0 = min(BT, T) - 1
-            b_g_last_reg = tl.load(g + (bos * HV + last_idx0 * HV + i_h).to(tl.int64)).to(tl.float32)
+            # Empty sequences still launch a program to copy the initial state to ht.
+            p_g_last0 = g + (bos + last_idx0) * HV + i_h
+            b_g_last_reg = tl.load(p_g_last0, mask=T > 0, other=0.0).to(tl.float32)
             p_g0 = g + (bos * HV + i_h).to(tl.int64) + o_t0 * HV
             b_g_reg = tl.load(p_g0, mask=m_t0, other=0.0).to(tl.float32)
 
