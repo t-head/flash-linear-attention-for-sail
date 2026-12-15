@@ -487,7 +487,10 @@ def chunk_gated_delta_rule_fwd_intra_ppu(
         BC = 16
         NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
         A = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype)
-        swap = _SWAP_GRID.value and NT <= _GRID_AXIS1_MAX
+        # Head-major order runs the heads sharing a k tile back to back. It pays at
+        # small chunk counts, and at any chunk count when there is no GQA grouping
+        # or HV is small; past that the order costs more than the reuse it buys.
+        swap = _SWAP_GRID.value and NT <= _GRID_AXIS1_MAX and (H == HV or HV <= 16 or NT <= 128)
         grid = (B * HV, NT) if swap else (NT, B * HV)
         chunk_gated_delta_rule_fwd_kkt_solve_kernel[grid](
             k=k,
