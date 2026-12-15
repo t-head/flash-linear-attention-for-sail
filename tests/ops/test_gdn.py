@@ -1890,6 +1890,44 @@ def test_chunk_ppu_optional_state(ppu_gdn, HV, has_state, final, state_only):
 
 
 @pytest.mark.parametrize('HV', [32, 48])
+@pytest.mark.parametrize('T', [67, 1024, 1025])
+def test_chunk_ppu_backward_graph(ppu_gdn, HV, T):
+    torch.manual_seed(42)
+    inputs = _ppu_inputs(1, T, 'weak', HV)
+    h0 = (torch.randn(1, HV, 128, 128, device=device) * 0.02).requires_grad_()
+    do, dht = torch.randn_like(inputs[2]), torch.randn_like(h0)
+
+    def run():
+        out, ht = chunk_gated_delta_rule(
+            *inputs, initial_state=h0, output_final_state=True, use_qk_l2norm_in_kernel=True,
+        )
+        grads = torch.autograd.grad((out, ht), (*inputs, h0), (do, dht))
+        return out.detach(), ht.detach(), *grads
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = run()
+
+    # Change both scans' inputs in place so stale state or gradients cannot pass on replay.
+    for _ in range(2):
+        with torch.no_grad():
+            inputs[2].normal_(std=0.1)
+            h0.normal_(std=0.02)
+            do.normal_()
+            dht.normal_()
+        expected = run()
+        graph.replay()
+        for actual, ref in zip(captured, expected, strict=True):
+            assert torch.isfinite(actual).all()
+            assert torch.equal(actual, ref)
+
+
+@pytest.mark.parametrize('HV', [32, 48])
 @pytest.mark.parametrize('T', [1024, 8192, 32768], ids=lambda T: f'T{T}')
 @pytest.mark.parametrize('distribution', ['strong', 'weak'])
 def test_chunk_ppu_inference(ppu_gdn, HV, T, distribution):

@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+from contextlib import nullcontext
+
 import torch
 import triton
 
@@ -85,39 +87,50 @@ def _backward(q, qr, k, kr, v, g, beta, a, h0, do, dht, scale):
     hv = v.shape[2]
     nt = triton.cdiv(length, 32)
     w, u = recompute_w_u_fwd(k=k, v=v, beta=beta, A=a, g=g)
-    h, v_new, _ = chunk_gated_delta_rule_fwd_h(
-        k=k,
-        w=w,
-        u=u,
-        g=g,
-        initial_state=h0,
-        output_final_state=False,
-        chunk_size=32,
-    )
-    del u
     dv = chunk_bwd_dv_local(q=q, k=k, g=g, do=do, scale=scale, chunk_size=32)
-    dh = torch.empty_like(h)
+    dh = q.new_empty(batch, nt, hv, 128, 128)
     dh0 = torch.empty_like(h0, dtype=torch.float32) if h0 is not None else None
     dv2 = torch.empty_like(dv)
-    _reverse_kernel[lambda meta: (triton.cdiv(128, meta['BV']), batch * hv)](
-        q=q,
-        k=k,
-        w=w,
-        g=g,
-        dht=dht,
-        dh0=dh0,
-        do=do,
-        dh=dh,
-        dv=dv,
-        dv2=dv2,
-        scale=scale,
-        T=length,
-        B=batch,
-        H=heads,
-        HV=hv,
-        BT=32,
-    )
-    del dv, w
+    # Short eager calls spend more time setting up the stream than they save by overlapping the scans.
+    side = None
+    if batch * length >= 1024 or torch.cuda.is_current_stream_capturing():
+        # Both scans read W and write disjoint results. Keep allocations on the caller's stream.
+        main = torch.cuda.current_stream(q.device)
+        side = torch.cuda.Stream(device=q.device)
+        side.wait_stream(main)
+    try:
+        with torch.cuda.stream(side) if side is not None else nullcontext():
+            _reverse_kernel[lambda meta: (triton.cdiv(128, meta['BV']), batch * hv)](
+                q=q,
+                k=k,
+                w=w,
+                g=g,
+                dht=dht,
+                dh0=dh0,
+                do=do,
+                dh=dh,
+                dv=dv,
+                dv2=dv2,
+                scale=scale,
+                T=length,
+                B=batch,
+                H=heads,
+                HV=hv,
+                BT=32,
+            )
+        h, v_new, _ = chunk_gated_delta_rule_fwd_h(
+            k=k,
+            w=w,
+            u=u,
+            g=g,
+            initial_state=h0,
+            output_final_state=False,
+            chunk_size=32,
+        )
+    finally:
+        if side is not None:
+            main.wait_stream(side)
+    del u, dv, w
     dq0, dk0, dw = torch.empty_like(v), torch.empty_like(v), torch.empty_like(v)
     dg = torch.empty_like(g)
     if length % 32 == 1:

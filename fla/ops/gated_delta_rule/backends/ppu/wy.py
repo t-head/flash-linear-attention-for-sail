@@ -45,14 +45,19 @@ def _wy_bwd_kernel(k, v, beta, g, A, dw, du, dk, dv, db, dg, T,
     aiu.aiu_load(su, du + batch * T * HV * 128, [ci * 32, hv * 128], [T, HV * 128])
     aiu.aiu_load(sa, A + batch * T * HV * 32, [ci * 32, hv * 32], [T, HV * 32])
     async_copy.commit_group()
-    async_copy.wait_group(0)
-    gl.barrier()
     rr = gl.arange(0, 32, layout=gl.SliceLayout(1, mma))
     tt = ci * 32 + rr
     valid = tt < T
     beta_b = gl.load(beta + (batch * T + tt) * HV + hv, mask=valid, other=0)
     gate_b = gl.load(g + (batch * T + tt) * HV + hv, mask=valid, other=0)
     decay_b = gl.exp2(gate_b)
+    async_copy.wait_group(0)
+    gl.barrier()
+    ic = gl.arange(0, 32, layout=gl.SliceLayout(0, mma))
+    tc = ci * 32 + ic
+    lower = (rr[:, None] > ic[None, :]) & valid[:, None] & (tc[None, :] < T)
+    gc = gl.load(g + (batch * T + tc) * HV + hv, mask=tc < T, other=0)
+    pair_decay = gl.exp2(gl.where(lower, gate_b[:, None] - gc[None, :], 0.))
     at_a = sa.permute((1, 0)).load(a16)
     k_b = sk.load(mma)
     kbg = k_b * (beta_b * decay_b)[:, None]
@@ -61,7 +66,7 @@ def _wy_bwd_kernel(k, v, beta, g, A, dw, du, dk, dv, db, dg, T,
     dkbg = mma_v2(at_a, sw.load(b16), gl.zeros((32, 128), gl.float32, layout=mma))
     db_b = gl.sum(dkbg * k_b * decay_b[:, None], 1)
     dg_b = gl.sum(dkbg * kbg, 1)
-    # preserve the BF16 rounding before combining key-gradient contributions
+    # Preserve BF16 rounding before combining the two key-gradient contributions.
     dk_saved = (dkbg * (decay_b * beta_b)[:, None]).to(dk.dtype.element_ty)
     v_b = sv.load(mma)
     vb_t = gl.convert_layout((v_b * beta_b[:, None]).to(v.dtype.element_ty).permute((1, 0)), b16)
@@ -73,29 +78,22 @@ def _wy_bwd_kernel(k, v, beta, g, A, dw, du, dk, dv, db, dg, T,
     out_offsets = ((batch * T + sr[:, None]) * HV + hv) * 128 + sc[None, :]
     stored_dv = gl.convert_layout((dvb * beta_b[:, None]).to(dv.dtype.element_ty), stored)
     gl.store(dv + out_offsets, stored_dv, mask=sr[:, None] < T)
-    ir = gl.arange(0, 32, layout=gl.SliceLayout(1, mma))
-    ic = gl.arange(0, 32, layout=gl.SliceLayout(0, mma))
-    tr, tc = ci * 32 + ir, ci * 32 + ic
-    lower = (ir[:, None] > ic[None, :]) & (tr[:, None] < T) & (tc[None, :] < T)
     dA0 = gl.where(lower, dA0, 0.)
+    ka = sk.load(a16)
+    gram = mma_v2(ka, sk.permute((1, 0)).load(b16), gl.zeros((32, 32), gl.float32, layout=mma))
     dA1 = mma_v2(gl.convert_layout(dA0.to(A.dtype.element_ty), a16),
                  sa.permute((1, 0)).load(b16), gl.zeros((32, 32), gl.float32, layout=mma))
     dA2 = mma_v2(at_a, gl.convert_layout(dA1.to(A.dtype.element_ty), b16),
                  gl.zeros((32, 32), gl.float32, layout=mma))
-    gr = gl.load(g + (batch * T + tr) * HV + hv, mask=tr < T, other=0)
-    gc = gl.load(g + (batch * T + tc) * HV + hv, mask=tc < T, other=0)
-    dA = gl.where(lower, -dA2 * gl.exp2(gl.where(lower, gr[:, None] - gc[None, :], 0.)), 0.).to(k.dtype.element_ty)
-    ka = sk.load(a16)
-    gram = mma_v2(ka, sk.permute((1, 0)).load(b16), gl.zeros((32, 32), gl.float32, layout=mma))
+    dA = gl.where(lower, -dA2 * pair_decay, 0.).to(k.dtype.element_ty)
     dkb = mma_v2(gl.convert_layout(dA, a16), sk.load(b16), gl.zeros((32, 128), gl.float32, layout=mma))
-    db_b += gl.sum(dkb * k_b, 1)
     kb = gl.convert_layout((k_b * beta_b[:, None]).to(k.dtype.element_ty), b16)
     adjoint = mma_v2(gl.convert_layout(dA.permute((1, 0)), a16), kb,
                      gl.zeros((32, 128), gl.float32, layout=mma))
+    db_b += gl.sum(dkb * k_b, 1)
     dk_b = dkb * beta_b[:, None] + adjoint + dk_saved.to(gl.float32)
     gl.store(dk + out_offsets, gl.convert_layout(dk_b.to(dk.dtype.element_ty), stored), mask=sr[:, None] < T)
-    br = gl.load(beta + (batch * T + tr) * HV + hv, mask=tr < T, other=0)
-    adA = dA.to(gl.float32) * (gram * br[:, None])
+    adA = dA.to(gl.float32) * (gram * beta_b[:, None])
     dg_row = gl.sum(adA, 1)
     dg_col = gl.sum(adA, 0)
     dg_b += dg_row - gl.convert_layout(dg_col, gl.SliceLayout(1, mma))

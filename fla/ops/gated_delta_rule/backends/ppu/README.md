@@ -4,7 +4,11 @@ Set `FLA_PPU_GDN=1` and `PPU_ENABLE_FP32_MMA=1` to enable the BF16 backend throu
 
 The supported layout is `[B, T, H, D]` with 16 query/key heads, 32 or 48 value heads (HV) and 128 key/value dimensions. Gates and beta must be precomputed FP32 tensors, Q/K normalization must be enabled, and tensors must be contiguous on one M890P device. Initial and final states use FP32 `[B, HV, 128, 128]` storage. Dense calls with value-first state, unsupported shapes or dtypes, context parallelism and raw gates use the portable implementation. Dense batches above `65535 // HV` are split along the batch axis to stay within the device launch limit.
 
-Forward prepares folded coefficients independently for groups of 32 tokens and carries FP32 state in registers. Double-buffered AIU loads overlap transfers with the state/output computation. Training retains the gated inverse. Backward recomputes boundary states and reuses the common chunk derivatives. The reverse scan uses value-major register state. Grouped Q/K gradient reductions and normalization backward share an epilogue, preserving the BF16 intermediate rounding points. No residual tensors are saved for backward.
+Forward prepares folded coefficients independently for groups of 32 tokens and carries FP32 state in registers. Double-buffered AIU loads overlap transfers with the state/output computation. Training retains the gated inverse and recomputes boundary states and residuals during backward.
+
+After reconstructing W and U and computing the local value gradient, backward can run the forward state recomputation and reverse gradient scan independently. Graph capture and eager calls with at least 1,024 tokens across the batch use separate streams for these scans. Shorter eager calls use the caller's stream to avoid stream setup costs. Both scans finish before the shared chunk derivatives run.
+
+The reverse scan keeps the state gradient in registers and prefetches the preceding chunk. Only W needs two shared-memory buffers. Grouped Q/K gradient reductions and normalization backward share an epilogue, preserving the BF16 intermediate rounding points.
 
 The coefficient products and carried states accumulate in FP32. Exported coefficients and matrix operands are BF16. The independent gated-query contribution in the reverse scan uses FP32 operands with TF32 multiplication. A single-token tail computes its incoming-state gate contribution directly to avoid cancellation of independently rounded terms.
 
