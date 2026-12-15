@@ -256,8 +256,9 @@ def prepare_wy_repr_bwd_kernel(
         b_bg = b_b * b_g_exp
         b_dg = tl.zeros([BT], dtype=tl.float32)
 
-    # k/dw are re-read by the dk loop below; keep them resident while the
-    # streaming v/du pass runs. M890P only: the hint is a no-op elsewhere.
+    # The backend drops eviction_policy before LLVM lowering, so these hints emit
+    # no machine code. They change the compile key, which changes the config the
+    # sweep settles on; that selection effect is what is measured. M890P only.
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = m_t[:, None] & (o_k[None, :] < K)
