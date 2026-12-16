@@ -2353,6 +2353,7 @@ def test_chunk_ppu_packed_graph(ppu_gdn, HV):
     torch.manual_seed(42)
     x = _ppu_inputs(1, 67, 'weak', HV)
     state = torch.randn(2, HV, 128, 128, device=device) * 0.02
+    h0_v_first = state.transpose(-1, -2).contiguous()
     cu = torch.tensor([0, 32, 67], device=device, dtype=torch.int32)
 
     def run():
@@ -2374,6 +2375,12 @@ def test_chunk_ppu_packed_graph(ppu_gdn, HV):
         expected, ht = run()
         assert torch.equal(output, expected)
         assert torch.equal(final, ht)
+        # Cross-check the key-first store against the independent value-first layout.
+        _, ht_v_first = chunk_gated_delta_rule(
+            *x, initial_state=h0_v_first, output_final_state=True, state_v_first=True,
+            cu_seqlens=cu, use_qk_l2norm_in_kernel=True,
+        )
+        assert torch.equal(final, ht_v_first.transpose(-1, -2))
         assert not torch.count_nonzero(output[:, offsets[-1]:])
         if not offsets[-1]:
             assert torch.equal(final, state)

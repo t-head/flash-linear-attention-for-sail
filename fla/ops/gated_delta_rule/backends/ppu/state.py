@@ -135,4 +135,11 @@ def _state_kernel(q, k, v, gp, r, m, h0, output, ht, scale, T, B, cu_seqlens, of
                  mask=(stt[None, :] < T) & (svv[:, None] < 128))
         gl.barrier()
     if STORE_HT:
-        gl.store(ht + state_offset, state, mask=vv[:, None] < 128)
+        if USE_H0 and not STATE_V_FIRST:
+            # Store in the output layout to avoid keeping the initial state addresses live across the scan.
+            skk = gl.arange(0, 128, layout=gl.SliceLayout(0, store_layout)).to(gl.int64)
+            final = gl.convert_layout(state, store_layout)
+            final_offset = bh * 128 * 128 + skk[None, :] * 128 + svv[:, None]
+            gl.store(ht + final_offset, final, mask=svv[:, None] < 128)
+        else:
+            gl.store(ht + state_offset, state, mask=vv[:, None] < 128)
