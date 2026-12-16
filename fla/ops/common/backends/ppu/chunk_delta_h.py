@@ -297,6 +297,12 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         and not STATE_V_FIRST and k.dtype.element_ty == tl.bfloat16
         and (BV == 16 or (BV == 128 and not STORE_FINAL_STATE))
     )
+    # Overlap the next gate read with the second projection during recomputation.
+    SPLIT_GATE_READ: tl.constexpr = (
+        _DEFER_H and not STORE_FINAL_STATE and H < HV and HV <= 32 and CARRY_V and BV == 16
+        and K == 128 and V == 128 and BT == 64
+        and BK == 64 and USE_G and not USE_GK and not STATE_V_FIRST and k.dtype.element_ty == tl.bfloat16
+    )
     # main recurrence
     for i_t in range(NT):
         i_t_int64 = i_t.to(tl.int64)
@@ -358,8 +364,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 b_g = b_g_reg
                 last_idx_n = min((i_t + 2) * BT, T) - 1
                 b_g_last_reg = tl.load(g + (bos * HV + last_idx_n * HV + i_h).to(tl.int64)).to(tl.float32)
-                p_gn = g + (bos * HV + i_h).to(tl.int64) + o_tn * HV
-                b_g_reg = tl.load(p_gn, mask=m_tn, other=0.0).to(tl.float32)
+                if not SPLIT_GATE_READ:
+                    p_gn = g + (bos * HV + i_h).to(tl.int64) + o_tn * HV
+                    b_g_reg = tl.load(p_gn, mask=m_tn, other=0.0).to(tl.float32)
         elif USE_G:
             b_g_last = tl.load(g + (bos * HV + last_idx * HV + i_h).to(tl.int64)).to(tl.float32)
             p_g = g + (bos * HV + i_h).to(tl.int64) + o_t * HV
@@ -381,6 +388,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_v = tl.dot(b_w, b_h1.to(DT_W))
         if LATE_STATE:
             tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
+        if SPLIT_GATE_READ:
+            p_gn = g + (bos * HV + i_h).to(tl.int64) + o_tn * HV
+            b_g_reg = tl.load(p_gn, mask=m_tn, other=0.0).to(tl.float32)
         if SPLIT_DECAY:
             b_h1 *= exp2(b_g_last)
         if K > BK:
