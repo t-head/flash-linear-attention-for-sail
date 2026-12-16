@@ -6,11 +6,8 @@ name: ppu-gdn-perf-gate
 # it reports, and it is never a verdict on the code.
 #   exit 0 = PASS / exit 2 = regression or shortfall / exit 3 = infra problem
 #
-# Tiers follow the declaration. A perf or refactor claim is judged on the full
-# grid -- the group=1 head counts plus GQA (HV!=H) head shapes at T=16384 --
-# because that claim is the reason the gate exists and one (H,HV,T) point cannot
-# carry a blocking verdict. Every other change runs the fast grid (one GQA
-# point H=8/HV=16, T=16384) once and gets the report without a block. The
+# Perf/refactor claims and edits to the gate itself run all training pairs
+# from #31 at T=16384. Other PRs use one GQA point (H=8/HV=16). The
 # `perf-full` label, a [perf-full] subject, or the dispatch input can still ask
 # for the full grid on an undeclared run.
 #
@@ -69,7 +66,7 @@ on:
         required: false
         default: 'main'
       tier:
-        description: 'Grid to run: fast = GQA 8x16 at T=16384, full = H=4/8/12/16/24/32/64/128 + GQA 2x4/2x6/8x16/16x32 at T=16384'
+        description: 'At T=16384, fast runs HV=16 and Hg=8. Full runs all nine training pairs from #31.'
         type: choice
         options: ['full', 'fast']
         default: 'full'
@@ -99,9 +96,8 @@ concurrency:
 env:
   SAIL_IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
   # Two tiers, decided in "Decide scope":
-  #   full - the group=1 head counts plus GQA (HV!=H) head shapes at T=16384,
-  #          for a declared perf/refactor change (a declared verdict blocks) and
-  #          for any run that asks for it
+  #   full - eight GQA pairs and one MHA pair at T=16384,
+  #          for perf/refactor claims, gate edits and explicit requests
   #   fast - one GQA point at T=16384, for every other change: one
   #          report, no block
   # The grid and the pod budget follow the tier. Profiling runs in both: the
@@ -492,15 +488,17 @@ jobs:
           esac
           echo "policy=$policy" >> "$GITHUB_OUTPUT"
 
-          # Tier follows the declaration. A perf or refactor claim is judged on
-          # the full grid: that claim is the reason this gate exists, and one
-          # (H,T) point cannot carry a blocking verdict. Every other change runs
-          # the fast grid once and gets the report without a block. `perf-full`,
-          # [perf-full] and the dispatch input can still ask for the full grid.
+          # Exercise the entire report when its workflow or benchmark changes.
+          # Advisory runs still report without blocking the merge.
           FULL=0
           why=""
           case "$policy" in
             perf|refactor) FULL=1; why="declared change" ;;
+            advisory)
+              if grep -qE '^(benchmarks/|\.github/)' <<< "$hits"; then
+                FULL=1; why="gate change"
+              fi
+              ;;
           esac
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
              && [ "${{ inputs.tier || 'full' }}" != "fast" ]; then
@@ -519,18 +517,14 @@ jobs:
           echo "started_at=$(date +%s)" >> "$GITHUB_OUTPUT"
           if [ "$FULL" = "1" ]; then
             echo "tier=full" >> "$GITHUB_OUTPUT"
-            # Per-rank HV = HV_global/TP reachable at a realistic TP: {4,8,12,16,24,32} (see #6).
-            # 64/128 stay as large-grid stress points. On top of the group=1 heads,
-            # four GQA (HV!=H) shapes from #31's TRAIN_HV_HG exercise the head-group
-            # fold the group=1 grid never reaches: 2x4, 2x6, 8x16, 16x32 (Hg x HV,
-            # spelled HVxHg in the spec). 8 group=1 + 4 GQA = 12 points; watch the budget.
-            shapes=4,8,12,16,24,32,64,128,4x2,6x2,16x8,32x16
+            # #31, HVxHg per rank. The CP kernels distinguish pairs sharing HV.
+            shapes=4x2,6x2,8x2,8x4,16x4,16x8,16x16,24x8,32x16
             seqlens=16384
             echo "shapes=$shapes" >> "$GITHUB_OUTPUT"
             echo "seqlens=$seqlens" >> "$GITHUB_OUTPUT"
             echo "sweeps=4" >> "$GITHUB_OUTPUT"
             echo "pod_timeout=180" >> "$GITHUB_OUTPUT"
-            echo "::notice::full tier ($why): H=4/8/12/16/24/32/64/128 + GQA 2x4/2x6/8x16/16x32 at T=16384, pod budget 180 min"
+            echo "::notice::full tier ($why): HVxHg=$shapes at T=$seqlens, pod budget 180 min"
           else
             echo "tier=fast" >> "$GITHUB_OUTPUT"
             # One GQA point (H=8/HV=16) -- Qwen3.5-35B-A3B at TP2 -- so the fast

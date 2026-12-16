@@ -11,9 +11,8 @@
 #                   Set it to the empty string when the job already runs INSIDE
 #                   the GPU container (e.g. t-head/ci-infra/cluster-run).
 #   PERF_DEVICE     device index inside container (default: 0)
-#   PERF_HEADS      grid heads, group=1 only (default: 4,8,12,16,24,32,64,128 =
-#                   the CI full tier; the CI fast tier passes 32). Ignored when
-#                   PERF_SHAPES is set.
+#   PERF_HEADS      optional group=1 grid. Ignored when PERF_SHAPES is set.
+#                   With neither set, use the training preset from #31.
 #   PERF_SHAPES     grid shapes spec 'HVxHg,...' (a bare int means group=1). When
 #                   set it replaces PERF_HEADS, so a GQA (HV!=H) point can join
 #                   the grid: the benchmark's resolve_shapes gives --shapes
@@ -85,7 +84,7 @@ shift 3
 BENCH=${BENCH_SCRIPT:-$REPO/benchmarks/benchmark_gdn_all.py}
 CONTAINER=${PERF_CONTAINER-ppu-bench}
 DEVICE=${PERF_DEVICE:-0}
-HEADS=${PERF_HEADS:-4,8,12,16,24,32,64,128}
+HEADS=${PERF_HEADS:-}
 SHAPES=${PERF_SHAPES:-}
 SEQLENS=${PERF_SEQLENS:-16384}
 SWEEPS=${PERF_SWEEPS:-4}
@@ -120,14 +119,17 @@ fi
 COMMON=(--opt-repo "$REPO" --base-mode git --base-ref "$TARGET"
         --device "$DEVICE" --seq-lens "$SEQLENS"
         --profile-iters "$PROFILE_ITERS" --out-dir "$OUT")
-# --shapes (a 'HVxHg,...' spec) supersedes --heads in the benchmark's
-# resolve_shapes, so pass exactly one: the shapes spec when the caller set one
-# (it can carry GQA HV!=H points), else the group=1 head list.
-if [ -n "$SHAPES" ]; then COMMON+=(--shapes "$SHAPES"); else COMMON+=(--heads "$HEADS"); fi
+if [ -n "$SHAPES" ]; then
+  COMMON+=(--shapes "$SHAPES")
+elif [ -n "$HEADS" ]; then
+  COMMON+=(--heads "$HEADS")
+elif [[ ! " $* " =~ [[:space:]]--(heads|shapes|shapes-preset)(=|[[:space:]]) ]]; then
+  COMMON+=(--shapes-preset train)
+fi
 [ -n "$CONTAINER" ] && COMMON+=(--docker-container "$CONTAINER")
 
 if [ "${PREFLIGHT_ONLY:-0}" = "1" ]; then
-  python3 "$BENCH" "${COMMON[@]}" --provision-only
+  python3 "$BENCH" "${COMMON[@]}" "$@" --provision-only
   exit $?
 fi
 

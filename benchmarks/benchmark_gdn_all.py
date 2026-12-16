@@ -65,10 +65,11 @@ PR looks ~1.6x faster and a regression cannot be detected.
 
 CI gate
 -------
-  # 1) recommended: base = target branch (merge-base / origin/main), 3 sweeps
+  # 1) CI training grid from #31, one cold sweep and three paired measurements
   python3 benchmark_gdn_all.py --docker-container <ct> --device 0 \
-      --opt-repo "$PWD" --base-mode git --base-ref origin/main \
-      --sweeps 3 --gate --gate-tol 0.03 --out-dir out/ci_$BUILD_ID
+      --opt-repo "$PWD" --base-mode git --base-ref origin/v0.6.0 \
+      --shapes-preset train --seq-lens 16384 --sweeps 4 --gate --gate-phase all \
+      --gate-tol 0.05 --out-dir out/ci_$BUILD_ID
 
   # 2) offline / no git history: ship a pinned wheel or sdist with the runner
   python3 benchmark_gdn_all.py ... --base-mode archive \
@@ -77,6 +78,11 @@ CI gate
   # 3) preflight only: resolve the base arm and print its identity
   python3 benchmark_gdn_all.py --base-mode archive --base-archive <pkg> \
       --provision-only --out-dir out/ci_preflight
+
+The first module sweep records cumulative Triton compiler time and grid wall
+time separately in ``gate.json`` and ``gate.md``. The s0 worker files attribute
+compilations to the first point that needs them. Later points reuse the cache.
+Neither cost affects the verdict.
 
 ``--sweeps N`` runs the full H x T grid N times per arm and ``--drop-sweeps``
 drops the first (compile/clock-ramp) sweeps; the gate judges the median of the
@@ -148,8 +154,7 @@ def _l2norm(x, eps=1e-6):
 
 def prepare_inputs(T, H, HV=None):
     """Tensors of one grid point. H is the key-head count (Hg); HV the value-head
-    count. HV=None means group=1 (HV==H, non-GQA), which keeps every head-only
-    caller and the CI grid byte-for-byte unchanged. A GQA point passes HV>H: q/k
+    count. HV=None means group=1 (HV==H, non-GQA). A GQA point passes HV>H: q/k
     carry Hg heads, v/g/beta/h0/do/dht carry HV -- the contract the op and the CP
     wrappers fold on (``if H != HV``).
     """
@@ -471,14 +476,8 @@ def parse_kernels(spec):
     return items
 
 
-# ---------------------------------------------------------------------------
-# head shapes: a point is (Hg, HV). group=1 (HV==Hg) is the non-GQA grid the CI
-# gate has always run; HV>Hg is a GQA point, where q/k carry Hg heads and
-# v/g/beta/h0/do/dht carry HV and the kernels fold the group (``if H != HV``).
-# The issue-#31 training pairs are listed (HV, Hg); --shapes spells them HVxHg.
-# ---------------------------------------------------------------------------
-TRAIN_HV_HG = ((32, 16), (16, 8), (8, 4), (4, 2), (24, 8), (16, 4), (8, 2))
-GROUP1_BASELINE = (4, 8, 12, 16, 24, 32, 64, 128)
+# per-rank (HV, Hg) training shapes from #31, including MHA at (16, 16)
+TRAIN_HV_HG = ((4, 2), (6, 2), (8, 2), (8, 4), (16, 4), (16, 8), (16, 16), (24, 8), (32, 16))
 
 
 def parse_shapes_spec(spec):
@@ -517,7 +516,6 @@ def resolve_shapes(args):
         if preset != "train":
             raise SystemExit(f"unknown --shapes-preset '{preset}' (only 'train')")
         shapes = [(hg, hv) for hv, hg in TRAIN_HV_HG]
-        shapes += [(h, h) for h in GROUP1_BASELINE]
     elif getattr(args, "shapes", "") or "":
         shapes = parse_shapes_spec(args.shapes)
     else:
@@ -801,6 +799,43 @@ def repo_dirty(repo):
     return []
 
 
+def _track_compilation(triton):
+    """Collect compiler seconds in the isolated cold worker, outside device timings."""
+    samples = []
+    compilation = getattr(getattr(triton, "knobs", None), "compilation", None)
+    if hasattr(compilation, "listener"):
+        previous = compilation.listener
+
+        def record(**event):
+            if previous:
+                previous(**event)
+            if event.get("cache_hit") is False:
+                times = event.get("times")
+                # vendor SDKs can expose a listener with a different timing record
+                if all(hasattr(times, key) for key in ("ir_initialization", "total_lowering", "store_results")):
+                    samples.append((times.ir_initialization + times.total_lowering + times.store_results) / 1e6)
+
+        compilation.listener = record
+        return "Triton cache misses", samples
+
+    # older SDKs bind the compiler from triton.compiler on the first JIT launch
+    compiler = getattr(triton, "compiler", None)
+    original = getattr(compiler, "compile", None)
+    if callable(original):
+        def timed_compile(*args, **kwargs):
+            start = time.perf_counter()
+            try:
+                return original(*args, **kwargs)
+            finally:
+                samples.append(time.perf_counter() - start)
+
+        compiler.compile = timed_compile
+        if getattr(triton, "compile", None) is original:
+            triton.compile = timed_compile
+        return "Triton compiler calls (includes cache lookup)", samples
+    return None, samples
+
+
 def cmd_bench(args):
     """Worker: measure one arm over the grid and write a JSON (needs torch)."""
     import torch
@@ -841,10 +876,17 @@ def cmd_bench(args):
     if kernel_mode:
         results = measure_units(args, units, shapes, seqlens)
     else:
+        cold = _round_of(args.out) == (0, 0)
+        if cold:
+            import triton
+            source, samples = _track_compilation(triton)
+            grid_start = time.perf_counter()
         results = []
         for (H, HV) in shapes:
             for T in seqlens:
                 cleanup_cuda()
+                if cold:
+                    before = len(samples)
                 pfx = point_prefix(H, HV)
                 rec = dict(H=H, HV=HV, T=T, mode="module")
                 try:
@@ -902,8 +944,20 @@ def cmd_bench(args):
                 except Exception as e:  # noqa: BLE001 - long campaign: keep going
                     rec["error"] = f"{type(e).__name__}: {e}"
                     print(f"[grid] {pfx} T={T:6d}  ERROR {rec['error']}", flush=True)
+                if cold and source:
+                    rec["compile_s"] = sum(samples[before:])
+                    rec["compile_count"] = len(samples) - before
                 results.append(rec)
                 cleanup_cuda()
+        if cold:
+            complete = (not args.cp or meta["cp_api"]) and all("error" not in r and "cp_error" not in r for r in results)
+            if not samples:
+                for rec in results:
+                    rec.pop("compile_s", None)
+                    rec.pop("compile_count", None)
+            meta["cold"] = dict(grid_s=time.perf_counter() - grid_start, complete=complete, source=source,
+                                compile_s=sum(samples) if samples else None, compile_count=len(samples) or None)
+            print(f"[cold] {args.arm} {meta['cold']}", flush=True)
     winners = autotune_winners()
     _dump_json(args.out, dict(meta=meta, results=results, autotune=winners))
     print(f"[autotune] recorded {len(winners)} kernel winner(s)", flush=True)
@@ -1221,12 +1275,16 @@ def cmd_all(args):
             for arm, repo, tag in arms:
                 jobs.append((f"grid_{arm}_{name_h}", arm, repo, tag,
                              shapes_to_spec([(H, HV)])))
+    warm_s = {}
     for name, arm, repo, tag, shape_spec in jobs:
         out_json = os.path.join(args.out_dir, name + ".json")
-        ts = time.time()
+        ts = time.monotonic()
         rc = run_worker(args, arm, repo, tag, caches[arm], out_json,
                         shape_spec, args.seq_lens, log_path=progress)
-        log(f"[{name}] rc={rc} elapsed={time.time() - ts:.0f}s")
+        elapsed = time.monotonic() - ts
+        log(f"[{name}] rc={rc} elapsed={elapsed:.0f}s")
+        if args.sweeps > 1 and name != f"grid_{arm}_s0":
+            warm_s[arm] = max(warm_s.get(arm, 0), elapsed)
         if rc != 0:
             log(f"ABORT: {name} failed (rc={rc}); partial JSONs kept in {args.out_dir}")
             if cleanup:
@@ -1239,8 +1297,8 @@ def cmd_all(args):
             return 3 if args.gate else 1
     t_campaign = time.time() - t0
     log(f"campaign done in {t_campaign:.0f}s")
-    # what one sweep of both arms costs, which is what a re-measure round costs
-    round_s = t_campaign / max(1, args.sweeps) if args.sweeps > 0 else 0.0
+    # retries reuse each arm's cache, so budget its slowest warm sweep
+    round_s = sum(warm_s.values()) if warm_s else (t_campaign if args.sweeps > 0 else 0.0)
     rc = run_aggregate(args)
     # An unstable point is one the board could not resolve inside its own sweep
     # scatter, so what it needs is another sweep rather than a red check the
@@ -2294,6 +2352,94 @@ def needs_remeasure(out_dir, round_s, budget_s=None):
     return True, f"{len(pts) + len(cells)} unstable point(s) unreadable on this board"
 
 
+def _cold_sweep(sweeps, metas, rounds):
+    for grid, meta, rid in zip(sweeps, metas, rounds):
+        if rid == (0, 0):
+            return meta.get("cold"), grid
+    return None, {}
+
+
+def _cold_comparison(base, opt, base_grid, opt_grid):
+    """Compare only complete s0 grids measured with the same instrumentation."""
+    result = dict(base=base, opt=opt)
+    # the first shape to use a shared binary pays for compiling it
+    if list(base_grid) != list(opt_grid) or not all(arm and arm.get("complete") for arm in (base, opt)):
+        return result
+    for key in ("grid_s", "compile_s"):
+        if key == "compile_s" and base.get("source") != opt.get("source"):
+            continue
+        b, o = base.get(key), opt.get(key)
+        if b and o is not None:
+            result[key] = dict(delta_s=o - b, delta_pct=100 * (o / b - 1))
+    if "compile_s" in result:
+        result["points"] = []
+        for (h, hv, t), row in base_grid.items():
+            b = row.get("compile_s")
+            o = opt_grid[h, hv, t].get("compile_s")
+            if b is not None and o is not None:
+                result["points"].append(dict(H=h, HV=hv, T=t, base_s=b, opt_s=o, delta_s=o - b,
+                                             delta_pct=100 * (o / b - 1) if b else None))
+    return result
+
+
+def _cold_lines(cold):
+    if not (cold["base"] or cold["opt"]):
+        return []
+    lines = ["", "## Compilation time · cold sweep", "",
+             "One sample per arm. These costs are informational. Lower is better.", "",
+             "| Metric | Base | PR | PR − base | Change |", "|---|---:|---:|---:|---:|"]
+    for key, title in (("compile_s", "Triton compile"), ("grid_s", "Grid incl. autotuning and profiling")):
+        if key not in cold:
+            lines.append(f"| {title} | — | — | — | unavailable |")
+            continue
+        delta = cold[key]
+        lines.append(f"| {title} | {cold['base'][key]:.2f} s | {cold['opt'][key]:.2f} s | "
+                     f"{delta['delta_s']:+.2f} s | {delta['delta_pct']:+.1f}% |")
+    if "compile_s" in cold:
+        b, o = cold["base"], cold["opt"]
+        lines += ["", f"Summed {b['source']} · {b['compile_count']} base / {o['compile_count']} PR. "
+                  "Each arm starts with its own empty cache."]
+    if cold.get("points"):
+        lines += ["", "Shared kernels count toward the first shape that compiles them.", "",
+                  "| Hg × HV | T | Base compile | PR compile | PR − base | Change |",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for p in cold["points"]:
+            change = "—" if p["delta_pct"] is None else f"{p['delta_pct']:+.1f}%"
+            lines.append(f"| {p['H']}x{p['HV']} | {p['T']} | {p['base_s']:.2f} s | {p['opt_s']:.2f} s | "
+                         f"{p['delta_s']:+.2f} s | {change} |")
+    return lines
+
+
+def _speedup_lines(cells):
+    """Render the same paired total speedups the gate judges, grouped by sequence length."""
+    totals = [c for c in cells if c["phase"] == "total"]
+    if not totals:
+        return []
+    lines = ["", "## Forward + backward speedup", "",
+             "Median paired base / PR. Values above 1× are faster. Shapes use key × value heads (Hg × HV)."]
+    for length in sorted({c["T"] for c in totals}):
+        rows = [c for c in totals if c["T"] == length]
+        labels = [f"{c['H']}x{c.get('HV', c['H'])}" for c in rows]
+        if len(rows) > 1:
+            values = [c["speedup"] for c in rows]
+            lo = max(0, min(1, *values) - 0.05)
+            hi = max(1, *values) + 0.05
+            lines += ["", "```mermaid", "---", "config:", "  themeVariables:", "    xyChart:",
+                      '      plotColorPalette: "#198780, #E48B32"', "---", "xychart-beta",
+                      f'    title "GDN speedup at T = {length}"',
+                      f"    x-axis {json.dumps(labels)}",
+                      f'    y-axis "Speedup (x)" {lo:.2f} --> {hi:.2f}',
+                      "    bar [" + ", ".join(f"{v:.4f}" for v in values) + "]",
+                      "    line [" + ", ".join(["1"] * len(values)) + "]", "```"]
+        else:
+            lines += ["", f"T = {length}"]
+        lines += ["", "| Hg × HV | Base ms | PR ms | Speedup | Gain |", "|---|---:|---:|---:|---:|"]
+        for label, row in zip(labels, rows):
+            lines.append(f"| {label} | {row['base_ms']:.3f} | {row['opt_ms']:.3f} | "
+                         f"{row['speedup']:.3f}× | {row['speedup'] - 1:+.1%} |")
+    return lines
+
+
 def run_gate(args):
     """Judge PR regressions. 0 = pass, 2 = regression, 3 = infra/config."""
     sb, mb, rid_b = load_sweeps(args.out_dir, "grid_base")
@@ -2305,6 +2451,9 @@ def run_gate(args):
         print("[gate] --gate expects module mode; drop --kernels", flush=True)
         return 3
 
+    cold_base, cold_base_grid = _cold_sweep(sb, mb, rid_b)
+    cold_opt, cold_opt_grid = _cold_sweep(so, mo, rid_o)
+    cold = _cold_comparison(cold_base, cold_opt, cold_base_grid, cold_opt_grid)
     problems = []
     n_total = min(len(sb), len(so))
     drop = min(max(args.drop_sweeps, 0), max(0, n_total - 2))
@@ -2625,7 +2774,7 @@ def run_gate(args):
     failing = regressions
     blocked = bool(failing or kernel_regressions or kernel_shortfall or shortfalls)
     verdict = "infra" if problems else ("fail" if blocked else "pass")
-    payload = dict(verdict=verdict,
+    payload = dict(verdict=verdict, cold=cold,
                    thresholds=dict(gate_tol=args.gate_tol, gate_tol_cp=args.gate_tol_cp,
                                    min_speedup=args.min_speedup,
                                    gain_phases=gain_phases,
@@ -2685,7 +2834,7 @@ def run_gate(args):
     unread = sum(1 for x in hb + ho if x)
     note = f"- sweeps: used={n} (dropped {drop} of {n_total} pairs"
     note += f", {unread} file(s) unreadable" if unread else ""
-    note += ("); every number below is the median of those paired sweeps" if n else
+    note += (") for paired device timings" if n else
              "); the arms never answered a round in common, so nothing below is a "
              "measurement")
     lines.append(note)
@@ -2728,6 +2877,8 @@ def run_gate(args):
                     if kernel_mode else "")
                  + (f", {n_unstable} unstable point(s) {unstable_note}" if n_unstable else "")
                  + f", {len(problems)} infra problem(s)")
+    lines += _speedup_lines(cells)
+    lines += _cold_lines(cold)
     if problems:
         lines += ["", "## Infra problems"] + [f"- {p}" for p in problems]
     if regressions:
@@ -2873,8 +3024,7 @@ def build_parser():
                     help="GQA head shapes as 'HVxHg,...' (e.g. 16x8,8x4); a bare "
                          "int means group=1 (HV==Hg). Overrides --heads when set")
     ap.add_argument("--shapes-preset", default="",
-                    help="'train' = the issue-#31 training (HV,Hg) pairs plus the "
-                         "group=1 baseline; overrides --shapes and --heads")
+                    help="'train' selects the nine per-rank (HV,Hg) training pairs from #31")
     ap.add_argument("--warmup", type=int, default=10)
     ap.add_argument("--repeats", type=int, default=50)
     ap.add_argument("--profile-iters", type=int, default=5)
