@@ -274,6 +274,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     )
     # During recomputation, decay the first state tile while projecting the second.
     SPLIT_DECAY: tl.constexpr = RECOMPUTE_GATE and USE_G and not USE_GK and BK == 64
+    MID_RECOMPUTE: tl.constexpr = SPLIT_DECAY and HV <= 20
     CARRY_G: tl.constexpr = USE_G and (CARRY_V or PREFETCH_G or RECOMPUTE_GATE)
     if CARRY_V or CARRY_G:
         o_t0 = tl.arange(0, BT).to(tl.int64)
@@ -303,7 +304,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         t_aiu = (i_t * BT).to(tl.int32)
         o_t = i_t_int64 * BT + tl.arange(0, BT)
         # Share the 64-bit chunk origin between the input value load and the recomputed value store.
-        if SPLIT_DECAY and HV <= 20:
+        if MID_RECOMPUTE:
             row = tl.arange(0, BT)
             start = i_t_int64 * BT
         else:
@@ -423,7 +424,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         if SAVE_NEW_VALUE:
             p_v = v_new + start * (HV*V) + row[:, None] * (HV*V) + o_v[None, :]
             b_out = b_v.to(p_v.dtype.element_ty)
-            if not DEFER_VALUE:
+            if not DEFER_VALUE and not MID_RECOMPUTE:
                 tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
 
         if USE_G:
@@ -480,6 +481,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_h1 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
         else:
             b_h1 = tl.dot(b_k, b_v.to(DT_K), b_h1)
+        # The first key projection has consumed the value. Its store can overlap the second update.
+        if SAVE_NEW_VALUE and MID_RECOMPUTE:
+            tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
         if K > BK:
             if USE_AIU and K % BK == 0:
                 b_k = tl.aiu_load(k, (BK, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
