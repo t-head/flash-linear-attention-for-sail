@@ -302,6 +302,13 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         # aiu_load takes 32-bit offsets, while the varlen loop index is int64
         t_aiu = (i_t * BT).to(tl.int32)
         o_t = i_t_int64 * BT + tl.arange(0, BT)
+        # Share the 64-bit chunk origin between the input value load and the recomputed value store.
+        if SPLIT_DECAY and HV <= 20:
+            row = tl.arange(0, BT)
+            start = i_t_int64 * BT
+        else:
+            row = o_t
+            start = 0
         m_t = o_t < T
         if STATE_V_FIRST:
             p_h1 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k1[None, :]
@@ -410,11 +417,11 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         if CARRY_V:
             b_v = b_v_in - b_v
         else:
-            p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
+            p_v = v + start * (HV*V) + row[:, None] * (HV*V) + o_v[None, :]
             b_v = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v
 
         if SAVE_NEW_VALUE:
-            p_v = v_new + o_t[:, None] * (HV*V) + o_v[None, :]
+            p_v = v_new + start * (HV*V) + row[:, None] * (HV*V) + o_v[None, :]
             b_out = b_v.to(p_v.dtype.element_ty)
             if not DEFER_VALUE:
                 tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
