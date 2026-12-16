@@ -1767,11 +1767,12 @@ def ppu_gdn(monkeypatch):
     from fla import backends
     from fla.ops.gated_delta_rule.backends.ppu import PPUGDNBackend
 
+    if backends._DISPATCH_DISABLED:
+        pytest.skip('dispatch was disabled before the entry points were imported')
     if not PPUGDNBackend.is_available() or not torch.cuda.is_available():
         pytest.skip('requires PPU Gluon support')
     if 'M890P' not in torch.cuda.get_device_name():
         pytest.skip('requires M890P')
-    assert not backends._DISPATCH_DISABLED
     monkeypatch.setenv('FLA_PPU_GDN', '1')
     monkeypatch.setenv('PPU_ENABLE_FP32_MMA', '1')
     threads = torch.get_num_threads()
@@ -1850,18 +1851,18 @@ def test_chunk_ppu(ppu_gdn, HV, B, T, distribution, seed, zero_state):
 
 @pytest.mark.parametrize('HV', [32, 48])
 @pytest.mark.parametrize(
-    ('has_state', 'final', 'state_only'),
+    ('has_state', 'final', 'h0_grad_only'),
     [
         pytest.param(False, False, False, id='no-state-no-final'),
         pytest.param(False, True, False, id='no-state-final'),
         pytest.param(True, False, False, id='state-no-final'),
-        pytest.param(True, True, True, id='only-state-grad'),
+        pytest.param(True, True, True, id='only-initial-state-grad'),
     ],
 )
-def test_chunk_ppu_optional_state(ppu_gdn, HV, has_state, final, state_only):
+def test_chunk_ppu_optional_state(ppu_gdn, HV, has_state, final, h0_grad_only):
     torch.manual_seed(42)
     inputs = _ppu_inputs(1, 33, 'strong', HV)
-    if state_only:
+    if h0_grad_only:
         inputs = tuple(x.detach() for x in inputs)
     h0 = (torch.randn(1, HV, 128, 128, device=device) * 0.02).requires_grad_() if has_state else None
     actual = chunk_gated_delta_rule(
@@ -1869,12 +1870,12 @@ def test_chunk_ppu_optional_state(ppu_gdn, HV, has_state, final, state_only):
     )
     do = torch.randn_like(actual[0])
     dht = torch.randn(1, HV, 128, 128, device=device) if final else None
-    variables = (h0,) if state_only else inputs + (() if h0 is None else (h0,))
+    variables = (h0,) if h0_grad_only else inputs + (() if h0 is None else (h0,))
     grads = torch.autograd.grad(actual if final else actual[:1], variables, (do, dht) if final else (do,))
-    cpu = tuple(x.detach().cpu().requires_grad_(not state_only) for x in inputs)
+    cpu = tuple(x.detach().cpu().requires_grad_(not h0_grad_only) for x in inputs)
     cpu_h0 = h0.detach().cpu().requires_grad_() if has_state else None
     expected = _ppu_reference(cpu, cpu_h0, final=final, scale=0.125)
-    cpu_variables = (cpu_h0,) if state_only else cpu + (() if cpu_h0 is None else (cpu_h0,))
+    cpu_variables = (cpu_h0,) if h0_grad_only else cpu + (() if cpu_h0 is None else (cpu_h0,))
     references = torch.autograd.grad(
         expected if final else expected[:1], cpu_variables, (do.cpu(), dht.cpu()) if final else (do.cpu(),),
     )
@@ -1883,10 +1884,32 @@ def test_chunk_ppu_optional_state(ppu_gdn, HV, has_state, final, state_only):
         assert_close('ht', expected[1], actual[1].cpu(), 0.005)
     else:
         assert actual[1] is None
-    names = ('dh0',) if state_only else ('dq', 'dk', 'dv', 'dg', 'dbeta') + (() if h0 is None else ('dh0',))
+    names = ('dh0',) if h0_grad_only else ('dq', 'dk', 'dv', 'dg', 'dbeta') + (() if h0 is None else ('dh0',))
     for name, ref, actual_grad in zip(names, references, grads):
         assert torch.isfinite(actual_grad).all()
         assert_close(name, ref, actual_grad.float().cpu(), 0.02 if name in ('dg', 'dbeta') else 0.008)
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+@pytest.mark.parametrize('T', [1, 33, 64])
+def test_chunk_ppu_final_state_loss(ppu_gdn, HV, T):
+    torch.manual_seed(42)
+    inputs = _ppu_inputs(1, T, 'weak', HV)
+    h0 = (torch.randn(1, HV, 128, 128, device=device) * 0.02).requires_grad_()
+    _, ht = chunk_gated_delta_rule(*inputs, initial_state=h0, output_final_state=True, use_qk_l2norm_in_kernel=True)
+    dht = torch.randn_like(ht)
+    dq, *grads = torch.autograd.grad(ht, (*inputs, h0), dht)
+
+    cpu = tuple(x.detach().cpu().requires_grad_() for x in inputs)
+    cpu_h0 = h0.detach().cpu().requires_grad_()
+    _, ref_ht = _ppu_reference(cpu, cpu_h0)
+    # The recurrence uses Q only to read out token outputs, so a state-only loss has zero dQ.
+    assert torch.count_nonzero(dq) == 0
+    references = torch.autograd.grad(ref_ht, (*cpu[1:], cpu_h0), dht.cpu())
+    assert_close('ht', ref_ht, ht.cpu(), 0.005)
+    for name, ref, grad in zip(('dk', 'dv', 'dg', 'dbeta', 'dh0'), references, grads, strict=True):
+        assert torch.isfinite(grad).all()
+        assert_close(name, ref, grad.float().cpu(), 0.02 if name in ('dg', 'dbeta') else 0.008)
 
 
 @pytest.mark.parametrize('HV', [32, 48])

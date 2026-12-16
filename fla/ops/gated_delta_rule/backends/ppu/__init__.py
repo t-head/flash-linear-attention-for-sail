@@ -8,6 +8,7 @@
 """M890P backend selection for gated delta rule."""
 
 import os
+from functools import cache
 
 import torch
 
@@ -23,6 +24,7 @@ class PPUGDNBackend(BaseBackend):
     priority = 2
 
     @classmethod
+    @cache
     def is_available(cls) -> bool:
         try:
             return find_spec_cached('triton.experimental.gluon.language.ppu.ppu0015') is not None

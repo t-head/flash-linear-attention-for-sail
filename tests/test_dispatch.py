@@ -683,8 +683,15 @@ def test_ppu_gdn_optional_import(run_python):
     run_python(
         """
         import sys
+        from unittest.mock import patch
+
         from fla.ops.gated_delta_rule.backends.ppu import PPUGDNBackend
         assert not PPUGDNBackend().is_enabled()
+        PPUGDNBackend.is_available.cache_clear()
+        with patch('fla.ops.gated_delta_rule.backends.ppu.find_spec_cached', side_effect=ModuleNotFoundError) as probe:
+            assert not PPUGDNBackend.is_available()
+            assert not PPUGDNBackend.is_available()
+            probe.assert_called_once()
         assert 'fla.ops.gated_delta_rule.backends.ppu.chunk' not in sys.modules
         """,
         FLA_PPU_GDN='0',
