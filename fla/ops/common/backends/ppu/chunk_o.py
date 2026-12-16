@@ -94,6 +94,11 @@ def chunk_fwd_kernel_o(
 
     b_o = tl.zeros([BT, BV], dtype=tl.float32)
     b_A = tl.zeros([BT, BT], dtype=tl.float32)
+    AIU_STATE: tl.constexpr = (
+        _AIU_FWD_STATE and not STATE_V_FIRST and h.dtype.element_ty == tl.bfloat16
+        and BT == 64 and K == 128 and BK == 32 and V == 128 and BV == V
+    )
+    QK_FIRST: tl.constexpr = AIU_STATE and H < HV and USE_G and q.dtype.element_ty == tl.bfloat16
 
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
@@ -114,19 +119,21 @@ def chunk_fwd_kernel_o(
         # [BK, BT]
         b_k = tl.load(p_k, mask=m_k[:, None] & m_t[None, :], other=0.0)
         # Stage whole contiguous V rows through the AIU across the K loop.
-        if (_AIU_FWD_STATE and not STATE_V_FIRST and h.dtype.element_ty == tl.bfloat16
-                and BT == 64 and K == 128 and BK == 32 and V == 128 and BV == V):
+        if AIU_STATE:
             b_h = tl.aiu_load(h, (i_k * BK, 0), (BK, BV), (K, V), tl.bfloat16, (1, 0))
         else:
             b_h = tl.load(p_h, mask=m_h, other=0.0)
 
+        # Issue the independent QK dot while the AIU stages the wider state tile.
+        if QK_FIRST:
+            b_A = tl.dot(b_q, b_k, b_A)
         # [BT, BK] @ [BK, BV] -> [BT, BV]
         if STATE_V_FIRST:
             b_o = tl.dot(b_q, tl.trans(b_h), b_o)
         else:
             b_o = tl.dot(b_q, b_h, b_o)
-        # [BT, BK] @ [BK, BT] -> [BT, BT]
-        b_A = tl.dot(b_q, b_k, b_A)
+        if not QK_FIRST:
+            b_A = tl.dot(b_q, b_k, b_A)
 
     if USE_G:
         g += bos * HV + i_h
