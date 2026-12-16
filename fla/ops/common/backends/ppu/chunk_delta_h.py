@@ -736,6 +736,8 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         _EARLY_DO and HV == 2 * H and HV >= 6 and HV <= 12 and BV == 16 and BT == 64 and K == 128 and V == 128
         and not STATE_V_FIRST and do.dtype.element_ty == tl.bfloat16
     )
+    # On larger prefetch grids, issue the single K projection before storing its input gradient.
+    LATE_DH: tl.constexpr = CARRY_DO and EARLY_DO and HV >= 8
     if CARRY_DO or (PREFETCH_G and USE_G):
         t_last = tl.maximum(NT - 1, 0).to(tl.int64) * BT + tl.arange(0, BT)
     if CARRY_DO:
@@ -757,7 +759,8 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         else:
             p_dh1 = dh + i_t_int64*HV*K*V + o_k1[:, None] * V + o_v[None, :]
             m_dh1 = m_k1[:, None] & m_v[None, :]
-        tl.store(p_dh1, b_dh1.to(p_dh1.dtype.element_ty), mask=m_dh1)
+        if not LATE_DH:
+            tl.store(p_dh1, b_dh1.to(p_dh1.dtype.element_ty), mask=m_dh1)
         if K > BK:
             if STATE_V_FIRST:
                 p_dh2 = dh + i_t_int64*HV*K*V + o_v[:, None] * K + o_k2[None, :]
@@ -827,6 +830,8 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             b_dv = tl.dot(b_k, tl.trans(b_dh1).to(b_k.dtype))
         else:
             b_dv = tl.dot(b_k, b_dh1.to(b_k.dtype))
+        if LATE_DH:
+            tl.store(p_dh1, b_dh1.to(p_dh1.dtype.element_ty), mask=m_dh1)
 
         if K > BK:
             if USE_AIU and K % BK == 0:
