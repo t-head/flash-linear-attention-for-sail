@@ -18,13 +18,14 @@ import triton.language as tl
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import AutotuneKey, fla_cache_autotune
 from fla.ops.utils.op import exp2, unflatten_program_id
-from fla.ops.utils.ppu import sum_group_heads
+from fla.ops.utils.ppu import _IS_AIU_ENABLED, sum_group_heads
 from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 
 # Minimum BK value in chunk_bwd_kernel_dqkwg autotune configs.
 # Must match the smallest BK in the autotune configs below.
 # Used to allocate dg with NK_MAX = cdiv(K, BK_MIN) slices.
 _DQKWG_BK_MIN = 64
+_AIU_FWD_STATE = tl.constexpr(IS_PPU_M890 and _IS_AIU_ENABLED)
 
 
 @triton.heuristics({
@@ -111,7 +112,12 @@ def chunk_fwd_kernel_o(
         b_q = tl.load(p_q, mask=m_t[:, None] & m_k[None, :], other=0.0)
         # [BK, BT]
         b_k = tl.load(p_k, mask=m_k[:, None] & m_t[None, :], other=0.0)
-        b_h = tl.load(p_h, mask=m_h, other=0.0)
+        # Stage whole contiguous V rows through the AIU across the K loop.
+        if (_AIU_FWD_STATE and not STATE_V_FIRST and h.dtype.element_ty == tl.bfloat16
+                and BT == 64 and K == 128 and BK == 32 and V == 128 and BV == V):
+            b_h = tl.aiu_load(h, (i_k * BK, 0), (BK, BV), (K, V), tl.bfloat16, (1, 0))
+        else:
+            b_h = tl.load(p_h, mask=m_h, other=0.0)
 
         # [BT, BK] @ [BK, BV] -> [BT, BV]
         if STATE_V_FIRST:
