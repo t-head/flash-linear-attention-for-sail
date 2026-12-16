@@ -27,6 +27,7 @@ from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 _DQKWG_BK_MIN = 64
 _REDUCE_GRAD = tl.constexpr(IS_PPU_M890 or IS_PPU_810E)
 _AIU_FWD_STATE = tl.constexpr(IS_PPU_M890 and _IS_AIU_ENABLED)
+_LOCAL_OUTPUT_ROWS = tl.constexpr(IS_PPU_810E)
 
 
 @triton.heuristics({
@@ -85,6 +86,15 @@ def chunk_fwd_kernel_o(
         NT = tl.cdiv(T, BT)
         i_tg = i_b * NT + i_t
         bos, eos = i_b * T, i_b * T + T
+
+    # Keep the state index global and advance the token pointers to the start of this chunk.
+    if (
+        _LOCAL_OUTPUT_ROWS and H < HV and 8 <= HV and HV <= 32 and BT == 64 and K == 128 and V == 128
+        and k.dtype.element_ty == tl.bfloat16
+    ):
+        bos += i_t * BT
+        T -= i_t * BT
+        i_t = 0
 
     q += (bos * H + i_h // (HV // H)) * K
     k += (bos * H + i_h // (HV // H)) * K
