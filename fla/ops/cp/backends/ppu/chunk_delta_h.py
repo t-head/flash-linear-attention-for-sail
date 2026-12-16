@@ -640,14 +640,14 @@ def pre_process_bwd_kernel_merged(
 
 # Split BWD Stage 1: dh computation (K x V portion of dhm).
 def _prune_cp_bwd_stage1(configs, named_args, **kwargs):
-    """Force the M890P split stage-1 pick to the measured-best tile.
+    """Force the PPU split stage-1 pick to the measured-best tile.
 
-    The stage-1 candidates are near-tied at the GQA split shapes, so the cold
-    device sweep ranks them unreliably and the autotune cache locks a bad pick
-    in for the whole run. Forcing the measured winner skips the sweep, as the dw
-    pin does. Other boards keep the sweep they were tuned on.
+    The stage-1 candidates are near-tied at the split shapes, so the cold device
+    sweep ranks them unreliably and the autotune cache locks a bad pick in for the
+    whole run. Forcing the measured winner skips the sweep, as the dw pin does.
+    The best tile is the same on both PPU boards; other boards keep their sweep.
     """
-    if IS_PPU_M890:
+    if IS_PPU_M890 or IS_PPU_810E:
         sel = [c for c in configs
                if (c.kwargs.get('BLOCK_SIZE'), c.num_warps, c.num_stages) == (64, 8, 2)]
         if sel:
@@ -656,12 +656,20 @@ def _prune_cp_bwd_stage1(configs, named_args, **kwargs):
 
 
 def _prune_cp_bwd_stage2(configs, named_args, **kwargs):
-    """Force the M890P split stage-2 pick to the measured-best tile (see stage 1)."""
+    """Force the PPU split stage-2 pick to the measured-best tile (see stage 1).
+
+    The best stage-2 tile is board-specific: M890P prefers nw4/ns2, 810E nw8/ns3.
+    """
     if IS_PPU_M890:
-        sel = [c for c in configs
-               if (c.kwargs.get('BLOCK_SIZE'), c.num_warps, c.num_stages) == (32, 4, 2)]
-        if sel:
-            return sel
+        target = (32, 4, 2)
+    elif IS_PPU_810E:
+        target = (32, 8, 3)
+    else:
+        return configs
+    sel = [c for c in configs
+           if (c.kwargs.get('BLOCK_SIZE'), c.num_warps, c.num_stages) == target]
+    if sel:
+        return sel
     return configs
 
 
