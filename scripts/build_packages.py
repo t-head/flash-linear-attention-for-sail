@@ -93,6 +93,12 @@ include = ["fla*"]
 namespaces = true
 """
 
+    if name == 'fla-core':
+        content += """
+[tool.setuptools.package-data]
+fla = ["configs/*/*.json"]
+"""
+
     with open(package_dir / 'pyproject.toml', 'w') as f:
         f.write(content)
 
@@ -140,6 +146,7 @@ def build_split_packages(output_dir: str | Path | None = None):
     # copy core files
     fla_core = core_dir / 'fla'
     ignore = shutil.ignore_patterns('__pycache__')
+    shutil.copytree(root_dir / 'fla' / 'configs', fla_core / 'configs', ignore=ignore)
     shutil.copytree(root_dir / 'fla' / 'ops', fla_core / 'ops', ignore=ignore)
     shutil.copytree(root_dir / 'fla' / 'modules', fla_core / 'modules', ignore=ignore)
     shutil.copytree(root_dir / 'fla' / 'utils', fla_core / 'utils', ignore=ignore)
