@@ -1,0 +1,38 @@
+{
+  "kernel_name": "_reverse_kernel",
+  "triton_version": "3.9.0",
+  "autotune_entries": {
+    "08bd64891b5a5d59a259d8d71a0e6416": {
+      "autotune_key": [1, 16, 32, false, false, "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16"],
+      "config": {"kwargs": {"BV": 64}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
+    },
+    "6654b9b1389724e16b96d22c3b0cc3a7": {
+      "autotune_key": [1, 16, 32, true, true, "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.float32", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16"],
+      "config": {"kwargs": {"BV": 64}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
+    },
+    "e381db83f872d595ec1874de5f1e67ae": {
+      "autotune_key": [1, 16, 48, false, false, "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16"],
+      "config": {"kwargs": {"BV": 64}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
+    },
+    "bb669bf5df1db34b7824d622ca4ab182": {
+      "autotune_key": [1, 16, 48, true, true, "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.float32", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16"],
+      "config": {"kwargs": {"BV": 64}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
+    },
+    "20ef0601c926d4a964b28ddf46c27efb": {
+      "autotune_key": [2, 16, 32, false, false, "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16"],
+      "config": {"kwargs": {"BV": 64}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
+    },
+    "525830bb55854ce0bc75137902855932": {
+      "autotune_key": [2, 16, 48, false, false, "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16"],
+      "config": {"kwargs": {"BV": 64}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
+    },
+    "b0cf6d2ee5e066a21a1dc0911db2a94f": {
+      "autotune_key": [4, 16, 32, false, false, "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16"],
+      "config": {"kwargs": {"BV": 64}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
+    },
+    "7e820b3d0f8cea3d6f753b82176f547e": {
+      "autotune_key": [4, 16, 48, false, false, "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16", "torch.bfloat16"],
+      "config": {"kwargs": {"BV": 64}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
+    }
+  }
+}
