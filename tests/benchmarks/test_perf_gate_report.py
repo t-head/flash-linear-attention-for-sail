@@ -24,6 +24,24 @@ def test_training_grid_matches_both_ci_tiers():
     assert gate.parse_shapes_spec(fast) == [(8, 16)]
 
 
+def test_full_report_plots_every_training_point(tmp_path):
+    args = gate.build_parser().parse_args([
+        "--out-dir", str(tmp_path), "--shapes-preset", "train", "--gate-gain-level", "phase", "--gate-phase", "all",
+    ])
+    shapes = gate.resolve_shapes(args)
+    meta = dict(shapes=shapes, seqlens=[16384], cp=True, cp_api=True)
+    for arm in ("base", "opt"):
+        rows = [dict(H=h, HV=hv, T=16384, e2e=dict(total=100 + i if arm == "base" else 100), cp=dict(fwd=2, bwd=3))
+                for i, (h, hv) in enumerate(shapes)]
+        for index in range(4):
+            (tmp_path / f"grid_{arm}_s{index}.json").write_text(json.dumps(dict(meta=meta, results=rows)))
+    assert gate.run_gate(args) == 0
+    report = (tmp_path / "gate.md").read_text()
+    assert json.loads(re.search(r"x-axis (.*)", report)[1]) == [f"{h}x{hv}" for h, hv in shapes]
+    assert json.loads(re.search(r"bar (.*)", report)[1]) == [(100 + i) / 100 for i in range(len(shapes))]
+    assert report.split("## All points")[1].count("| 16384 |") == len(shapes)
+
+
 def test_compiler_listener_counts_misses_and_preserves_existing_listener():
     events = []
     compilation = SimpleNamespace(listener=lambda **event: events.append(event["cache_hit"]))

@@ -6,9 +6,8 @@ name: ppu-gdn-perf-gate
 # it reports, and it is never a verdict on the code.
 #   exit 0 = PASS / exit 2 = regression or shortfall / exit 3 = infra problem
 #
-# A perf or refactor claim runs all training pairs from #31 at T=16384.
-# Every other change runs the fast grid (one GQA
-# point H=8/HV=16, T=16384) once and gets the report without a block. The
+# Perf/refactor claims and edits to the gate itself run all training pairs
+# from #31 at T=16384. Other PRs use one GQA point (H=8/HV=16). The
 # `perf-full` label, a [perf-full] subject, or the dispatch input can still ask
 # for the full grid on an undeclared run.
 #
@@ -98,8 +97,7 @@ env:
   SAIL_IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
   # Two tiers, decided in "Decide scope":
   #   full - eight GQA pairs and one MHA pair at T=16384,
-  #          for a declared perf/refactor change (a declared verdict blocks) and
-  #          for any run that asks for it
+  #          for perf/refactor claims, gate edits and explicit requests
   #   fast - one GQA point at T=16384, for every other change: one
   #          report, no block
   # The grid and the pod budget follow the tier. Profiling runs in both: the
@@ -490,15 +488,17 @@ jobs:
           esac
           echo "policy=$policy" >> "$GITHUB_OUTPUT"
 
-          # Tier follows the declaration. A perf or refactor claim is judged on
-          # the full grid: that claim is the reason this gate exists, and one
-          # (H,T) point cannot carry a blocking verdict. Every other change runs
-          # the fast grid once and gets the report without a block. `perf-full`,
-          # [perf-full] and the dispatch input can still ask for the full grid.
+          # Exercise the entire report when its workflow or benchmark changes.
+          # Advisory runs still report without blocking the merge.
           FULL=0
           why=""
           case "$policy" in
             perf|refactor) FULL=1; why="declared change" ;;
+            advisory)
+              if grep -qE '^(benchmarks/|\.github/)' <<< "$hits"; then
+                FULL=1; why="gate change"
+              fi
+              ;;
           esac
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
              && [ "${{ inputs.tier || 'full' }}" != "fast" ]; then
