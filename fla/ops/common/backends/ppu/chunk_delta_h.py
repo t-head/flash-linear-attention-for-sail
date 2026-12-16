@@ -266,6 +266,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         _DEFER_FWD_VALUE and not STORE_FINAL_STATE and H < HV and BV == 32 and BT == 64 and K == 128 and V == 128
         and not STATE_V_FIRST and k.dtype.element_ty == tl.bfloat16
     )
+    # During recomputation, decay the first state tile while projecting the second.
+    SPLIT_DECAY: tl.constexpr = RECOMPUTE_GATE and USE_G and not USE_GK and BK == 64
     CARRY_G: tl.constexpr = USE_G and (CARRY_V or PREFETCH_G or RECOMPUTE_GATE)
     if CARRY_V or CARRY_G:
         o_t0 = tl.arange(0, BT).to(tl.int64)
@@ -362,6 +364,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_v = tl.dot(b_w, b_h1.to(DT_W))
         if LATE_STATE:
             tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
+        if SPLIT_DECAY:
+            b_h1 *= exp2(b_g_last)
         if K > BK:
             if USE_AIU and K % BK == 0:
                 b_w = tl.aiu_load(w, (t_aiu, BK), (BT, BK), (T, HV*K), DT_W, (1, 0))
@@ -409,7 +413,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         if USE_G:
             b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
             b_g_last = exp2(b_g_last)
-            b_h1 *= b_g_last
+            if not SPLIT_DECAY:
+                b_h1 *= b_g_last
             if K > BK:
                 b_h2 *= b_g_last
             if K > 2*BK:
