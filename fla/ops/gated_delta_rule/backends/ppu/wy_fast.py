@@ -20,6 +20,7 @@ from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 RECOMPUTE_W_U_NUM_WARPS = [2, 4, 8]
 _AIU_WY = tl.constexpr(IS_PPU_810E and _IS_AIU_ENABLED)
 _EARLY_GATE = tl.constexpr(IS_PPU_810E)
+_EARLY_DV_STORE = tl.constexpr(IS_PPU_810E)
 _VALUE_FIRST = tl.constexpr(IS_PPU_M890 or IS_PPU_810E)
 
 # M890P: heads on the fastest grid axis run the GQA-group heads sharing a k tile
@@ -275,7 +276,8 @@ def prepare_wy_repr_bwd_kernel(
         and BK == 32 and BV == 16 and v.dtype.element_ty == tl.bfloat16
     )
     # Keep the chunk origin in the 64-bit pointer and use local row offsets within the tile.
-    if VALUE_FIRST and HV <= 12 and k.dtype.element_ty == tl.bfloat16:
+    LOCAL_WY: tl.constexpr = VALUE_FIRST and HV <= 12 and k.dtype.element_ty == tl.bfloat16
+    if LOCAL_WY:
         bos += i_t * BT
         T -= i_t * BT
         i_t = 0
@@ -334,8 +336,11 @@ def prepare_wy_repr_bwd_kernel(
         if not VALUE_FIRST:
             b_dvb = tl.dot(b_A, b_du)
         b_dv = b_dvb * b_b[:, None]
+        if _EARLY_DV_STORE and LOCAL_WY:
+            tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_v)
         b_db += tl.sum(b_dvb * b_v, 1)
-        tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_v)
+        if not (_EARLY_DV_STORE and LOCAL_WY):
+            tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_v)
 
     m_A = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t)
     b_dA = tl.dot(tl.where(m_A, b_dA, 0).to(b_A.dtype), b_A)
