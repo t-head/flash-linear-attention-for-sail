@@ -74,6 +74,19 @@ def _rwu_fwd_autotune_kwargs():
     return {'configs': configs, **kwargs}
 
 
+@triton.jit
+def _project_values(v, u, b_A, b_b, bos, i_h, o_t, m_t, HV: tl.constexpr, V: tl.constexpr, BV: tl.constexpr):
+    for i_v in range(tl.cdiv(V, BV)):
+        o_v = i_v * BV + tl.arange(0, BV)
+        m_v = m_t[:, None] & (o_v[None, :] < V)
+        p_v = v + (bos*HV + i_h) * V + o_t[:, None] * (HV*V) + o_v[None, :]
+        p_u = u + (bos*HV + i_h) * V + o_t[:, None] * (HV*V) + o_v[None, :]
+        b_v = tl.load(p_v, mask=m_v, other=0.0)
+        b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
+        b_u = tl.dot(b_A, b_vb, allow_tf32=False)
+        tl.store(p_u, b_u.to(p_u.dtype.element_ty), mask=m_v)
+
+
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
@@ -137,15 +150,13 @@ def recompute_w_u_fwd_kernel(
         p_A = A + (bos*HV + i_h) * BT + o_t[:, None] * (HV*BT) + o_A[None, :]
         b_A = tl.load(p_A, mask=m_A, other=0.0)
 
-    for i_v in range(tl.cdiv(V, BV)):
-        o_v = i_v * BV + tl.arange(0, BV)
-        m_v = m_t[:, None] & (o_v[None, :] < V)
-        p_v = v + (bos*HV + i_h) * V + o_t[:, None] * (HV*V) + o_v[None, :]
-        p_u = u + (bos*HV + i_h) * V + o_t[:, None] * (HV*V) + o_v[None, :]
-        b_v = tl.load(p_v, mask=m_v, other=0.0)
-        b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
-        b_u = tl.dot(b_A, b_vb, allow_tf32=False)
-        tl.store(p_u, b_u.to(p_u.dtype.element_ty), mask=m_v)
+    # The full-width key tile can start the gated projection before the independent value pass.
+    KEY_FIRST: tl.constexpr = (
+        SWAP_GRID and USE_G and HV <= 6 and HV >= 3 * H and BT == 64 and K == 128 and V == 128
+        and BK == K and BV == V and k.dtype.element_ty == tl.bfloat16
+    )
+    if not KEY_FIRST:
+        _project_values(v, u, b_A, b_b, bos, i_h, o_t, m_t, HV, V, BV)
 
     if USE_G and not EARLY_GATE:
         p_g = g + (bos*HV + i_h) + o_t * HV
@@ -162,6 +173,9 @@ def recompute_w_u_fwd_kernel(
             b_kb *= b_g[:, None]
         b_w = tl.dot(b_A, b_kb.to(b_k.dtype))
         tl.store(p_w, b_w.to(p_w.dtype.element_ty), mask=m_k)
+
+    if KEY_FIRST:
+        _project_values(v, u, b_A, b_b, bos, i_h, o_t, m_t, HV, V, BV)
 
 
 def _prune_wy_bwd_configs(configs, named_args, **kwargs):
