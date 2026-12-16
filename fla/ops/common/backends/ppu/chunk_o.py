@@ -152,7 +152,15 @@ def chunk_fwd_kernel_o(
     p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
     p_o = o + o_t[:, None] * (HV*V) + o_v[None, :]
 
-    b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
+    # The full value row fits in one tile. Rebase before the AIU load to keep the row offset in range.
+    if (
+        _AIU_FWD_STATE and H < HV and HV <= 32 and BK == 32 and V == BV and V == 128
+        and K == 128 and BT == 64 and v.dtype.element_ty == tl.bfloat16
+    ):
+        p_rows = v + i_t * BT * (HV*V)
+        b_v = tl.aiu_load(p_rows, (0, 0), (BT, BV), (T - i_t * BT, HV*V), tl.bfloat16, (1, 0))
+    else:
+        b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
     if FOLD_O_SCALE:
         # Accumulate A@v into b_o and scale the sum once, so a second [BT, BV]
         # fp32 temporary is not live alongside the inter-chunk accumulator.
