@@ -26,6 +26,7 @@ from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 # PPU-verified expanded num_warps space (seq=8K, heads=16..128).
 GATED_DELTA_RULE_FWD_H_NUM_WARPS = [4, 8, 16]
 _EARLY_DO = tl.constexpr(IS_PPU_M890)
+_DEFER_FWD_VALUE = tl.constexpr(IS_PPU_M890)
 
 # 810E keeps the historical list (no BK kwarg; the kernel's BK defaults to 64,
 # which specializes to exactly the previous fixed 64-wide K split).
@@ -265,6 +266,12 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_g0 = g + (bos * HV + i_h).to(tl.int64) + o_t0 * HV
             b_g_reg = tl.load(p_g0, mask=m_t0, other=0.0).to(tl.float32)
 
+    # Retain the output across the update only for narrow tiles with a small grid per sequence.
+    DEFER_VALUE: tl.constexpr = (
+        _DEFER_FWD_VALUE and STORE_FINAL_STATE and H < HV
+        and not STATE_V_FIRST and K == 128 and V == 128 and BT == 64 and k.dtype.element_ty == tl.bfloat16
+        and ((BK == 128 and BV == 16 and HV <= 8) or (BK == 64 and BV == 32 and HV <= 20))
+    )
     # main recurrence
     for i_t in range(NT):
         i_t_int64 = i_t.to(tl.int64)
@@ -372,7 +379,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
         if SAVE_NEW_VALUE:
             p_v = v_new + o_t[:, None] * (HV*V) + o_v[None, :]
-            tl.store(p_v, b_v.to(p_v.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
+            b_out = b_v.to(p_v.dtype.element_ty)
+            if not DEFER_VALUE:
+                tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
 
         if USE_G:
             b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
@@ -454,6 +463,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 b_h4 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
             else:
                 b_h4 = tl.dot(b_k, b_v.to(DT_K), b_h4)
+
+        if SAVE_NEW_VALUE and DEFER_VALUE:
+            tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
 
     if STORE_FINAL_STATE:
         if STATE_V_FIRST:
