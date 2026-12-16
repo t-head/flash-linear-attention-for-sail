@@ -27,6 +27,7 @@ from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 GATED_DELTA_RULE_FWD_H_NUM_WARPS = [4, 8, 16]
 _EARLY_DO = tl.constexpr(IS_PPU_M890)
 _DEFER_FWD_VALUE = tl.constexpr(IS_PPU_M890)
+_DEFER_H = tl.constexpr(IS_PPU_810E)
 
 # 810E keeps the historical list (no BK kwarg; the kernel's BK defaults to 64,
 # which specializes to exactly the previous fixed 64-wide K split).
@@ -279,6 +280,13 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_g0 = g + (bos * HV + i_h).to(tl.int64) + o_t0 * HV
             b_g_reg = tl.load(p_g0, mask=m_t0, other=0.0).to(tl.float32)
 
+    # Issue each projection before the corresponding state store on larger grouped grids.
+    # A wide tile can keep the state live here only when the final state is omitted.
+    LATE_STATE: tl.constexpr = (
+        _DEFER_H and H < HV and HV > 8 and HV <= 32 and K == 128 and V == 128 and BK == 64 and BT == 64
+        and not STATE_V_FIRST and k.dtype.element_ty == tl.bfloat16
+        and (BV == 16 or (BV == 128 and not STORE_FINAL_STATE))
+    )
     # main recurrence
     for i_t in range(NT):
         i_t_int64 = i_t.to(tl.int64)
@@ -292,7 +300,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         else:
             p_h1 = h + i_t_int64 * HV*K*V + o_k1[:, None] * V + o_v[None, :]
             m_h1 = m_k1[:, None] & m_v[None, :]
-        tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
+        if not LATE_STATE:
+            tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
         if K > BK:
             if STATE_V_FIRST:
                 p_h2 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k2[None, :]
@@ -300,7 +309,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             else:
                 p_h2 = h + i_t_int64 * HV*K*V + o_k2[:, None] * V + o_v[None, :]
                 m_h2 = m_k2[:, None] & m_v[None, :]
-            tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), mask=m_h2)
+            if not LATE_STATE:
+                tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), mask=m_h2)
         if K > 2*BK:
             if STATE_V_FIRST:
                 p_h3 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k3[None, :]
@@ -349,6 +359,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_v = tl.dot(b_w, tl.trans(b_h1).to(DT_W))
         else:
             b_v = tl.dot(b_w, b_h1.to(DT_W))
+        if LATE_STATE:
+            tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
         if K > BK:
             if USE_AIU and K % BK == 0:
                 b_w = tl.aiu_load(w, (t_aiu, BK), (BT, BK), (T, HV*K), DT_W, (1, 0))
@@ -359,6 +371,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 b_v = tl.dot(b_w, tl.trans(b_h2).to(DT_W), b_v)
             else:
                 b_v = tl.dot(b_w, b_h2.to(DT_W), b_v)
+            if LATE_STATE:
+                tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), mask=m_h2)
         if K > 2*BK:
             if USE_AIU and K % BK == 0:
                 b_w = tl.aiu_load(w, (t_aiu, 2*BK), (BT, BK), (T, HV*K), DT_W, (1, 0))
