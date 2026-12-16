@@ -729,10 +729,19 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 
     # The single K block leaves room to overlap the narrow do load with the dv projection.
     EARLY_DO: tl.constexpr = _EARLY_DO and K == BK and BK == 128 and BV == 16 and BT == 64 and V == 128
-    # Carry just the gates across the reverse scan. Empty sequences have no tail to load.
+    # Empty sequences have no tail to load.
     PREFETCH_G: tl.constexpr = EARLY_DO and H < HV
-    if PREFETCH_G and USE_G:
+    # Overlap the next gradient read with the current update on narrow, two-way grouped grids.
+    CARRY_DO: tl.constexpr = (
+        _EARLY_DO and HV == 2 * H and HV >= 6 and HV <= 12 and BV == 16 and BT == 64 and K == 128 and V == 128
+        and not STATE_V_FIRST and do.dtype.element_ty == tl.bfloat16
+    )
+    if CARRY_DO or (PREFETCH_G and USE_G):
         t_last = tl.maximum(NT - 1, 0).to(tl.int64) * BT + tl.arange(0, BT)
+    if CARRY_DO:
+        p_tail = do + t_last[:, None] * (HV*V) + o_v[None, :]
+        b_next_do = tl.load(p_tail, mask=(t_last < T)[:, None] & m_v[None, :], other=0.0)
+    if PREFETCH_G and USE_G:
         p_gate = g + bos * HV + i_h
         b_prefetch = tl.load(p_gate + t_last * HV, mask=t_last < T, other=0.0).to(tl.float32)
         b_end = tl.load(p_gate + tl.maximum(T - 1, 0) * HV, mask=T > 0, other=0.0).to(tl.float32)
@@ -793,8 +802,13 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
         p_dv2 = dv2 + o_t[:, None] * (HV*V) + o_v[None, :]
         p_do = do + o_t[:, None] * (HV*V) + o_v[None, :]
-        if EARLY_DO:
-            b_do = tl.load(p_do, mask=m_t[:, None] & m_v[None, :], other=0.0, eviction_policy='evict_first')
+        if CARRY_DO or EARLY_DO:
+            if CARRY_DO:
+                b_do = b_next_do
+                p_prev = do + tl.maximum(o_t - BT, 0)[:, None] * (HV*V) + o_v[None, :]
+                b_next_do = tl.load(p_prev, mask=(o_t >= BT)[:, None] & m_v[None, :], other=0.0)
+            else:
+                b_do = tl.load(p_do, mask=m_t[:, None] & m_v[None, :], other=0.0, eviction_policy='evict_first')
             if USE_G:
                 b_do *= b_g_exp[:, None]
 
@@ -860,7 +874,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         tl.store(p_dv2, b_dv.to(p_dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
         # Update dh
         # Keep scale on the fp32 result to avoid fp16 overflow for large custom scales.
-        if not EARLY_DO:
+        if not (CARRY_DO or EARLY_DO):
             b_do = tl.load(p_do, mask=m_t[:, None] & m_v[None, :], other=0.0, eviction_policy='evict_first')
             if USE_G:
                 b_do *= b_g_exp[:, None]
