@@ -25,6 +25,7 @@ from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 
 # PPU-verified expanded num_warps space (seq=8K, heads=16..128).
 GATED_DELTA_RULE_FWD_H_NUM_WARPS = [4, 8, 16]
+_EARLY_DO = tl.constexpr(IS_PPU_M890)
 
 # 810E keeps the historical list (no BK kwarg; the kernel's BK defaults to 64,
 # which specializes to exactly the previous fixed 64-wide K split).
@@ -692,6 +693,8 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
                 m_dht4 = m_k4[:, None] & m_v[None, :]
             b_dh4 += tl.load(p_dht4, mask=m_dht4, other=0.0)
 
+    # The single K block leaves room to overlap the narrow do load with the dv projection.
+    EARLY_DO: tl.constexpr = _EARLY_DO and K == BK and BK == 128 and BV == 16 and BT == 64 and V == 128
     for i_t in range(NT - 1, -1, -1):
         i_t_int64 = i_t.to(tl.int64)
         # aiu_load takes 32-bit offsets, while the varlen loop index is int64
@@ -740,6 +743,10 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
         p_dv2 = dv2 + o_t[:, None] * (HV*V) + o_v[None, :]
         p_do = do + o_t[:, None] * (HV*V) + o_v[None, :]
+        if EARLY_DO:
+            b_do = tl.load(p_do, mask=m_t[:, None] & m_v[None, :], other=0.0, eviction_policy='evict_first')
+            if USE_G:
+                b_do *= b_g_exp[:, None]
 
         # Update dv
         # aiu path only when K tiles exactly into BK-wide blocks -- otherwise the tail
@@ -802,13 +809,11 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 
         tl.store(p_dv2, b_dv.to(p_dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
         # Update dh
-        # b_do is only consumed here, so load it right before the dh updates instead of
-        # next to the dv loads (shortens register lifetime). Only g_exp is folded into
-        # the operand: folding `scale` as well rounds do * scale to the operand dtype,
-        # which overflows fp16 for a large custom scale, so it stays on the fp32 result.
-        b_do = tl.load(p_do, mask=m_t[:, None] & m_v[None, :], other=0.0, eviction_policy='evict_first')
-        if USE_G:
-            b_do *= b_g_exp[:, None]
+        # Keep scale on the fp32 result to avoid fp16 overflow for large custom scales.
+        if not EARLY_DO:
+            b_do = tl.load(p_do, mask=m_t[:, None] & m_v[None, :], other=0.0, eviction_policy='evict_first')
+            if USE_G:
+                b_do *= b_g_exp[:, None]
         p_w = w + o_k1[:, None] + o_t[None, :] * (HV*K)
         p_q = q + o_k1[:, None] + o_t[None, :] * (H*K)
         b_w = tl.load(p_w, mask=m_k1[:, None] & m_t[None, :], other=0.0)
