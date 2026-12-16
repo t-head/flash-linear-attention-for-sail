@@ -258,7 +258,13 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     # The trailing prefetch past the last chunk is masked/clamped and never consumed.
     CARRY_V: tl.constexpr = PREFETCH_V and BV <= 16
     # Keep the short live range for eight-warp and legacy BV=16 configurations.
-    CARRY_G: tl.constexpr = USE_G and (CARRY_V or (DEFER_VALUE and (BV == 32 or PREFETCH_NARROW_G)))
+    PREFETCH_G: tl.constexpr = DEFER_VALUE and (BV == 32 or PREFETCH_NARROW_G)
+    # Without a final-state store the medium tile can retain the next gate across the update.
+    RECOMPUTE_GATE: tl.constexpr = (
+        _DEFER_FWD_VALUE and not STORE_FINAL_STATE and H < HV and BV == 32 and BT == 64 and K == 128 and V == 128
+        and not STATE_V_FIRST and k.dtype.element_ty == tl.bfloat16
+    )
+    CARRY_G: tl.constexpr = USE_G and (CARRY_V or PREFETCH_G or RECOMPUTE_GATE)
     if CARRY_V or CARRY_G:
         o_t0 = tl.arange(0, BT).to(tl.int64)
         m_t0 = o_t0 < T
