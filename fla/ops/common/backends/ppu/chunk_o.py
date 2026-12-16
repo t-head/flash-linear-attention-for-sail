@@ -28,6 +28,7 @@ _DQKWG_BK_MIN = 64
 _REDUCE_GRAD = tl.constexpr(IS_PPU_M890 or IS_PPU_810E)
 _AIU_FWD_STATE = tl.constexpr(IS_PPU_M890 and _IS_AIU_ENABLED)
 _LOCAL_OUTPUT_ROWS = tl.constexpr(IS_PPU_810E)
+_LOCAL_DV_ROWS = tl.constexpr(IS_PPU_810E)
 
 
 @triton.heuristics({
@@ -674,6 +675,16 @@ def chunk_bwd_kernel_dv_local(
         T = eos - bos
     else:
         bos, eos = i_b * T, i_b * T + T
+
+    # Use the chunk origin for token pointers and keep the per-row offsets local.
+    LOCAL_ROWS: tl.constexpr = (
+        _LOCAL_DV_ROWS and H < HV and 16 <= HV and HV <= 32 and K == 128 and V == 128 and BT == 64
+        and do.dtype.element_ty == tl.bfloat16
+    )
+    if LOCAL_ROWS:
+        bos += i_t * BT
+        T -= i_t * BT
+        i_t = 0
 
     q += (bos * H + i_h // (HV // H)) * K
     k += (bos * H + i_h // (HV // H)) * K
