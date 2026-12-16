@@ -269,6 +269,16 @@ def prepare_wy_repr_bwd_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
+    # Issue the independent value projection while the scaled tile for dA is prepared.
+    VALUE_FIRST: tl.constexpr = (
+        _VALUE_FIRST and USE_G and H < HV and BT == 64 and K == 128 and V == 128
+        and BK == 32 and BV == 16 and v.dtype.element_ty == tl.bfloat16
+    )
+    # Keep the chunk origin in the 64-bit pointer and use local row offsets within the tile.
+    if VALUE_FIRST and HV <= 12 and k.dtype.element_ty == tl.bfloat16:
+        bos += i_t * BT
+        T -= i_t * BT
+        i_t = 0
     o_t = i_t * BT + tl.arange(0, BT)
     o_A = tl.arange(0, BT)
     m_t = o_t < T
@@ -309,11 +319,6 @@ def prepare_wy_repr_bwd_kernel(
         # to eliminate the dk1 global store/load round-trip
         b_dA = tl.dot(b_dw, tl.trans(b_kbg), acc=b_dA)
 
-    # Issue the independent value projection while the scaled tile for dA is prepared.
-    VALUE_FIRST: tl.constexpr = (
-        _VALUE_FIRST and USE_G and H < HV and BT == 64 and K == 128 and V == 128
-        and BK == 32 and BV == 16 and v.dtype.element_ty == tl.bfloat16
-    )
     for i_v in range(tl.cdiv(V, BV)):
         o_v = i_v * BV + tl.arange(0, BV)
         m_v = m_t[:, None] & (o_v[None, :] < V)
