@@ -14,10 +14,11 @@ import triton.language as tl
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.ops.utils.op import exp2
-from fla.ops.utils.ppu import sum_group_heads
+from fla.ops.utils.ppu import _IS_AIU_ENABLED, sum_group_heads
 from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 
 RECOMPUTE_W_U_NUM_WARPS = [2, 4, 8]
+_AIU_WY = tl.constexpr(IS_PPU_810E and _IS_AIU_ENABLED)
 
 # M890P: heads on the fastest grid axis run the GQA-group heads sharing a k tile
 # back-to-back. The launchers read this same constant so the grid cannot drift.
@@ -121,8 +122,13 @@ def recompute_w_u_fwd_kernel(
     p_b = beta + bos*HV + i_h + o_t * HV
     b_b = tl.load(p_b, mask=m_t, other=0.0)
 
-    p_A = A + (bos*HV + i_h) * BT + o_t[:, None] * (HV*BT) + o_A[None, :]
-    b_A = tl.load(p_A, mask=m_A, other=0.0)
+    # Stage the shared left operand on narrow grouped tiles. Keep the chunk offset in the 64-bit pointer.
+    if _AIU_WY and H < HV and HV <= 32 and BT == 64 and BK == 64 and BV == 64 and A.dtype.element_ty == tl.bfloat16:
+        p_A = A + ((bos + i_t * BT) * HV + i_h) * BT
+        b_A = tl.aiu_load(p_A, (0, 0), (BT, BT), (T - i_t * BT, HV*BT), tl.bfloat16, (1, 0))
+    else:
+        p_A = A + (bos*HV + i_h) * BT + o_t[:, None] * (HV*BT) + o_A[None, :]
+        b_A = tl.load(p_A, mask=m_A, other=0.0)
 
     for i_v in range(tl.cdiv(V, BV)):
         o_v = i_v * BV + tl.arange(0, BV)
