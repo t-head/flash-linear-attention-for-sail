@@ -56,7 +56,7 @@ if IS_PPU_810E:
     # changing the reduction order; each program re-loads the same w/k tiles, so
     # it only pays where grid fill dominates and is left to autotune per shape.
     _FWD_H_CONFIGS += [
-        triton.Config({'BV': 16}, num_warps=2, num_stages=2),
+        triton.Config({'BV': 16, 'PREPARE_DECAY': True}, num_warps=2, num_stages=2),
         triton.Config({'BV': 16}, num_warps=4, num_stages=2),
     ]
 
@@ -154,6 +154,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     BK: tl.constexpr = 64,
     PREFETCH_V: tl.constexpr = False,
     PREFETCH_NARROW_G: tl.constexpr = False,
+    PREPARE_DECAY: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     NV = tl.cdiv(V, BV)
@@ -259,6 +260,11 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     # current value is still live, so only the narrow 810E path carries another value.
     # The trailing prefetch past the last chunk is masked/clamped and never consumed.
     CARRY_V: tl.constexpr = PREFETCH_V and BV <= 16
+    # On the two-warp tile, prepare the value decay before the two weight projections.
+    EARLY_DECAY: tl.constexpr = (
+        PREPARE_DECAY and CARRY_V and STORE_FINAL_STATE and USE_G and not USE_GK and not STATE_V_FIRST
+        and K == 128 and V == 128 and BK == 64 and BT == 64 and k.dtype.element_ty == tl.bfloat16
+    )
     # Keep the short live range for eight-warp and legacy BV=16 configurations.
     PREFETCH_G: tl.constexpr = DEFER_VALUE and (BV == 32 or PREFETCH_NARROW_G)
     # Without a final-state store the medium tile can retain the next gate across the update.
@@ -351,6 +357,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_g = g + (bos * HV + i_h).to(tl.int64) + o_t * HV
             b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
 
+        if EARLY_DECAY:
+            b_decay = tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
+
         # aiu_load clamps rows only; its BK-wide column block walks the physical row
         # stride (HV*K here), so it is only safe when K tiles into exact BK-wide blocks.
         if USE_AIU and K % BK == 0:
@@ -411,7 +420,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
 
         if USE_G:
-            b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
+            if EARLY_DECAY:
+                b_v = b_v * b_decay
+            else:
+                b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
             b_g_last = exp2(b_g_last)
             if not SPLIT_DECAY:
                 b_h1 *= b_g_last
