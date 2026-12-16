@@ -20,6 +20,7 @@ from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 RECOMPUTE_W_U_NUM_WARPS = [2, 4, 8]
 _AIU_WY = tl.constexpr(IS_PPU_810E and _IS_AIU_ENABLED)
 _EARLY_GATE = tl.constexpr(IS_PPU_810E)
+_VALUE_FIRST = tl.constexpr(IS_PPU_M890 or IS_PPU_810E)
 
 # M890P: heads on the fastest grid axis run the GQA-group heads sharing a k tile
 # back-to-back. The launchers read this same constant so the grid cannot drift.
@@ -303,6 +304,11 @@ def prepare_wy_repr_bwd_kernel(
         # to eliminate the dk1 global store/load round-trip
         b_dA = tl.dot(b_dw, tl.trans(b_kbg), acc=b_dA)
 
+    # Issue the independent value projection while the scaled tile for dA is prepared.
+    VALUE_FIRST: tl.constexpr = (
+        _VALUE_FIRST and USE_G and H < HV and BT == 64 and K == 128 and V == 128
+        and BK == 32 and BV == 16 and v.dtype.element_ty == tl.bfloat16
+    )
     for i_v in range(tl.cdiv(V, BV)):
         o_v = i_v * BV + tl.arange(0, BV)
         m_v = m_t[:, None] & (o_v[None, :] < V)
@@ -312,8 +318,11 @@ def prepare_wy_repr_bwd_kernel(
         b_v = tl.load(p_v, mask=m_v, other=0.0, eviction_policy=EF)
         b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
         b_du = tl.load(p_du, mask=m_v, other=0.0, eviction_policy=EF)
+        if VALUE_FIRST:
+            b_dvb = tl.dot(b_A, b_du)
         b_dA = tl.dot(b_du, tl.trans(b_vb), b_dA)
-        b_dvb = tl.dot(b_A, b_du)
+        if not VALUE_FIRST:
+            b_dvb = tl.dot(b_A, b_du)
         b_dv = b_dvb * b_b[:, None]
         b_db += tl.sum(b_dvb * b_v, 1)
         tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_v)
