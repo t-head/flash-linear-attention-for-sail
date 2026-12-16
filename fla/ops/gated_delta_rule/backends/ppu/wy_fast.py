@@ -130,6 +130,16 @@ def recompute_w_u_fwd_kernel(
         T = eos - bos
     else:
         bos, eos = i_b * T, i_b * T + T
+    # The full-width key tile can start the gated projection before the independent value pass.
+    KEY_FIRST: tl.constexpr = (
+        SWAP_GRID and USE_G and HV <= 6 and HV >= 3 * H and BT == 64 and K == 128 and V == 128
+        and BK == K and BV == V and k.dtype.element_ty == tl.bfloat16
+    )
+    # Keep the chunk origin in the 64-bit pointer and use local row offsets within the tile.
+    if KEY_FIRST:
+        bos += i_t * BT
+        T -= i_t * BT
+        i_t = 0
     o_t = i_t * BT + tl.arange(0, BT)
     o_A = tl.arange(0, BT)
     m_t = o_t < T
@@ -151,11 +161,6 @@ def recompute_w_u_fwd_kernel(
         p_A = A + (bos*HV + i_h) * BT + o_t[:, None] * (HV*BT) + o_A[None, :]
         b_A = tl.load(p_A, mask=m_A, other=0.0)
 
-    # The full-width key tile can start the gated projection before the independent value pass.
-    KEY_FIRST: tl.constexpr = (
-        SWAP_GRID and USE_G and HV <= 6 and HV >= 3 * H and BT == 64 and K == 128 and V == 128
-        and BK == K and BV == V and k.dtype.element_ty == tl.bfloat16
-    )
     if not KEY_FIRST:
         _project_values(v, u, b_A, b_b, bos, i_h, o_t, m_t, HV, V, BV)
 
