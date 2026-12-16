@@ -43,7 +43,7 @@ if IS_PPU_M890:
     # explicitly because every candidate is compiled on the first call at a new key.
     _FWD_H_CONFIGS += [
         triton.Config({'BV': 16, 'BK': 128}, num_warps=4, num_stages=2),
-        triton.Config({'BV': 16, 'BK': 128}, num_warps=4, num_stages=3),
+        triton.Config({'BV': 16, 'BK': 128, 'PREFETCH_NARROW_G': True}, num_warps=4, num_stages=3),
         triton.Config({'BV': 16, 'BK': 128}, num_warps=8, num_stages=3),
         triton.Config({'BV': 16, 'BK': 128}, num_warps=8, num_stages=4),
         triton.Config({'BV': 32, 'BK': 128}, num_warps=8, num_stages=3),
@@ -151,6 +151,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     IS_VARLEN: tl.constexpr,
     BK: tl.constexpr = 64,
     PREFETCH_V: tl.constexpr = False,
+    PREFETCH_NARROW_G: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     NV = tl.cdiv(V, BV)
@@ -246,19 +247,25 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 m_h0_4 = m_k4[:, None] & m_v[None, :]
             b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
 
-    # The chunk recurrence is sequential, so a cold g/v load inside the loop puts
-    # its global latency on the critical path every iteration. On the narrow tiles
-    # carry both loads one chunk ahead: the extra registers fit there, while wide
-    # tiles already sit at the register cap and would spill the fp32 accumulators.
-    # Only worth it under GQA: at H == HV the carried tiles cost more than the
-    # latency they hide, at every sequence length measured.
+    # Retain the output across the update only for narrow tiles with a small grid per sequence.
+    DEFER_VALUE: tl.constexpr = (
+        _DEFER_FWD_VALUE and STORE_FINAL_STATE and H < HV
+        and not STATE_V_FIRST and K == 128 and V == 128 and BT == 64 and k.dtype.element_ty == tl.bfloat16
+        and ((BK == 128 and BV == 16 and HV <= 8) or (BK == 64 and BV == 32 and HV <= 20))
+    )
+    # Carry the next gate across the sequential update. With a deferred store the
+    # current value is still live, so only the narrow 810E path carries another value.
     # The trailing prefetch past the last chunk is masked/clamped and never consumed.
-    if PREFETCH_V and BV <= 16:
+    CARRY_V: tl.constexpr = PREFETCH_V and BV <= 16
+    # Keep the short live range for eight-warp and legacy BV=16 configurations.
+    CARRY_G: tl.constexpr = USE_G and (CARRY_V or (DEFER_VALUE and (BV == 32 or PREFETCH_NARROW_G)))
+    if CARRY_V or CARRY_G:
         o_t0 = tl.arange(0, BT).to(tl.int64)
         m_t0 = o_t0 < T
-        p_v0 = v + o_t0[:, None] * (HV*V) + o_v[None, :]
-        b_v_reg = tl.load(p_v0, mask=m_t0[:, None] & m_v[None, :], other=0.0)
-        if USE_G:
+        if CARRY_V:
+            p_v0 = v + o_t0[:, None] * (HV*V) + o_v[None, :]
+            b_v_reg = tl.load(p_v0, mask=m_t0[:, None] & m_v[None, :], other=0.0)
+        if CARRY_G:
             last_idx0 = min(BT, T) - 1
             # Empty sequences still launch a program to copy the initial state to ht.
             p_g_last0 = g + (bos + last_idx0) * HV + i_h
@@ -266,12 +273,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_g0 = g + (bos * HV + i_h).to(tl.int64) + o_t0 * HV
             b_g_reg = tl.load(p_g0, mask=m_t0, other=0.0).to(tl.float32)
 
-    # Retain the output across the update only for narrow tiles with a small grid per sequence.
-    DEFER_VALUE: tl.constexpr = (
-        _DEFER_FWD_VALUE and STORE_FINAL_STATE and H < HV
-        and not STATE_V_FIRST and K == 128 and V == 128 and BT == 64 and k.dtype.element_ty == tl.bfloat16
-        and ((BK == 128 and BV == 16 and HV <= 8) or (BK == 64 and BV == 32 and HV <= 20))
-    )
     # main recurrence
     for i_t in range(NT):
         i_t_int64 = i_t.to(tl.int64)
@@ -312,13 +313,14 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), mask=m_h4)
 
         last_idx = min((i_t + 1) * BT, T) - 1
-        if PREFETCH_V and BV <= 16:
-            b_v_in = b_v_reg
+        if CARRY_V or CARRY_G:
             o_tn = o_t + BT
             m_tn = o_tn < T
-            p_vn = v + o_tn[:, None] * (HV*V) + o_v[None, :]
-            b_v_reg = tl.load(p_vn, mask=m_tn[:, None] & m_v[None, :], other=0.0)
-            if USE_G:
+            if CARRY_V:
+                b_v_in = b_v_reg
+                p_vn = v + o_tn[:, None] * (HV*V) + o_v[None, :]
+                b_v_reg = tl.load(p_vn, mask=m_tn[:, None] & m_v[None, :], other=0.0)
+            if CARRY_G:
                 b_g_last = b_g_last_reg
                 b_g = b_g_reg
                 last_idx_n = min((i_t + 2) * BT, T) - 1
@@ -371,7 +373,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 b_v = tl.dot(b_w, tl.trans(b_h4).to(DT_W), b_v)
             else:
                 b_v = tl.dot(b_w, b_h4.to(DT_W), b_v)
-        if PREFETCH_V and BV <= 16:
+        if CARRY_V:
             b_v = b_v_in - b_v
         else:
             p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
