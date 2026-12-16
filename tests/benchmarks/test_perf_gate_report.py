@@ -81,7 +81,8 @@ def test_gate_separates_cold_cost_from_paired_speedup(tmp_path):
     assert payload["cold"]["compile_s"] == {"delta_s": 5, "delta_pct": 50}
     assert payload["pooled"]["total"] == 2
     report = (tmp_path / "gate.md").read_text()
-    assert "bar [1.0000, 2.0000]" in report
+    assert "mermaid" not in report
+    assert "## Kernels" in report and "## All points" in report
     assert "| 8x16 | 20.000 | 15.000 | 2.000× | +100.0% |" in report
     assert "| Triton compile | 10.00 s | 15.00 s | +5.00 s | +50.0%" in report
     assert "| 8x16 | 16384 | 10.00 s | 15.00 s | +5.00 s | +50.0%" in report
@@ -113,7 +114,8 @@ def test_chart_keeps_gqa_pairs_and_sequence_lengths_separate():
     cells = [dict(H=h, HV=8, T=t, phase="total", speedup=v, base_ms=v, opt_ms=1)
              for h, t, v in [(2, 8192, 1.2), (4, 8192, 0.9), (2, 16384, 1.1)]]
     report = "\n".join(gate._speedup_lines(cells))
-    assert report.count("xychart-beta") == 2
+    assert report.count("xychart-beta") == 1
+    assert "T = 16384" in report and "| 2x8 | 1.100 | 1.000 | 1.100× | +10.0% |" in report
     assert 'x-axis ["2x8", "4x8"]' in report
     assert "bar [1.2000, 0.9000]" in report
     assert "-10.0%" in report

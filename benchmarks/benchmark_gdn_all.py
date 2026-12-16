@@ -2416,25 +2416,24 @@ def _speedup_lines(cells):
     if not totals:
         return []
     lines = ["", "## Forward + backward speedup", "",
-             "Median paired base / PR. Above the 1× line is faster. Shapes use key × value heads (Hg × HV)."]
+             "Median paired base / PR. Values above 1× are faster. Shapes use key × value heads (Hg × HV)."]
     for length in sorted({c["T"] for c in totals}):
         rows = [c for c in totals if c["T"] == length]
         labels = [f"{c['H']}x{c.get('HV', c['H'])}" for c in rows]
-        values = [c["speedup"] for c in rows]
-        categories = labels
-        if len(rows) == 1:
-            categories = ["Base", "PR " + labels[0]]
-            values = [1, *values]
-        lo = max(0, min(1, *values) - 0.05)
-        hi = max(1, *values) + 0.05
-        lines += ["", "```mermaid", "---", "config:", "  themeVariables:", "    xyChart:",
-                  '      plotColorPalette: "#198780, #E48B32"', "---", "xychart-beta",
-                  f'    title "GDN speedup at T = {length}"',
-                  f"    x-axis {json.dumps(categories)}",
-                  f'    y-axis "Speedup (x)" {lo:.2f} --> {hi:.2f}',
-                  "    bar [" + ", ".join(f"{v:.4f}" for v in values) + "]",
-                  "    line [" + ", ".join(["1"] * len(values)) + "]", "```", "",
-                  "| Hg × HV | Base ms | PR ms | Speedup | Gain |", "|---|---:|---:|---:|---:|"]
+        if len(rows) > 1:
+            values = [c["speedup"] for c in rows]
+            lo = max(0, min(1, *values) - 0.05)
+            hi = max(1, *values) + 0.05
+            lines += ["", "```mermaid", "---", "config:", "  themeVariables:", "    xyChart:",
+                      '      plotColorPalette: "#198780, #E48B32"', "---", "xychart-beta",
+                      f'    title "GDN speedup at T = {length}"',
+                      f"    x-axis {json.dumps(labels)}",
+                      f'    y-axis "Speedup (x)" {lo:.2f} --> {hi:.2f}',
+                      "    bar [" + ", ".join(f"{v:.4f}" for v in values) + "]",
+                      "    line [" + ", ".join(["1"] * len(values)) + "]", "```"]
+        else:
+            lines += ["", f"T = {length}"]
+        lines += ["", "| Hg × HV | Base ms | PR ms | Speedup | Gain |", "|---|---:|---:|---:|---:|"]
         for label, row in zip(labels, rows):
             lines.append(f"| {label} | {row['base_ms']:.3f} | {row['opt_ms']:.3f} | "
                          f"{row['speedup']:.3f}× | {row['speedup'] - 1:+.1%} |")
