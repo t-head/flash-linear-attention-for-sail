@@ -707,6 +707,13 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 
     # The single K block leaves room to overlap the narrow do load with the dv projection.
     EARLY_DO: tl.constexpr = _EARLY_DO and K == BK and BK == 128 and BV == 16 and BT == 64 and V == 128
+    # Carry just the gates across the reverse scan. Empty sequences have no tail to load.
+    PREFETCH_G: tl.constexpr = EARLY_DO and H < HV
+    if PREFETCH_G and USE_G:
+        t_last = tl.maximum(NT - 1, 0).to(tl.int64) * BT + tl.arange(0, BT)
+        p_gate = g + bos * HV + i_h
+        b_prefetch = tl.load(p_gate + t_last * HV, mask=t_last < T, other=0.0).to(tl.float32)
+        b_end = tl.load(p_gate + tl.maximum(T - 1, 0) * HV, mask=T > 0, other=0.0).to(tl.float32)
     for i_t in range(NT - 1, -1, -1):
         i_t_int64 = i_t.to(tl.int64)
         # aiu_load takes 32-bit offsets, while the varlen loop index is int64
@@ -747,9 +754,18 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 
         last_idx = min((i_t_int64 + 1) * BT, T) - 1
         if USE_G:
-            bg_last = tl.load(g + (bos + last_idx) * HV + i_h).to(tl.float32)
-            p_g = g + bos * HV + i_h + o_t * HV
-            b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
+            if PREFETCH_G:
+                bg_last = b_end
+                b_g = b_prefetch
+                # All chunks before the tail have BT valid rows.
+                prev = tl.maximum(o_t - BT, 0)
+                end = tl.maximum(i_t_int64 * BT - 1, 0)
+                b_prefetch = tl.load(p_gate + prev * HV, mask=o_t >= BT, other=0.0).to(tl.float32)
+                b_end = tl.load(p_gate + end * HV, mask=i_t > 0, other=0.0).to(tl.float32)
+            else:
+                bg_last = tl.load(g + (bos + last_idx) * HV + i_h).to(tl.float32)
+                p_g = g + bos * HV + i_h + o_t * HV
+                b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
             bg_last_exp = exp2(bg_last)
             b_g_exp = exp2(b_g)
         p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
