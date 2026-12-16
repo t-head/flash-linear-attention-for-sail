@@ -76,6 +76,10 @@ else:
         for num_warps in [1, 2, 4]
     ]
 
+# Narrow K tiles can keep all four masked sub-chunks live. Wider tiles benefit
+# from skipping empty sub-chunks and staging the remaining operands in order.
+_MASKED_KKT_MAX_BK = tl.constexpr(32 if IS_PPU_M890 else 64 if IS_PPU_810E else 0)
+
 # M890P: heads on the fastest grid axis run the GQA-group heads sharing a k tile
 # back-to-back. The launcher reads this same constant so the grid cannot drift.
 _SWAP_GRID = tl.constexpr(IS_PPU_M890)
@@ -256,7 +260,7 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
         # diagonal block 0
         b_A00 = tl.dot(b_k0, tl.trans(b_k0), b_A00)
 
-        if i_tc1 < T:
+        if BK <= _MASKED_KKT_MAX_BK or i_tc1 < T:
             p_k1 = k + (i_tc1 + o_i)[:, None] * (H*K) + o_k[None, :]
             b_k1 = tl.load(p_k1, mask=m_tc1[:, None] & (o_k[None, :] < K), other=0.0)
             # diagonal block 1
@@ -264,7 +268,7 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
             # off-diagonal (1,0)
             b_A10 = tl.dot(b_k1, tl.trans(b_k0), b_A10)
 
-            if i_tc2 < T:
+            if BK <= _MASKED_KKT_MAX_BK or i_tc2 < T:
                 p_k2 = k + (i_tc2 + o_i)[:, None] * (H*K) + o_k[None, :]
                 b_k2 = tl.load(p_k2, mask=m_tc2[:, None] & (o_k[None, :] < K), other=0.0)
                 # diagonal block 2
@@ -273,7 +277,7 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
                 b_A20 = tl.dot(b_k2, tl.trans(b_k0), b_A20)
                 b_A21 = tl.dot(b_k2, tl.trans(b_k1), b_A21)
 
-                if i_tc3 < T:
+                if BK <= _MASKED_KKT_MAX_BK or i_tc3 < T:
                     p_k3 = k + (i_tc3 + o_i)[:, None] * (H*K) + o_k[None, :]
                     b_k3 = tl.load(p_k3, mask=m_tc3[:, None] & (o_k[None, :] < K), other=0.0)
                     # diagonal block 3
