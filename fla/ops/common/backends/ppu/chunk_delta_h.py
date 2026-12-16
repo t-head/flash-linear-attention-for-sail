@@ -26,6 +26,7 @@ from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 # PPU-verified expanded num_warps space (seq=8K, heads=16..128).
 GATED_DELTA_RULE_FWD_H_NUM_WARPS = [4, 8, 16]
 _EARLY_DO = tl.constexpr(IS_PPU_M890)
+_DEFER_DV = tl.constexpr(IS_PPU_M890)
 _DEFER_FWD_VALUE = tl.constexpr(IS_PPU_M890)
 _DEFER_H = tl.constexpr(IS_PPU_810E)
 
@@ -738,6 +739,11 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
     )
     # On larger prefetch grids, issue the single K projection before storing its input gradient.
     LATE_DH: tl.constexpr = CARRY_DO and EARLY_DO and HV >= 8
+    # Keep the wide value gradient available to both state updates before issuing the store.
+    LATE_DV: tl.constexpr = (
+        _DEFER_DV and USE_G and not USE_GK and H < HV and K == 128 and V == 128 and BT == 64
+        and BK == 64 and BV == 64 and not STATE_V_FIRST and k.dtype.element_ty == tl.bfloat16
+    )
     if CARRY_DO or (PREFETCH_G and USE_G):
         t_last = tl.maximum(NT - 1, 0).to(tl.int64) * BT + tl.arange(0, BT)
     if CARRY_DO:
@@ -876,7 +882,8 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             b_dv *= tl.where(m_t, exp2(bg_last - b_g), 0)[:, None]
         b_dv += tl.load(p_dv, mask=m_t[:, None] & m_v[None, :], other=0.0, eviction_policy='evict_first')
 
-        tl.store(p_dv2, b_dv.to(p_dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
+        if not LATE_DV:
+            tl.store(p_dv2, b_dv.to(p_dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
         # Update dh
         # Keep scale on the fp32 result to avoid fp16 overflow for large custom scales.
         if not (CARRY_DO or EARLY_DO):
@@ -954,6 +961,8 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             else:
                 b_dh4 += tl.dot(b_q, b_do.to(b_q.dtype)) * scale
                 b_dh4 = tl.dot((-b_w), b_dv.to(b_w.dtype), acc=b_dh4)
+        if LATE_DV:
+            tl.store(p_dv2, b_dv.to(p_dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
 
     if USE_INITIAL_STATE:
         if STATE_V_FIRST:
