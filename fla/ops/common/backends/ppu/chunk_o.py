@@ -91,7 +91,7 @@ def chunk_fwd_kernel_o(
 
     # Keep the state index global and advance the token pointers to the start of this chunk.
     if (
-        _LOCAL_OUTPUT_ROWS and H < HV and 8 <= HV and HV <= 32 and BT == 64 and K == 128 and V == 128
+        _LOCAL_OUTPUT_ROWS and H < HV and HV >= 8 and HV <= 32 and BT == 64 and K == 128 and V == 128
         and k.dtype.element_ty == tl.bfloat16
     ):
         bos += i_t * BT
