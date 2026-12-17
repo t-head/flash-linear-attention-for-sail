@@ -234,6 +234,14 @@ def chunk_bwd_kernel_dw(
     tl.store(p_dw, -b_dw.to(p_dw.dtype.element_ty), mask=m_qk)
 
 
+@triton.jit
+def _gated_qk_dot(ds, x):
+    # TF32 rounding of Q or K breaks cancellation in the FP32 gate gradient.
+    if x.dtype == tl.float32:
+        return tl.dot(ds, x, input_precision='ieee')
+    return tl.dot(ds, x)
+
+
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
     'USE_G_GAMMA': lambda args: args['g_gamma'] is not None,
@@ -394,14 +402,14 @@ def chunk_bwd_kernel_dqkwg(
         b_ds = tl.where(m_A, b_ds * exp2(b_g[:, None] - b_g[None, :]) * scale, 0)
         b_ds = b_ds.to(b_k.dtype)
         # MMA1: fold the ds@k term into the scaled dq before the dg reduction
-        b_dq = b_dq * b_g_exp[:, None] * scale + tl.dot(b_ds, b_k)
+        b_dq = b_dq * b_g_exp[:, None] * scale + _gated_qk_dot(b_ds, b_k)
         b_dg = tl.sum(b_q * b_dq, axis=1)
 
         # scale dk and accumulate b_dg_last before MMA2
         b_dk = b_dk * tl.where(m_t, exp2(-b_g + b_g_last), 0)[:, None]
         b_dg_last += tl.sum(b_dk * b_k)
         # MMA2
-        b_dk += tl.dot(tl.trans(b_ds), b_q)
+        b_dk += _gated_qk_dot(tl.trans(b_ds), b_q)
         b_dg -= tl.sum(b_k * b_dk, axis=1)
 
         p_dg = dg + o_t * HV
