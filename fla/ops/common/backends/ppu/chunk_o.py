@@ -678,7 +678,7 @@ def chunk_bwd_kernel_dv_local(
 
     # Use the chunk origin for token pointers and keep the per-row offsets local.
     LOCAL_ROWS: tl.constexpr = (
-        _LOCAL_DV_ROWS and H < HV and 16 <= HV and HV <= 32 and K == 128 and V == 128 and BT == 64
+        _LOCAL_DV_ROWS and H < HV and HV == 32 and K == 128 and V == 128 and BT == 64
         and do.dtype.element_ty == tl.bfloat16
     )
     if LOCAL_ROWS:
