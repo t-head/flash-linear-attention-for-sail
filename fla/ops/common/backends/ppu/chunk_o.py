@@ -29,6 +29,7 @@ _REDUCE_GRAD = tl.constexpr(IS_PPU_M890 or IS_PPU_810E)
 _AIU_FWD_STATE = tl.constexpr(IS_PPU_M890 and _IS_AIU_ENABLED)
 _LOCAL_OUTPUT_ROWS = tl.constexpr(IS_PPU_810E)
 _LOCAL_DV_ROWS = tl.constexpr(IS_PPU_810E)
+_LATE_GRAD_INPUTS = tl.constexpr(IS_PPU_810E)
 
 
 @triton.heuristics({
@@ -489,13 +490,19 @@ def chunk_bwd_kernel_dqkwg(
     o_k = i_k * BK + tl.arange(0, BK)
     m_k = o_k < K
     m_qk = m_t[:, None] & m_k[None, :]
+    WIDE_GROUP: tl.constexpr = (
+        _LATE_GRAD_INPUTS and USE_G and not USE_DW and not STATE_V_FIRST and H < HV and HV <= 32
+        and K == 128 and V == 128 and BT == 64 and BK == K and BV == V
+        and q.dtype.element_ty == tl.bfloat16 and k.dtype.element_ty == tl.bfloat16
+        and v.dtype.element_ty == tl.bfloat16 and do.dtype.element_ty == tl.bfloat16
+    )
     if not QK_EPILOGUE:
-        # Pre-load q, k before the V loop to overlap their loads with the V-loop MMAs
-        # (they are only consumed in the gated branches after the loop).
+        # Keep grouped keys and queries out of the state projection when both tiles are live.
         p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
         p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
-        b_q = tl.load(p_q, mask=m_qk, other=0.0)
-        b_k = tl.load(p_k, mask=m_qk, other=0.0)
+        if not WIDE_GROUP:
+            b_q = tl.load(p_q, mask=m_qk, other=0.0)
+            b_k = tl.load(p_k, mask=m_qk, other=0.0)
     for i_v in range(tl.cdiv(V, BV)):
         o_v = i_v * BV + tl.arange(0, BV)
         m_v = o_v < V
@@ -562,9 +569,13 @@ def chunk_bwd_kernel_dqkwg(
         b_dg_last *= exp2(b_g_last)
 
         b_ds = tl.where(m_A, b_ds * exp2(b_g[:, None] - b_g[None, :]) * scale, 0)
+        if WIDE_GROUP:
+            b_k = tl.load(p_k, mask=m_qk, other=0.0)
         b_ds = b_ds.to(b_k.dtype)
         # MMA1: fold the ds@k term into the scaled dq before the dg reduction
         b_dq = b_dq * b_g_exp[:, None] * scale + _gated_qk_dot(b_ds, b_k)
+        if WIDE_GROUP:
+            b_q = tl.load(p_q, mask=m_qk, other=0.0)
         if not _REDUCE_GRAD:
             b_dg = tl.sum(b_q * b_dq, axis=1)
 
