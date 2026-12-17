@@ -46,13 +46,12 @@
 #   PERF_ANNOTATION annotation level for regressed points: error|warning
 #                   (default: error). Advisory runs use warning so the PR page
 #                   does not look like a failure when the check stays green.
-#   PERF_PROFILE_ITERS  torch.profiler iterations   (default: 5). The verdict
+#   PERF_PROFILE_ITERS  torch.profiler iterations   (default: 50). The verdict
 #                   reads per-kernel timings to judge each kernel on its own
 #                   time, which is invisible in the e2e total. 0 turns that
 #                   off, and the gate then refuses to judge kernels (exit 3)
 #                   unless PERF_GATE_LEVEL=phase is set here as well. Profiling
-#                   costs 3 warmup + N iterations per phase per point per arm,
-#                   so keep N small on the full tier.
+#                   costs 3 warmup + N iterations per phase per point per arm.
 #   PERF_GATE_LEVEL     kernel|phase, what the regression check judges
 #                   (default: kernel = every kernel on its own time)
 #   PERF_KERNEL_TOL     a kernel may get this much slower (relative to itself)
@@ -96,7 +95,7 @@ TOL_CP=${PERF_TOL_CP:-0.05}
 CP=${PERF_CP:-1}
 GATE_PHASE=${PERF_GATE_PHASE:-total,cp_fwd,cp_bwd}
 ANNOTATION=${PERF_ANNOTATION:-error}
-PROFILE_ITERS=${PERF_PROFILE_ITERS:-5}
+PROFILE_ITERS=${PERF_PROFILE_ITERS:-50}
 KERNEL_TOL=${PERF_KERNEL_TOL:-0.02}
 KERNEL_TOL_ABS=${PERF_KERNEL_TOL_ABS:-0.008}
 GATE_LEVEL=${PERF_GATE_LEVEL:-kernel}
@@ -134,7 +133,7 @@ if [ "${PREFLIGHT_ONLY:-0}" = "1" ]; then
 fi
 
 echo "[ci] base=$TARGET opt=$REPO shapes=${SHAPES:-<none>} heads=$HEADS T=$SEQLENS" \
-     "sweeps=$SWEEPS retry=$GATE_RETRY tol=$TOL cp_tol=$TOL_CP level=$GATE_LEVEL"
+     "sweeps=$SWEEPS profile_iters=$PROFILE_ITERS retry=$GATE_RETRY tol=$TOL cp_tol=$TOL_CP level=$GATE_LEVEL"
 # The verdict judges the e2e phases and the CP pre-process units for
 # regressions, and at kernel level every kernel's own time as well. The CP units
 # only run under cp_context, so they are timed through their wrappers in the

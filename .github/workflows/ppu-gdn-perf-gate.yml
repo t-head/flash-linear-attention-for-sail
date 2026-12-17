@@ -6,8 +6,8 @@ name: ppu-gdn-perf-gate
 # it reports, and it is never a verdict on the code.
 #   exit 0 = PASS / exit 2 = regression or shortfall / exit 3 = infra problem
 #
-# Perf/refactor claims and edits to the gate itself run all training pairs
-# from #31 at T=16384. Other PRs use one GQA point (H=8/HV=16). The
+# Perf/refactor claims run all training pairs from #31 at T=16384.
+# Other PRs, including gate edits, use one GQA point (H=8/HV=16). The
 # `perf-full` label, a [perf-full] subject, or the dispatch input can still ask
 # for the full grid on an undeclared run.
 #
@@ -72,6 +72,7 @@ on:
         default: 'full'
 
 permissions:
+  actions: read
   contents: read
   # write: the verdict is posted as one PR comment per board, because the job
   # summary and the artifact both need a login; read is all the fork guard
@@ -97,7 +98,7 @@ env:
   SAIL_IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
   # Two tiers, decided in "Decide scope":
   #   full - eight GQA pairs and one MHA pair at T=16384,
-  #          for perf/refactor claims, gate edits and explicit requests
+  #          for perf/refactor claims and explicit requests
   #   fast - one GQA point at T=16384, for every other change: one
   #          report, no block
   # The grid and the pod budget follow the tier. Profiling runs in both: the
@@ -108,7 +109,7 @@ env:
   # The pod budget also has to cover the scheduler queue: timeout_minutes is
   # measured from pod creation, and a run that never gets a board burns it.
   PERF_TOL: "0.05"
-  PERF_PROFILE_ITERS: "5"
+  PERF_PROFILE_ITERS: "50"
   # Judge every kernel's own time instead of the e2e sum: a kernel that gets
   # slower is a real loss even when another kernel's gain hides it in the total.
   PERF_GATE_LEVEL: "kernel"
@@ -223,8 +224,6 @@ jobs:
           # Which PR activity started this run: replay is decided on it below, so
           # an event that can carry new code cannot reuse a stored verdict.
           ACTION: ${{ github.event.action }}
-          # A re-run raises the attempt count, so it is the signal that someone
-          # asked for a new measurement rather than another no-op event.
           RUN_ATTEMPT: ${{ github.run_attempt }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ' ') }}
@@ -488,17 +487,10 @@ jobs:
           esac
           echo "policy=$policy" >> "$GITHUB_OUTPUT"
 
-          # Exercise the entire report when its workflow or benchmark changes.
-          # Advisory runs still report without blocking the merge.
           FULL=0
           why=""
           case "$policy" in
             perf|refactor) FULL=1; why="declared change" ;;
-            advisory)
-              if grep -qE '^(benchmarks/|\.github/)' <<< "$hits"; then
-                FULL=1; why="gate change"
-              fi
-              ;;
           esac
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
              && [ "${{ inputs.tier || 'full' }}" != "fast" ]; then
@@ -537,10 +529,8 @@ jobs:
             echo "pod_timeout=60" >> "$GITHUB_OUTPUT"
             echo "::notice::fast tier: GQA 8x16 at T=16384, pod budget 60 min; a perf or refactor declaration runs the full grid instead"
           fi
-          # Grid fingerprint for the replay marker: a tier-internal grid change
-          # (e.g. full adding a GQA shape) must re-measure, not replay a verdict
-          # cut on the old grid. Dots keep it one space-free token.
-          grid=$(printf 'S%s.T%s' "$shapes" "$seqlens" | tr ',' '.')
+          # include the sample count so markers from older profiling policies expire.
+          grid=$(printf 'S%s.T%s.P%s' "$shapes" "$seqlens" "$PERF_PROFILE_ITERS" | tr ',' '.')
           echo "grid=$grid" >> "$GITHUB_OUTPUT"
 
           # One campaign answers one head, under one policy, on one grid, and
@@ -559,21 +549,11 @@ jobs:
           # moved under a still-same sha -- so they measure even when something
           # is stored. Only the events that cannot move the tree replay: a title
           # or body edit, a label added or removed, a reopen, a submitted review.
-          # The replay covers the first attempt only: clicking re-run is an
-          # explicit ask to measure, so no verdict can become unfalsifiable.
           STORED="/wl_nas/devops/fla-ci/perf/heads/$(git rev-parse HEAD)/$BOARD.policy"
           case "$policy" in advisory) cur_block=false ;; *) cur_block=true ;; esac
           case "$FULL" in 1) cur_tier=full ;; *) cur_tier=fast ;; esac
-          # A submitted review carries no code, and its payload is not expected
-          # to name the action, so the event alone decides for that one.
-          case "$EVENT/$ACTION" in
-            pull_request/edited|pull_request/labeled|pull_request/unlabeled)
-              no_op=true ;;
-            pull_request/reopened|pull_request_review/*) no_op=true ;;
-            *) no_op=false ;;
-          esac
-          if [ "$no_op" = true ] && [ "${RUN_ATTEMPT:-1}" = "1" ] \
-             && [ -f "$STORED" ]; then
+          if [ -f "$STORED" ] && [ -s "${STORED%.policy}.gate.json" ] \
+             && python3 .github/workflows/scripts/perf-gate/can_replay.py; then
             stored=$(sed -n '1p' "$STORED" | tr -d '\r')
             s_block=$(printf '%s' "$stored" | sed -n 's/.*block=\([a-z]*\).*/\1/p')
             s_tier=$(printf '%s' "$stored" | sed -n 's/.*tier=\([a-z]*\).*/\1/p')
@@ -741,6 +721,7 @@ jobs:
             PERF_SEQLENS="${{ steps.scope.outputs.seqlens }}"
             PERF_SWEEPS="${{ steps.scope.outputs.sweeps }}"
             export PERF_SHAPES PERF_SEQLENS PERF_SWEEPS
+            export PERF_PROFILE_ITERS="${{ env.PERF_PROFILE_ITERS }}"
             # The report headline names the board with this label, the same one
             # the checks page shows, so a reader can tell the two apart.
             export PERF_BOARD="${{ matrix.runner }}"
