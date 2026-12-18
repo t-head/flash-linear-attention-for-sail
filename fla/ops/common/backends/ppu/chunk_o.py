@@ -16,10 +16,10 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices
-from fla.ops.utils.cache import fla_cache_autotune
+from fla.ops.utils.cache import AutotuneKey, fla_cache_autotune
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.ops.utils.ppu import sum_group_heads
-from fla.utils import autotune_cache_kwargs
+from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 
 # Minimum BK value in chunk_bwd_kernel_dqkwg autotune configs.
 # Must match the smallest BK in the autotune configs below.
@@ -67,6 +67,7 @@ def chunk_fwd_kernel_o(
     USE_G_GAMMA: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    FOLD_O_SCALE: tl.constexpr,
 ):
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
@@ -138,9 +139,17 @@ def chunk_fwd_kernel_o(
     p_o = o + o_t[:, None] * (HV*V) + o_v[None, :]
 
     b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
-    # to fix mma -> mma layout conversion
-    # already solved by triton v3.2 or higher
-    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+    if FOLD_O_SCALE:
+        # Accumulate A@v into b_o and scale the sum once, so a second [BT, BV]
+        # fp32 temporary is not live alongside the inter-chunk accumulator.
+        # On 810E the folded form wins at the power-of-two value-head counts but
+        # regresses under GQA at HV=24, so the launcher drops it there and above
+        # HV=32; the separate form below is the faster one in those regions.
+        b_o = tl.dot(b_A.to(b_v.dtype), b_v, b_o) * scale
+    else:
+        # to fix mma -> mma layout conversion
+        # already solved by triton v3.2 or higher
+        b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
 
 
@@ -153,18 +162,84 @@ def _prune_dqkwg_configs(configs, named_args, **kwargs):
     return configs
 
 
+def _dqkwg_autotune_configs():
+    """dqkwg candidate space; the PPU boards add narrow-V BK=128 tiles.
+
+    BK=128 halves NK and with it the per-program prologue/epilogue (the [BT,BT]
+    b_ds masking/exp2 and the q/k loads). Wide V tiles stage enough shared memory
+    to cap residency at one block per CU; narrow V tiles leave room for two.
+    On M890 the epilogue q/k load (QK_EPILOGUE) keeps those tiles out of the loop
+    staging, so the wide BV tile fits as well and wins. On 810E the hoisted dg
+    reduction (HOIST_DG) additionally makes BV=16 pay: it removes the per-iteration
+    cross-warp reduction that would otherwise scale with the doubled V-loop trip
+    count.
+    """
+    configs = [
+        triton.Config({'BK': 128, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
+        for ns in [2, 3, 4, 5, 6]
+        for mr in [128, 192, 255]
+    ] + [
+        triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
+        for ns in [5, 6]
+        for mr in [192]
+    ]
+    if IS_PPU_M890:
+        # Only measured winners are listed: every extra candidate is compiled and
+        # benchmarked on the first call at a new autotune key.
+        configs += [
+            triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=ns, maxnreg=mr)
+            for ns in [3, 4]
+            for mr in [128, 192]
+        ]
+    if IS_PPU_810E:
+        # Both variants won measured 810E shapes. BV=16 only pays together with
+        # the hoisted dg reduction (HOIST_DG): the narrower V tile doubles the
+        # loop trip count, so the per-iteration cross-warp reduction it removes
+        # is what makes the smaller staging buffers worthwhile.
+        configs += [
+            triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=4, maxnreg=128),
+            triton.Config({'BK': 128, 'BV': 16}, num_warps=8, num_stages=6, maxnreg=128),
+        ]
+    return configs
+
+
+def _dw_autotune_configs():
+    """dw candidate space.
+
+    M890P pins the steady-state launch geometry (nw=4/ns=3, BV=64): the kernel
+    is memory-pipe bound and the runtime pick among near-tied configs is
+    unstable, so the pick is forced rather than benchmarked. BK is pruned to the
+    K tile so non-128 K still adapts. 810E keeps the full sweep it was tuned on.
+    """
+    if IS_PPU_M890:
+        return [
+            triton.Config({'BK': bk, 'BV': 64}, num_warps=4, num_stages=3)
+            for bk in [64, 128]
+        ]
+    return [
+        triton.Config({'BK': bk, 'BV': bv}, num_warps=nw, num_stages=ns)
+        for bk in [64, 128] for bv in [32, 64, 128]
+        for nw in [4, 8] for ns in [2, 3, 4]
+    ]
+
+
+def _prune_dw_configs(configs, named_args, **kwargs):
+    """Force the M890P dw pick to the K-matched tile, skipping the device sweep."""
+    if IS_PPU_M890:
+        bk = min(max(triton.next_power_of_2(kwargs.get('K', 128)), 16), 128)
+        sel = [c for c in configs if c.kwargs.get('BK') == bk]
+        if sel:
+            return sel
+    return configs
+
+
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=[
-        triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for BK in [64, 128]
-        for BV in [32, 64, 128]
-        for num_warps in [4, 8]
-        for num_stages in [2, 3, 4]
-    ],
+    configs=_dw_autotune_configs(),
     key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
+    prune_configs_by={'early_config_prune': _prune_dw_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -185,9 +260,22 @@ def chunk_bwd_kernel_dw(
     BV: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    TRANSPOSED: tl.constexpr,
+    HEAD_MAJOR: tl.constexpr,
 ):
     i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
     i_bh = tl.program_id(1).to(tl.int64)
+    if HEAD_MAJOR:
+        # Blocks dispatch program_id(0)-fastest, so the plain order co-schedules the K
+        # tiles and time chunks of one head, whose dv/h rows are far apart. Head-major
+        # order co-schedules the heads of one (K tile, chunk) instead: adjacent heads
+        # read adjacent dv and h rows. Each block still does the same work.
+        nk = tl.cdiv(K, BK)
+        n0 = tl.num_programs(0).to(tl.int64)
+        nbh = tl.num_programs(1).to(tl.int64)
+        lin = i_bh * n0 + i_t * nk + i_k
+        i_bh = lin % nbh
+        i_k, i_t = (lin // nbh) % nk, (lin // nbh) // nk
     i_b, i_h = i_bh // HV, i_bh % HV
 
     if IS_VARLEN:
@@ -206,32 +294,54 @@ def chunk_bwd_kernel_dw(
     h += (i_tg * HV + i_h).to(tl.int64) * K * V
     dw += (bos * HV + i_h) * K
 
-    b_dw = tl.zeros([BT, BK], dtype=tl.float32)
-
     o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
     m_t = o_t < T
     o_k = i_k * BK + tl.arange(0, BK)
     m_k = o_k < K
     m_qk = m_t[:, None] & m_k[None, :]
-    for i_v in range(tl.cdiv(V, BV)):
-        o_v = i_v * BV + tl.arange(0, BV)
-        m_v = o_v < V
-        m_hv = m_t[:, None] & m_v[None, :]
-        p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
-        if STATE_V_FIRST:
-            p_h = h + o_v[:, None] * K + o_k[None, :]
-        else:
-            p_h = h + o_v[:, None] + o_k[None, :] * V
-        m_h = m_v[:, None] & m_k[None, :]
-        # [BT, BV]
-        b_dv = tl.load(p_dv, mask=m_hv, other=0.0)
-        # [BV, BK]
-        b_h = tl.load(p_h, mask=m_h, other=0.0)
-        # [BT, BV] @ [BV, BK] -> [BT, BK]
-        b_dw += tl.dot(b_dv, b_h.to(b_dv.dtype))
+    if TRANSPOSED:
+        # Accumulate dw^T so h is read in its native [K, V] order; the transpose
+        # moves to the small dv operand and the store stays coalesced along K.
+        b_dw = tl.zeros([BK, BT], dtype=tl.float32)
+        for i_v in range(tl.cdiv(V, BV)):
+            o_v = i_v * BV + tl.arange(0, BV)
+            m_v = o_v < V
+            m_hv = m_t[:, None] & m_v[None, :]
+            p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
+            if STATE_V_FIRST:
+                p_h = h + o_v[None, :] * K + o_k[:, None]
+            else:
+                p_h = h + o_v[None, :] + o_k[:, None] * V
+            m_h = m_k[:, None] & m_v[None, :]
+            # [BT, BV]
+            b_dv = tl.load(p_dv, mask=m_hv, other=0.0)
+            # [BK, BV]
+            b_h = tl.load(p_h, mask=m_h, other=0.0)
+            # [BK, BV] @ [BV, BT] -> [BK, BT]
+            b_dw += tl.dot(b_h.to(b_dv.dtype), tl.trans(b_dv))
+        p_dw = dw + o_k[:, None] + o_t[None, :] * (HV*K)
+        tl.store(p_dw, -b_dw.to(p_dw.dtype.element_ty), mask=m_k[:, None] & m_t[None, :])
+    else:
+        b_dw = tl.zeros([BT, BK], dtype=tl.float32)
+        for i_v in range(tl.cdiv(V, BV)):
+            o_v = i_v * BV + tl.arange(0, BV)
+            m_v = o_v < V
+            m_hv = m_t[:, None] & m_v[None, :]
+            p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
+            if STATE_V_FIRST:
+                p_h = h + o_v[:, None] * K + o_k[None, :]
+            else:
+                p_h = h + o_v[:, None] + o_k[None, :] * V
+            m_h = m_v[:, None] & m_k[None, :]
+            # [BT, BV]
+            b_dv = tl.load(p_dv, mask=m_hv, other=0.0)
+            # [BV, BK]
+            b_h = tl.load(p_h, mask=m_h, other=0.0)
+            # [BT, BV] @ [BV, BK] -> [BT, BK]
+            b_dw += tl.dot(b_dv, b_h.to(b_dv.dtype))
 
-    p_dw = dw + o_t[:, None] * (HV*K) + o_k[None, :]
-    tl.store(p_dw, -b_dw.to(p_dw.dtype.element_ty), mask=m_qk)
+        p_dw = dw + o_t[:, None] * (HV*K) + o_k[None, :]
+        tl.store(p_dw, -b_dw.to(p_dw.dtype.element_ty), mask=m_qk)
 
 
 @triton.jit
@@ -247,17 +357,10 @@ def _gated_qk_dot(ds, x):
     'USE_G_GAMMA': lambda args: args['g_gamma'] is not None,
     'USE_DW': lambda args: args['dw'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'QK_EPILOGUE': lambda args: IS_PPU_M890,
 })
 @fla_cache_autotune(
-    configs=[
-        triton.Config({'BK': 128, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
-        for ns in [2, 3, 4, 5, 6]
-        for mr in [128, 192, 255]
-    ] + [
-        triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
-        for ns in [5, 6]
-        for mr in [192]
-    ],
+    configs=_dqkwg_autotune_configs(),
     key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_G_GAMMA', 'USE_DW', 'STATE_V_FIRST'],
     prune_configs_by={'early_config_prune': _prune_dqkwg_configs},
     restore_value=['dg'],
@@ -295,10 +398,16 @@ def chunk_bwd_kernel_dqkwg(
     USE_DW: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    QK_EPILOGUE: tl.constexpr,
+    HOIST_DG: tl.constexpr,
 ):
     i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
     i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
+
+    # The dg hoist only pays when the V loop has multiple trips; at BV >= V it
+    # would just hold a register tile for a single reduction.
+    HOIST: tl.constexpr = HOIST_DG.value and (V.value > BV.value)
 
     all = (B * T).to(tl.int64)
     if IS_VARLEN:
@@ -337,18 +446,23 @@ def chunk_bwd_kernel_dqkwg(
     b_dk = tl.zeros([BT, BK], dtype=tl.float32)
     b_ds = tl.zeros([BT, BT], dtype=tl.float32)
     b_dw = tl.zeros([BT, BK], dtype=tl.float32) if USE_DW else None
+    # On 810E, accumulate the h*dh product in registers and reduce once after the
+    # V loop: the per-iteration full reduction costs a cross-warp smem round trip
+    # and barrier inside the loop. Same fp32 precision, different summation order.
+    b_hd = tl.zeros([BV, BK], dtype=tl.float32) if (USE_G and HOIST) else None
 
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
     o_k = i_k * BK + tl.arange(0, BK)
     m_k = o_k < K
     m_qk = m_t[:, None] & m_k[None, :]
-    # Pre-load q, k before the V loop to overlap their loads with the V-loop MMAs
-    # (they are only consumed in the gated branches after the loop).
-    p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
-    p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
-    b_q = tl.load(p_q, mask=m_qk, other=0.0)
-    b_k = tl.load(p_k, mask=m_qk, other=0.0)
+    if not QK_EPILOGUE:
+        # Pre-load q, k before the V loop to overlap their loads with the V-loop MMAs
+        # (they are only consumed in the gated branches after the loop).
+        p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
+        p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
+        b_q = tl.load(p_q, mask=m_qk, other=0.0)
+        b_k = tl.load(p_k, mask=m_qk, other=0.0)
     for i_v in range(tl.cdiv(V, BV)):
         o_v = i_v * BV + tl.arange(0, BV)
         m_v = o_v < V
@@ -369,7 +483,10 @@ def chunk_bwd_kernel_dqkwg(
         b_h = tl.load(p_h, mask=m_h, other=0.0, cache_modifier='.cg')
         b_dh = tl.load(p_dh, mask=m_h, other=0.0, cache_modifier='.cg')
         if USE_G:
-            b_dg_last += (tl.sum(b_h * b_dh))
+            if HOIST:
+                b_hd += b_h * b_dh
+            else:
+                b_dg_last += (tl.sum(b_h * b_dh))
         # [BT, BV] @ [BV, BT] -> [BT, BT]
         b_ds = tl.dot(b_do, tl.trans(b_v), b_ds)
         # [BT, BV] @ [BV, BK] -> [BT, BK]
@@ -380,6 +497,18 @@ def chunk_bwd_kernel_dqkwg(
             p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
             b_dv = tl.load(p_dv, mask=m_hv, other=0.0, cache_modifier='.cg')
             b_dw = tl.dot(b_dv.to(b_v.dtype), b_h.to(b_v.dtype), b_dw)
+
+    if USE_G and HOIST:
+        b_dg_last += tl.sum(b_hd)
+
+    if QK_EPILOGUE:
+        # q/k are only consumed in the gated epilogue. Loading them here keeps
+        # their tiles out of the V-loop shared-memory staging, so a wide BV tile
+        # no longer caps residency at one block per CU.
+        p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
+        p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
+        b_q = tl.load(p_q, mask=m_qk, other=0.0)
+        b_k = tl.load(p_k, mask=m_qk, other=0.0)
 
     if USE_DW:
         p_dw = dw + o_t[:, None] * (HV*K) + o_k[None, :]
@@ -497,8 +626,18 @@ def chunk_bwd_kernel_dv_local(
     USE_G_GAMMA: tl.constexpr,
     USE_A: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    HEAD_MAJOR: tl.constexpr,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    if HEAD_MAJOR:
+        # Blocks dispatch program_id(0)-fastest, so the plain order co-schedules NT time
+        # chunks of one head. Head-major order co-schedules the heads of one time chunk
+        # instead: they share the GQA group's q/k rows and their do/dv rows are adjacent.
+        # Each block still does the same work.
+        nt = tl.num_programs(0).to(tl.int64)
+        i_b, i_h = i_bh // HV, i_bh % HV
+        lin = i_h * nt + i_t
+        i_t, i_bh = lin // HV, i_b * HV + lin % HV
     i_b, i_h = i_bh // HV, i_bh % HV
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -592,6 +731,7 @@ def chunk_fwd_o_ppu(
         V=V,
         BT=BT,
         STATE_V_FIRST=state_v_first,
+        FOLD_O_SCALE=IS_PPU_M890 or (IS_PPU_810E and HV <= 32 and not (HV == 24 and H < HV)),
     )
     return o
 
@@ -608,6 +748,8 @@ def chunk_bwd_dv_local_ppu(
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
 ) -> torch.Tensor:
+    from fla.utils import IS_PPU_810E, IS_PPU_M890
+
     B, T, H, K, V, HV = *k.shape, do.shape[-1], do.shape[2]
     BT = chunk_size
     if chunk_indices is None and cu_seqlens is not None:
@@ -633,6 +775,9 @@ def chunk_bwd_dv_local_ppu(
         K=K,
         V=V,
         BT=BT,
+        # Head-major dispatch needs enough value heads per chunk to pay off;
+        # at small HV the reordered window regresses in the full bwd pipeline.
+        HEAD_MAJOR=IS_PPU_M890 or (IS_PPU_810E and HV >= 8),
         **_dv_local_tile_kwargs(K, V),
     )
     return dv
@@ -663,11 +808,14 @@ def chunk_bwd_dqkwg_ppu(
 
     # BK is autotuned; allocate dg with NK_MAX to accommodate all BK configs.
     # Dynamic grid: each config uses its own NK = cdiv(K, BK), no extra programs.
-    # restore_value + torch.zeros keeps the extra dg slices zero for configs with NK < NK_MAX.
+    # restore_value only clones dg and copies it back around autotune benchmarking;
+    # the slices [NK, NK_MAX) that a config does not write are zeroed by the explicit
+    # zero-fill below. On a warm cache hit no benchmark runs, so a config with
+    # NK == NK_MAX stores every slice and that zero-fill is dead: skip it.
     NK_MAX = triton.cdiv(K, _DQKWG_BK_MIN)
     dq = q.new_empty(B, T, HV, K)
     dk = k.new_empty(B, T, HV, K)
-    dg = torch.zeros(NK_MAX, *g.shape, dtype=torch.float32, device=g.device) if g is not None else None
+    dg = torch.empty(NK_MAX, *g.shape, dtype=torch.float32, device=g.device) if g is not None else None
     dw = torch.empty_like(w) if w is not None else None
 
     def grid(meta):
@@ -690,8 +838,14 @@ def chunk_bwd_dqkwg_ppu(
             V=V,
             BT=BT,
             STATE_V_FIRST=state_v_first,
+            # Transposed accumulator: the native-order h load cuts shared-memory
+            # staging conflicts. It pays only at large HV; below that the
+            # narrow-BV native body stays faster.
+            TRANSPOSED=IS_PPU_810E and HV >= 32,
+            HEAD_MAJOR=IS_PPU_810E or (IS_PPU_M890 and HV >= 16),
         )
-    chunk_bwd_kernel_dqkwg[grid](
+
+    dqkwg_kwargs = dict(
         q=q,
         k=k,
         v=v,
@@ -716,7 +870,33 @@ def chunk_bwd_dqkwg_ppu(
         V=V,
         BT=BT,
         STATE_V_FIRST=state_v_first,
+        HOIST_DG=IS_PPU_810E,
     )
+    if dg is not None:
+        # Reconstruct the autotuner's cache key (launch kwargs + heuristic flags,
+        # in the order triton.heuristics appends them) to read the chosen config.
+        # A miss zero-fills, and so does any case where the launch may still settle on
+        # a different config: should_check_fla_cache() is true in FLA_CACHE_MODE=always
+        # even on a warm cache, and a rejected disk config pops the entry and re-sweeps.
+        # A wider BK writes fewer dg slices, so the skip is only safe when the config
+        # read here is the one that will run. An absent BK is unknown, not narrowest.
+        # Varlen always zero-fills: stores are masked to each sequence, so rows past
+        # cu_seqlens[-1] would stay uninitialized, and reading that bound costs a sync.
+        autotuner = chunk_bwd_kernel_dqkwg.fn
+        key_kwargs = dict(
+            dqkwg_kwargs,
+            USE_G=g is not None,
+            USE_G_GAMMA=g_gamma is not None,
+            USE_DW=False,
+            IS_VARLEN=cu_seqlens is not None,
+        )
+        key = AutotuneKey.build(autotuner.arg_names, autotuner.keys, (), key_kwargs)
+        best = autotuner.cache.get(key.autotune_key)
+        bk = best.kwargs.get('BK') if best is not None else None
+        if (cu_seqlens is not None or bk is None or triton.cdiv(K, bk) != NK_MAX
+                or autotuner.should_check_fla_cache(key)):
+            dg.zero_()
+    chunk_bwd_kernel_dqkwg[grid](**dqkwg_kwargs)
 
     if H != HV:
         dq = sum_group_heads(dq, HV // H)

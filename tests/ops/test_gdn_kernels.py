@@ -31,7 +31,14 @@ from fla.ops.gated_delta_rule.naive import naive_recurrent_gated_delta_rule
 from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fwd
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.ppu import group_heads_sum_kernel, sum_group_heads
-from fla.utils import IS_NVIDIA_BLACKWELL, IS_PPU, assert_close, device
+from fla.utils import IS_NVIDIA_BLACKWELL, IS_PPU, IS_PPU_810E, IS_PPU_M890, assert_close, device
+
+
+@pytest.fixture(autouse=True)
+def _strict_ppu_precision(monkeypatch):
+    # Keep tolerance violations fatal in this suite even when the CI runner sets FLA_CI_ENV=1.
+    if IS_PPU:
+        monkeypatch.setattr('fla.utils.testing.FLA_CI_ENV', False)
 
 
 def _make_wy_inverse(B: int, T: int, HV: int, BT: int, dtype: torch.dtype) -> torch.Tensor:
@@ -153,7 +160,7 @@ def prepare_wy_repr_bwd_varlen_ref(
     for i in range(len(cu_seqlens) - 1):
         s, e = cu_seqlens[i].item(), cu_seqlens[i + 1].item()
         g_seq = g[:, s:e] if g is not None else None
-        dk_seq, dv_seq, db_seq = prepare_wy_repr_bwd_ref(
+        dk_seq, dv_seq, db_seq, _ = prepare_wy_repr_bwd_ref(
             k[:, s:e], v[:, s:e], beta[:, s:e], A[:, s:e],
             dw[:, s:e], du[:, s:e], g_seq, chunk_size,
         )
@@ -789,6 +796,65 @@ def test_chunk_gated_delta_rule_fwd_h(
     assert_close('final_state', fs_ref, fs_tri, 0.005)
 
 
+@pytest.mark.parametrize(
+    ('m890', 'hv', 'allow_wide'),
+    [
+        pytest.param(False, 8, False, id='810E'),
+        pytest.param(True, 12, True, id='M890P-small'),
+        pytest.param(True, 16, False, id='M890P-large'),
+    ],
+)
+def test_chunk_gated_delta_rule_fwd_h_prune_configs(m890, hv, allow_wide, monkeypatch):
+    from fla.ops.common.backends.ppu import chunk_delta_h
+
+    monkeypatch.setattr(chunk_delta_h, 'IS_PPU_M890', m890)
+    legacy = triton.Config({'BV': 32})
+    narrow, default, wide = [triton.Config({'BV': 32, 'BK': bk}) for bk in (32, 64, 128)]
+    # A disk entry is appended to the candidates before pruning. BK=32 leaves 32 rows unwritten at K=160.
+    configs = [legacy, default, wide, narrow]
+    expected = [legacy, default, wide] if allow_wide else [legacy, default]
+    prune = chunk_delta_h._prune_fwd_h_configs
+    assert prune(configs, {}, K=160, HV=hv) == expected
+    assert prune(configs, {'K': 160, 'HV': hv}) == expected
+
+
+@pytest.mark.skipif(not (IS_PPU_810E or IS_PPU_M890), reason='PPU narrow forward tiles')
+@pytest.mark.parametrize('K', [128, 160], ids=['aligned', 'partial'])
+@pytest.mark.parametrize('input_scale', [0.05, 1.0], ids=['scaled', 'unscaled'])
+def test_chunk_gated_delta_rule_fwd_h_empty_sequence(K, input_scale, monkeypatch):
+    from fla.ops.common.backends.ppu.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
+
+    torch.manual_seed(42)
+    T, H, HV, V = 128, 2, 4, 64
+    k = torch.randn(1, T, H, K, dtype=torch.bfloat16, device=device)
+    w = torch.randn(1, T, HV, K, dtype=torch.bfloat16, device=device)
+    if input_scale != 1.0:
+        k = k * input_scale
+        w = w * input_scale
+    u = torch.randn(1, T, HV, V, dtype=torch.bfloat16, device=device)
+    g = _make_gate(1, T, HV)
+    h0 = torch.randn(2, HV, K, V, dtype=torch.float32, device=device)
+    cu_seqlens = torch.tensor([0, 0, T], dtype=torch.long, device=device)
+    h_ref, vn_ref, fs_ref = chunk_gated_delta_rule_fwd_h_ref(k, w, u, g, h0[1:])
+
+    # Fast autotuning normally skips the 810E gate prefetch and M890P wide K tiles.
+    tuner = chunk_gated_delta_rule_fwd_kernel_h_blockdim64.fn
+    configs = [c for c in tuner.configs if c.kwargs['BV'] == 16 or c.kwargs.get('BK') == 128]
+    assert configs
+    for config in configs:
+        with monkeypatch.context() as patch:
+            patch.setattr(tuner, 'configs', [config])
+            patch.setattr(tuner, 'cache', {})
+            h, vn, fs = chunk_gated_delta_rule_fwd_h(
+                k=k, w=w, u=u, g=g, initial_state=h0, output_final_state=True, cu_seqlens=cu_seqlens,
+            )
+            assert tuner.best_config is config
+        torch.testing.assert_close(fs[0], h0[0], rtol=0, atol=0)
+        assert_close('h', h_ref, h, 0.005)
+        assert_close('v_new', vn_ref, vn, 0.005)
+        assert_close('final_state', fs_ref, fs[1:], 0.005)
+
+
 def _uniform_cu_seqlens(n_docs: int, doc_len: int) -> torch.Tensor:
     return torch.arange(n_docs + 1, dtype=torch.long, device=device) * doc_len
 
@@ -1181,6 +1247,44 @@ def test_chunk_bwd_dqkwg_fp32_gate_cancellation(q_delta: float, k_delta: float):
     assert torch.equal(dg, torch.zeros_like(g))
 
 
+@pytest.mark.skipif(not (IS_PPU_810E or IS_PPU_M890), reason='PPU narrow backward tiles')
+@pytest.mark.parametrize(
+    ('K', 'V', 'varlen'),
+    [pytest.param(128, 128, False, id='dense'), pytest.param(160, 77, True, id='varlen-partial-kv')],
+)
+def test_chunk_bwd_dqkwg_narrow_tiles(K, V, varlen, monkeypatch):
+    from fla.ops.common.backends.ppu.chunk_o import chunk_bwd_kernel_dqkwg
+
+    torch.manual_seed(42)
+    T, H, HV, BT = 192, 2, 4, 64
+    scale = K ** -0.5
+    # The packed split is chunk-aligned so the dense per-chunk reference still applies.
+    cu_seqlens = torch.tensor([0, BT, T], dtype=torch.long, device=device) if varlen else None
+    q = torch.randn(1, T, H, K, dtype=torch.bfloat16, device=device)
+    k = torch.randn_like(q)
+    v = torch.randn(1, T, HV, V, dtype=torch.bfloat16, device=device)
+    do = torch.randn_like(v)
+    h = torch.randn(1, T // BT, HV, K, V, dtype=torch.bfloat16, device=device)
+    dh = torch.randn_like(h)
+    g = torch.randn(1, T, HV, dtype=torch.float32, device=device) * 0.1
+    dq_ref, dk_ref, _, dg_ref = chunk_bwd_dqkwg_ref(q, k, v, do, h, dh, None, None, g, scale, BT)
+
+    tuner = chunk_bwd_kernel_dqkwg.fn
+    configs = [c for c in tuner.configs if c.kwargs['BV'] in (16, 32)]
+    assert {c.kwargs['BV'] for c in configs} == ({16, 32} if IS_PPU_810E else {32})
+    for config in configs:
+        with monkeypatch.context() as patch:
+            patch.setattr(tuner, 'configs', [config])
+            patch.setattr(tuner, 'cache', {})
+            dq, dk, _, dg = chunk_bwd_dqkwg(
+                q=q, k=k, v=v, do=do, h=h, dh=dh, g=g, scale=scale, chunk_size=BT, cu_seqlens=cu_seqlens,
+            )
+            assert tuner.best_config is config
+        assert_close('dq', dq_ref, dq, 0.006)
+        assert_close('dk', dk_ref, dk, 0.006)
+        assert_close('dg', dg_ref, dg, 0.006)
+
+
 def gdn_fwd_torch(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1313,7 +1417,7 @@ def prepare_wy_repr_bwd_ref(
     du: torch.Tensor,
     g: torch.Tensor | None = None,
     chunk_size: int = 64,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Torch baseline for the `prepare_wy_repr_bwd` wrapper (state_v_first=False).
 
     The kernel is the exact backward of `recompute_w_u_fwd`, including the gradient
@@ -1324,11 +1428,11 @@ def prepare_wy_repr_bwd_ref(
         A      = (I + L(k, g, beta))^{-1}
         w, u   = recompute_w_u_fwd(k, v, beta, A, g)
         L_loss = <dw, w> + <du, u>
-        dk, dv, dbeta = autograd(L_loss, [k, v, beta])
+        dk, dv, dbeta, dg = autograd(L_loss, [k, v, beta, g])  # gated case
 
     The passed `A` is intentionally not used for the gradient (the kernel likewise
     assumes A is the true inverse of (I + L)); the test feeds the same true A to
-    the kernel so the forward values agree. Returns (dk, dv, dbeta) matching the
+    the kernel so the forward values agree. Returns (dk, dv, dbeta, dg) matching the
     wrapper's output contract: dk is summed over the GVA head group.
     """
     k_r = k.detach().float().requires_grad_()
@@ -1341,19 +1445,30 @@ def prepare_wy_repr_bwd_ref(
     w, u = recompute_w_u_fwd_ref(k_r, v_r, beta_r, A_r, g_r)
 
     loss = (dw.detach().float() * w.float()).sum() + (du.detach().float() * u.float()).sum()
-    dk, dv, db = torch.autograd.grad(loss, [k_r, v_r, beta_r])
-    return dk.to(k.dtype), dv.to(v.dtype), db
+    inputs = [k_r, v_r, beta_r] + ([g_r] if g_r is not None else [])
+    dk, dv, db, *dg = torch.autograd.grad(loss, inputs)
+    # As in chunk_bwd_dqkwg_ref, the kernel returns the gradient before the exp2 chain factor.
+    return dk.to(k.dtype), dv.to(v.dtype), db, dg[0] * RCP_LN2 if dg else None
 
 
 @pytest.mark.parametrize('K', [32, 192, 193, 256])
 def test_prepare_wy_repr_bwd_config_guard(K):
     """PPU sweeps the WY bwd tiles in the autotuner and drops the small BK tiles once K > 192."""
     from fla.ops.gated_delta_rule.backends.ppu import wy_fast as ppu_wy_fast
+    from fla.utils import IS_PPU_810E, IS_PPU_M890
 
     options = ppu_wy_fast._wy_bwd_autotune_kwargs()
     configs = options['configs']
+    # The extra M890/810E tile is board-gated, so pin each board's own list.
     expected = [
         (32, 32, 2, 2), (32, 32, 2, 4), (16, 32, 4, 3), (16, 32, 4, 4),
+        (64, 32, 4, 2), (64, 32, 4, 3), (128, 32, 8, 2), (128, 32, 8, 3),
+    ]
+    if IS_PPU_M890 or IS_PPU_810E:
+        expected += [(32, 16, 2, 3)]
+    # K > 192 keeps BK >= 64 only. The appended tile has BK = 32, so both
+    # boards keep the same four large-K tiles there; pin them rather than slice.
+    expected_kept = [
         (64, 32, 4, 2), (64, 32, 4, 3), (128, 32, 8, 2), (128, 32, 8, 3),
     ]
     assert [(c.kwargs['BK'], c.kwargs['BV'], c.num_warps, c.num_stages) for c in configs] == expected
@@ -1361,7 +1476,44 @@ def test_prepare_wy_repr_bwd_config_guard(K):
     prune = options['prune_configs_by']['early_config_prune']
     assert prune is ppu_wy_fast._prune_wy_bwd_configs
     kept = prune(configs, {}, K=K)
-    assert kept == (configs[4:] if K > 192 else configs)
+    assert [(c.kwargs['BK'], c.kwargs['BV'], c.num_warps, c.num_stages) for c in kept] == (
+        expected_kept if K > 192 else expected
+    )
+
+
+@pytest.mark.skipif(not (IS_PPU_810E or IS_PPU_M890), reason='PPU WY backward BV=16 tile')
+@pytest.mark.parametrize('use_g', [False, True], ids=['ungated', 'gated'])
+@pytest.mark.parametrize('varlen', [False, True], ids=['dense', 'varlen'])
+def test_prepare_wy_repr_bwd_narrow_tile(use_g, varlen, monkeypatch):
+    from fla.ops.gated_delta_rule.backends.ppu.wy_fast import prepare_wy_repr_bwd_kernel
+
+    torch.manual_seed(42)
+    T, H, HV, D, BT = 192, 2, 4, 128, 64
+    # The split is on a chunk boundary, so the dense per-chunk inverse and gradients apply to both layouts.
+    cu_seqlens = torch.tensor([0, BT, T], dtype=torch.long, device=device) if varlen else None
+    k = F.normalize(torch.randn(1, T, H, D, dtype=torch.bfloat16, device=device), p=2, dim=-1)
+    v = torch.randn(1, T, HV, D, dtype=torch.bfloat16, device=device)
+    beta = torch.rand(1, T, HV, dtype=torch.float32, device=device).sigmoid()
+    g = torch.randn(1, T, HV, dtype=torch.float32, device=device) * 0.1 if use_g else None
+    A = chunk_kkt_solve_ref(k, g, beta, BT)
+    dw, du = torch.randn_like(v), torch.randn_like(v)
+    dk_ref, dv_ref, db_ref, dg_ref = prepare_wy_repr_bwd_ref(k, v, beta, A, dw, du, g, BT)
+
+    # Fast autotuning otherwise pins the first BV=32 tile.
+    tuner = prepare_wy_repr_bwd_kernel.fn
+    config, = [c for c in tuner.configs if c.kwargs['BK'] == 32 and c.kwargs['BV'] == 16]
+    monkeypatch.setattr(tuner, 'configs', [config])
+    monkeypatch.setattr(tuner, 'cache', {})
+    dk, dv, db, dg = prepare_wy_repr_bwd(k=k, v=v, beta=beta, A=A, dw=dw, du=du, g=g, cu_seqlens=cu_seqlens)
+    assert tuner.best_config is config
+    assert_close('dk', dk_ref, dk, 0.006)
+    assert_close('dv', dv_ref, dv, 0.006)
+    assert_close('db', db_ref, db, 0.006)
+    if use_g:
+        assert dg is not None
+        assert_close('dg', dg_ref, dg, 0.006)
+    else:
+        assert dg is None
 
 
 @pytest.mark.parametrize('ppu', [False, True])
@@ -1453,7 +1605,7 @@ def test_prepare_wy_repr_bwd(
     dw = torch.randn(B, T, HV, D, dtype=dtype, device=device)
     du = torch.randn(B, T, HV, D, dtype=dtype, device=device)
 
-    dk_ref, dv_ref, db_ref = prepare_wy_repr_bwd_ref(k, v, beta, A, dw, du, g, BT)
+    dk_ref, dv_ref, db_ref, dg_ref = prepare_wy_repr_bwd_ref(k, v, beta, A, dw, du, g, BT)
     dk_tri, dv_tri, db_tri, dg_tri = prepare_wy_repr_bwd(k=k, v=v, beta=beta, A=A, dw=dw, du=du, g=g)
 
     assert_close('dk', dk_ref, dk_tri, 0.006)
@@ -1463,6 +1615,7 @@ def test_prepare_wy_repr_bwd(
     assert (dk_tri.dtype, dv_tri.dtype, db_tri.dtype) == (dtype, dtype, beta_dtype)
     if use_g:
         assert dg_tri is not None
+        assert_close('dg', dg_ref, dg_tri, 0.006)
     else:
         assert dg_tri is None
 
