@@ -723,6 +723,14 @@ def chunk_bwd_kernel_dv_local(
 
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
+    # With one complete key block, the AIU can read the score operands directly
+    # from the chunk origin and mask only the trailing token rows.
+    STAGE_DV: tl.constexpr = (
+        _AIU_FWD_STATE and H < HV and HV > 4 and HV <= 32 and USE_G and not USE_G_GAMMA and not USE_A
+        and BK == K and K == 128 and V == 128 and BV == 64 and BT == 64
+        and k.dtype.element_ty == tl.bfloat16 and q.dtype.element_ty == tl.bfloat16
+        and do.dtype.element_ty == tl.bfloat16
+    )
     if USE_A:
         p_A = A + (bos * HV + i_h) * BT + tl.arange(0, BT)[:, None] + o_t[None, :] * (HV*BT)
         b_A = tl.load(p_A, mask=m_t[None, :], other=0.0)
@@ -739,13 +747,19 @@ def chunk_bwd_kernel_dv_local(
             b_decay = exp2(b_g[None, :] - b_g[:, None])
         b_A = tl.zeros([BT, BT], dtype=tl.float32)
         for i_k in range(tl.cdiv(K, BK)):
-            o_k = i_k * BK + tl.arange(0, BK)
-            m_k = o_k < K
-            p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
-            p_q = q + o_k[:, None] + o_t[None, :] * (H*K)
-
-            b_k = tl.load(p_k, mask=m_t[:, None] & m_k[None, :], other=0.0)
-            b_q = tl.load(p_q, mask=m_k[:, None] & m_t[None, :], other=0.0)
+            if STAGE_DV:
+                row = i_t * BT
+                p_k = k + row * (H*K)
+                p_q = q + row * (H*K)
+                b_k = tl.aiu_load(p_k, (0, 0), (BT, BK), (T - row, H*K), tl.bfloat16, (1, 0))
+                b_q = tl.aiu_load(p_q, (0, 0), (BK, BT), (H*K, T - row), tl.bfloat16, (0, 1))
+            else:
+                o_k = i_k * BK + tl.arange(0, BK)
+                m_k = o_k < K
+                p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
+                p_q = q + o_k[:, None] + o_t[None, :] * (H*K)
+                b_k = tl.load(p_k, mask=m_t[:, None] & m_k[None, :], other=0.0)
+                b_q = tl.load(p_q, mask=m_k[:, None] & m_t[None, :], other=0.0)
             b_A += tl.dot(b_k, b_q) * scale
         if EARLY_DECAY:
             b_A *= b_decay
