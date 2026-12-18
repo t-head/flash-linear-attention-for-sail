@@ -30,6 +30,7 @@ _DEFER_DV = tl.constexpr(IS_PPU_M890)
 _SHARE_SIGNED_DV = tl.constexpr(IS_PPU_M890)
 _DEFER_FWD_VALUE = tl.constexpr(IS_PPU_M890)
 _DEFER_H = tl.constexpr(IS_PPU_810E)
+_PREFETCH_DHU = tl.constexpr(IS_PPU_810E)
 
 # 810E keeps the historical list (no BK kwarg; the kernel's BK defaults to 64,
 # which specializes to exactly the previous fixed 64-wide K split).
@@ -767,12 +768,21 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
                 m_dht4 = m_k4[:, None] & m_v[None, :]
             b_dh4 += tl.load(p_dht4, mask=m_dht4, other=0.0)
 
+    GROUPED_DHU: tl.constexpr = (
+        _PREFETCH_DHU and USE_G and not USE_GK and not STATE_V_FIRST and H < HV and HV <= 32
+        and K == 128 and V == 128 and BT == 64
+        and q.dtype.element_ty == tl.bfloat16 and w.dtype.element_ty == tl.bfloat16
+        and k.dtype.element_ty == tl.bfloat16 and do.dtype.element_ty == tl.bfloat16
+    )
+    # Carry both derivatives across the two key projections when each sequence fits in one wave.
+    CARRY_BOTH: tl.constexpr = (
+        GROUPED_DHU and HV <= 8 and BK == 64 and BV == 16 and dv.dtype.element_ty == tl.bfloat16
+    )
     # The single K block leaves room to overlap the narrow do load with the dv projection.
     EARLY_DO: tl.constexpr = _EARLY_DO and K == BK and BK == 128 and BV == 16 and BT == 64 and V == 128
-    # Empty sequences have no tail to load.
     PREFETCH_G: tl.constexpr = EARLY_DO and H < HV
-    # Overlap the next gradient read with the current update on narrow, two-way grouped grids.
-    CARRY_DO: tl.constexpr = (
+    # A narrow tile can also carry just the output gradient on two-way grouped grids.
+    CARRY_DO: tl.constexpr = CARRY_BOTH or (
         _EARLY_DO and HV == 2 * H and HV >= 6 and HV <= 12 and BV == 16 and BT == 64 and K == 128 and V == 128
         and not STATE_V_FIRST and do.dtype.element_ty == tl.bfloat16
     )
@@ -789,8 +799,12 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         and q.dtype.element_ty == tl.bfloat16 and w.dtype.element_ty == tl.bfloat16
         and k.dtype.element_ty == tl.bfloat16 and do.dtype.element_ty == tl.bfloat16
     )
+    # Empty sequences have no tail to load.
     if CARRY_DO or (PREFETCH_G and USE_G):
         t_last = tl.maximum(NT - 1, 0).to(tl.int64) * BT + tl.arange(0, BT)
+    if CARRY_BOTH:
+        p_last_dv = dv + t_last[:, None] * (HV*V) + o_v[None, :]
+        b_next_local = tl.load(p_last_dv, mask=(t_last < T)[:, None] & m_v[None, :], other=0.0)
     if CARRY_DO:
         p_tail = do + t_last[:, None] * (HV*V) + o_v[None, :]
         b_next_do = tl.load(p_tail, mask=(t_last < T)[:, None] & m_v[None, :], other=0.0)
@@ -881,6 +895,10 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             b_dv = tl.dot(b_k, tl.trans(b_dh1).to(b_k.dtype))
         else:
             b_dv = tl.dot(b_k, b_dh1.to(b_k.dtype))
+        if CARRY_BOTH:
+            b_local = b_next_local
+            p_local = dv + tl.maximum(o_t - BT, 0)[:, None] * (HV*V) + o_v[None, :]
+            b_next_local = tl.load(p_local, mask=(o_t >= BT)[:, None] & m_v[None, :], other=0.0)
         if LATE_DH:
             tl.store(p_dh1, b_dh1.to(p_dh1.dtype.element_ty), mask=m_dh1)
 
@@ -925,7 +943,10 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 
         if USE_G:
             b_dv *= tl.where(m_t, exp2(bg_last - b_g), 0)[:, None]
-        b_dv += tl.load(p_dv, mask=m_t[:, None] & m_v[None, :], other=0.0, eviction_policy='evict_first')
+        if CARRY_BOTH:
+            b_dv += b_local
+        else:
+            b_dv += tl.load(p_dv, mask=m_t[:, None] & m_v[None, :], other=0.0, eviction_policy='evict_first')
 
         if not LATE_DV:
             tl.store(p_dv2, b_dv.to(p_dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
