@@ -162,6 +162,32 @@ def recompute_w_u_fwd_kernel(
         p_A = A + (bos*HV + i_h) * BT + o_t[:, None] * (HV*BT) + o_A[None, :]
         b_A = tl.load(p_A, mask=m_A, other=0.0)
 
+    # Pair the value and key products so each inverse tile can feed both before the next column load.
+    if (
+        SWAP_GRID and H < HV and HV > 16 and HV <= 32 and USE_G and K == 128 and V == 128 and BT == 64
+        and BK == 64 and BV == BK and A.dtype.element_ty == tl.bfloat16
+        and k.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
+    ):
+        base_k = k + (bos*H + i_h // (HV // H)) * K
+        base_v = v + (bos*HV + i_h) * V
+        base_w = w + (bos*HV + i_h) * K
+        base_u = u + (bos*HV + i_h) * V
+        for i in tl.static_range(K // BK):
+            o_col = i * BK + tl.arange(0, BK)
+            o_hv = o_t[:, None] * (HV*V) + o_col[None, :]
+            o_hk = o_t[:, None] * (H*K) + o_col[None, :]
+            b_v = tl.load(base_v + o_hv, mask=m_t[:, None], other=0.0)
+            if i == 0:
+                b_g = exp2(tl.load(g + bos*HV + i_h + o_t * HV, mask=m_t, other=0.0))
+            b_k = tl.load(base_k + o_hk, mask=m_t[:, None], other=0.0)
+            b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
+            b_u = tl.dot(b_A, b_vb, allow_tf32=False)
+            b_kbg = (b_k * b_b[:, None] * b_g[:, None]).to(b_k.dtype)
+            tl.store(base_u + o_hv, b_u.to(u.dtype.element_ty), mask=m_t[:, None])
+            b_w = tl.dot(b_A, b_kbg)
+            tl.store(base_w + o_hv, b_w.to(w.dtype.element_ty), mask=m_t[:, None])
+        return
+
     if not KEY_FIRST:
         _project_values(v, u, b_A, b_b, bos, i_h, o_t, m_t, HV, V, BV)
 
