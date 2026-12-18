@@ -786,6 +786,10 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         _EARLY_DO and HV == 2 * H and HV >= 6 and HV <= 12 and BV == 16 and BT == 64 and K == 128 and V == 128
         and not STATE_V_FIRST and do.dtype.element_ty == tl.bfloat16
     )
+    # The four key projections can hide the full-width output gradient load.
+    LOAD_DO_EARLY: tl.constexpr = CARRY_DO or EARLY_DO or (
+        GROUPED_DHU and USE_AIU and HV >= 12 and BK == 32 and BV == 128 and dv.dtype.element_ty == tl.bfloat16
+    )
     # On larger prefetch grids, issue the single K projection before storing its input gradient.
     LATE_DH: tl.constexpr = CARRY_DO and EARLY_DO and HV >= 8
     # Keep the wide value gradient available to both state updates before issuing the store.
@@ -870,7 +874,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
         p_dv2 = dv2 + o_t[:, None] * (HV*V) + o_v[None, :]
         p_do = do + o_t[:, None] * (HV*V) + o_v[None, :]
-        if CARRY_DO or EARLY_DO:
+        if LOAD_DO_EARLY:
             if CARRY_DO:
                 b_do = b_next_do
                 p_prev = do + tl.maximum(o_t - BT, 0)[:, None] * (HV*V) + o_v[None, :]
@@ -956,7 +960,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 
         # Update dh
         # Keep scale on the fp32 result to avoid fp16 overflow for large custom scales.
-        if not (CARRY_DO or EARLY_DO):
+        if not LOAD_DO_EARLY:
             b_do = tl.load(p_do, mask=m_t[:, None] & m_v[None, :], other=0.0, eviction_policy='evict_first')
             if USE_G:
                 b_do *= b_g_exp[:, None]
