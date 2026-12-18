@@ -22,18 +22,20 @@ if TYPE_CHECKING:
     from fla.ops.cp.context import FLACPContext
 
 
-def _prune_fwd_merged_configs(configs, named_args, **kwargs):
-    """Drop BLOCK_SIZE=128 candidates when K or V < 128.
+def merged_fwd_block_size(K: int, V: int, H: int) -> int:
+    # BLOCK_SIZE stays a caller-passed constexpr (the upstream contract): Megatron's
+    # gdp.py passes it explicitly, which conflicts with autotuned BLOCK_SIZE configs.
+    # These are the measured PPU autotune winners at K=V=128: 128 trims the tail wave
+    # once H >= 16 supplies enough CTAs; smaller heads keep the pre-tuning 32/64 rule.
+    if (IS_PPU_810E or IS_PPU_M890) and K >= 128 and V >= 128 and H >= 16:
+        return 128
+    return 32 if K <= 64 else 64
 
-    On PPU the masked-but-out-of-bounds pointer arithmetic in the stage-2
-    m-part (col = arange(0, BLOCK_SIZE) + i_k_col * BLOCK_SIZE with
-    BLOCK_SIZE > K) triggers hggcErrorLaunchFailure.  Pruning here avoids
-    the crash during autotune warmup while keeping BS=128 for K=V=128.
-    """
-    K = kwargs.get('K', 0)
-    V = kwargs.get('V', 0)
-    if K < 128 or V < 128:
-        return [c for c in configs if c.kwargs.get('BLOCK_SIZE', 32) <= 64]
+
+def _prune_fwd_merged_configs(configs, named_args, **kwargs):
+    # The benchmark only ever picked num_warps=8 for BLOCK_SIZE=128.
+    if {**named_args, **kwargs}.get('BLOCK_SIZE', 0) >= 128:
+        return [c for c in configs if c.num_warps == 8]
     return configs
 
 
@@ -79,21 +81,15 @@ _FWD_SPLIT_HEADS = frozenset()
 })
 @triton.autotune(
     configs=[
-        triton.Config({'BLOCK_SIZE': bs}, num_warps=num_warps, num_stages=num_stages)
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         # num_warps=8 is kept because this kernel is latency-bound on
         # global-load dependencies and more warps per CTA hide that latency.
         # Non-fitting configs are pruned by the autotuner and the original
         # [2, 4] set stays, so the selected winner cannot regress.
-        for bs in [32, 64]
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
-    ] + [
-        # The benchmark picked BLOCK_SIZE=128 with nw=8: fewer grid columns
-        # trim the tail wave, and these stages bracket that winner.
-        triton.Config({'BLOCK_SIZE': 128}, num_warps=8, num_stages=ns)
-        for ns in [2, 3]
     ],
-    key=['H', 'HV', 'K', 'V', 'BT'],
+    key=['H', 'HV', 'K', 'V', 'BT', 'BLOCK_SIZE'],
     prune_configs_by={'early_config_prune': _prune_fwd_merged_configs},
     **autotune_cache_kwargs,
 )
@@ -1605,7 +1601,8 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
                 USE_BG=bg is not None,
             )
         else:
-            def grid(meta): return (triton.cdiv(V, meta['BLOCK_SIZE']) + triton.cdiv(K, meta['BLOCK_SIZE']), HV)
+            BLOCK_SIZE = merged_fwd_block_size(K, V, H)
+            grid = (triton.cdiv(V, BLOCK_SIZE) + triton.cdiv(K, BLOCK_SIZE), HV)
             # For DPLR, v provides the original v for computing h contributions,
             # while u remains the WY-processed values (A_ab @ A_ak @ v) for v_new = w @ h + u.
             pre_process_fwd_kernel_merged[grid](
@@ -1625,6 +1622,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
                 V=V,
                 BT=BT,
                 BK1=BK,
+                BLOCK_SIZE=BLOCK_SIZE,
                 MULTI_SEQS=False,
             )
     ag_hm, _ = all_gather_into_tensor(hm, group=context.group)

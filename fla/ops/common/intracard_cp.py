@@ -24,7 +24,7 @@ import torch
 import triton
 
 from fla.ops.common.chunk_delta_h import _aiu_enabled_for, chunk_gated_delta_rule_fwd_kernel_h_blockdim64
-from fla.ops.cp.chunk_delta_h import pre_process_fwd_kernel_merged
+from fla.ops.cp.chunk_delta_h import merged_fwd_block_size, pre_process_fwd_kernel_merged
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_offsets
 from fla.utils import get_multiprocessor_count
 
@@ -266,10 +266,8 @@ def intracard_pre_scan(
 
     hm = kg.new_empty(S_split, HV, K, V + K, dtype=torch.float32)
 
-    # BLOCK_SIZE is an autotuned constexpr of the merged pre-process kernel, so
-    # the grid has to be derived from the selected config instead of a fixed one.
-    def grid(meta):
-        return (triton.cdiv(V, meta['BLOCK_SIZE']) + triton.cdiv(K, meta['BLOCK_SIZE']), HV, S_split)
+    BLOCK_SIZE = merged_fwd_block_size(K, V, H)
+    grid = (triton.cdiv(V, BLOCK_SIZE) + triton.cdiv(K, BLOCK_SIZE), HV, S_split)
     pre_process_fwd_kernel_merged[grid](
         k=kg,
         v=u,
@@ -287,6 +285,7 @@ def intracard_pre_scan(
         V=V,
         BT=chunk_size,
         BK1=BK,
+        BLOCK_SIZE=BLOCK_SIZE,
         MULTI_SEQS=True,
     )
 
