@@ -76,8 +76,7 @@ else:
         for num_warps in [1, 2, 4]
     ]
 
-# Narrow K tiles can keep all four masked sub-chunks live. Wider tiles benefit
-# from skipping empty sub-chunks and staging the remaining operands in order.
+# only narrow K tiles have room for all four masked sub-chunks at once
 _MASKED_KKT_MAX_BK = tl.constexpr(32 if IS_PPU_M890 else 64 if IS_PPU_810E else 0)
 _BATCH_DIAGONALS = tl.constexpr(IS_PPU_M890)
 
@@ -151,8 +150,7 @@ def _paired_tril_inverse(a, b, m_I, BC: tl.constexpr, PRECISION: tl.constexpr):
     pair = tl.permute(tl.join(a, b), (2, 0, 1))
     diag = _nilpotent_inverse(-pair + tl.where(lower, pair, 0.), m_I, half, PRECISION)
 
-    # Each X11 @ A10 @ X00 correction occupies one quadrant. The two products fit
-    # on the diagonal of a single tile, with independent reductions in each half.
+    # pack both X11 @ A10 @ X00 corrections on the diagonal to keep the reductions independent
     left, right = tl.split(tl.permute(tl.reshape(diag, (2, 2, half, 2, half)), (0, 2, 4, 1, 3)))
     x00, _ = tl.split(left)
     _, x11 = tl.split(right)
@@ -168,7 +166,7 @@ def _paired_tril_inverse(a, b, m_I, BC: tl.constexpr, PRECISION: tl.constexpr):
     prod = tl.dot(packed[0], packed[1], input_precision=PRECISION)
     corr = tl.dot(prod, packed[2], input_precision=PRECISION)
 
-    # Return each correction to the lower-left quadrant of its own batch lane.
+    # restore the lower-left quadrant of each batch lane
     left, right = tl.split(tl.permute(tl.reshape(corr, (2, half, 2, half)), (1, 3, 0, 2)))
     first, _ = tl.split(left)
     _, second = tl.split(right)
@@ -378,12 +376,12 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
 
     m_I = o_i[:, None] == o_i[None, :]
 
-    # Keep each independent diagonal solve in a separate batch lane.
-    GROUPED_SOLVE: tl.constexpr = (
+    # keep adjacent diagonal solves in separate lanes of the same KKT program
+    PAIR_DIAGONALS: tl.constexpr = (
         _BATCH_DIAGONALS and BK == 32 and H < HV and HV <= 32 and USE_G and K == 128
         and BT == 64 and BC == 16 and k.dtype.element_ty == tl.bfloat16 and A.dtype.element_ty == tl.bfloat16
     )
-    if GROUPED_SOLVE:
+    if PAIR_DIAGONALS:
         b_Ai00, b_Ai11 = _paired_tril_inverse(b_A00, b_A11, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
         b_Ai22, b_Ai33 = _paired_tril_inverse(b_A22, b_A33, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
     else:
