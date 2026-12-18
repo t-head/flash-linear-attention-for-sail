@@ -242,6 +242,8 @@ def make_fwd_launch(inp, T, H, variant="merged"):
         # PPU merged pre-process: BLOCK_SIZE is caller-passed, autotune sweeps nw/ns
         from fla.ops.cp.backends.ppu.chunk_delta_h import (
             merged_fwd_block_size,
+        )
+        from fla.ops.cp.backends.ppu.chunk_delta_h import (
             pre_process_fwd_kernel_merged as ppu_merged,
         )
         BLOCK_SIZE = merged_fwd_block_size(K, V)
