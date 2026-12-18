@@ -1939,3 +1939,39 @@ def test_sum_group_heads(B: int, T: int, HV: int, K: int, G: int, dtype: torch.d
 
     # a single head per group is the identity and must not launch anything
     assert sum_group_heads(x, 1) is x
+
+
+@pytest.mark.skipif(not IS_PPU, reason='PPU CP pre-process kernel')
+@pytest.mark.parametrize('K', [16, 64, 128])
+def test_cp_pre_process_fwd_merged_explicit_block_size(K: int):
+    # Megatron gdp.py launches the CP pre-process with an explicit BLOCK_SIZE
+    # (32 if K <= 64 else 64); autotuning BLOCK_SIZE would reject that launch
+    # as a conflicting meta-parameter. The column tiling must not change the
+    # result either.
+    from fla.ops.cp.backends.ppu.chunk_delta_h import pre_process_fwd_kernel_merged
+
+    T, H, BT = 256, 8, 64
+    dtype = torch.bfloat16
+    k = torch.randn(T, H, K, device=device, dtype=dtype) * 0.1
+    w = torch.randn(T, H, K, device=device, dtype=dtype) * 0.1
+    v = torch.randn(T, H, K, device=device, dtype=dtype) * 0.1
+    g = _make_gate(1, T, H, chunk_size=BT).squeeze(0)
+
+    results = {}
+    for bs in ([32, 64, 128] if K >= 128 else [32, 64]):
+        u = v.clone()
+        hm = torch.zeros(H, K, 2 * K, device=device, dtype=torch.float32)
+        grid = ((triton.cdiv(K, bs) + triton.cdiv(K, bs)) * H,)
+        pre_process_fwd_kernel_merged[grid](
+            k=k, v=v, w=w, g=g, gk=None, bg=None, u=u, hm=hm, cu_seqlens=None,
+            T=T, H=H, HV=H, K=K, V=K, BT=BT, BK1=triton.next_power_of_2(K),
+            BLOCK_SIZE=bs, MULTI_SEQS=False,
+        )
+        assert torch.isfinite(u).all() and torch.isfinite(hm).all()
+        assert hm.abs().sum() > 0
+        results[bs] = (u, hm)
+
+    ref_u, ref_hm = results[32]
+    for bs, (u, hm) in results.items():
+        assert_close(f'u_bs{bs}', ref_u, u, 0.005)
+        assert_close(f'hm_bs{bs}', ref_hm, hm, 0.005)
