@@ -301,6 +301,12 @@ def prepare_wy_repr_bwd_kernel(
         _VALUE_FIRST and USE_G and H < HV and BT == 64 and K == 128 and V == 128
         and BK == 32 and BV == 16 and v.dtype.element_ty == tl.bfloat16
     )
+    # The last pass projects each key tile three times, so it can hide the
+    # next load with fewer stages than the two passes that accumulate dA.
+    SHORT_DK: tl.constexpr = (
+        _SWAP_GRID and VALUE_FIRST and HV > 12 and HV <= 32 and k.dtype.element_ty == tl.bfloat16
+        and dw.dtype.element_ty == tl.bfloat16 and du.dtype.element_ty == tl.bfloat16
+    )
     # Keep the chunk origin in the 64-bit pointer and use local row offsets within the tile.
     LOCAL_WY: tl.constexpr = VALUE_FIRST and HV <= 12 and k.dtype.element_ty == tl.bfloat16
     if LOCAL_WY:
@@ -312,7 +318,6 @@ def prepare_wy_repr_bwd_kernel(
     m_t = o_t < T
     m_AT = (o_A[:, None] < BT) & m_t[None, :]
     p_b = beta + (bos*HV + i_h) + o_t * HV
-    p_db = db + (bos*HV + i_h) + o_t * HV
     p_A = A + (bos*HV + i_h) * BT + o_A[:, None] + o_t[None, :] * (HV*BT)
 
     b_b = tl.load(p_b, mask=m_t, other=0.0)
@@ -382,7 +387,7 @@ def prepare_wy_repr_bwd_kernel(
     # (dA^T @ (k*beta) == (dA*beta)^T @ k)
     b_dAbt = tl.trans((b_dA * b_b[:, None]).to(b_dA.dtype))
     tl.debug_barrier()
-    for i_k in range(tl.cdiv(K, BK)):
+    for i_k in tl.range(tl.cdiv(K, BK), num_stages=2 if SHORT_DK else None):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = m_t[:, None] & (o_k[None, :] < K)
         p_k = k + (bos*H + i_h // (HV // H)) * K + o_t[:, None] * (H*K) + o_k[None, :]
@@ -414,10 +419,19 @@ def prepare_wy_repr_bwd_kernel(
             b_db += tl.sum(b_dkbg * b_k, 1)
 
         tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_k)
-    tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_t)
 
+    # Derive the short offsets after the dots to avoid carrying a vector of
+    # 64-bit row indices through the last key loop.
+    if SHORT_DK:
+        row_base = (bos + i_t * BT) * HV + i_h
+        row_offsets = o_A * HV
+    else:
+        row_base = bos * HV + i_h
+        row_offsets = o_t * HV
+    p_db = db + row_base + row_offsets
+    tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_t)
     if USE_G:
-        p_dg = dg + (bos*HV + i_h) + o_t * HV
+        p_dg = dg + row_base + row_offsets
         tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_t)
 
 
