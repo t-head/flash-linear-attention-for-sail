@@ -319,6 +319,14 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         and K == 128 and V == 128 and BT == 64
         and BK == 64 and USE_G and not USE_GK and not STATE_V_FIRST and k.dtype.element_ty == tl.bfloat16
     )
+    # Stage the full weight block before the state store on grids of 40 to 56 programs per sequence.
+    STAGE_RECOMPUTE: tl.constexpr = (
+        _DEFER_FWD_VALUE and not STORE_FINAL_STATE and H < HV and HV > 4 and HV < 8
+        and USE_G and not USE_GK and not STATE_V_FIRST
+        and USE_AIU and BT == 64 and BK == 128 and BV == 16 and K == 128 and V == 128
+        and k.dtype.element_ty == tl.bfloat16 and w.dtype.element_ty == tl.bfloat16
+        and v.dtype.element_ty == tl.bfloat16
+    )
     # main recurrence
     for i_t in range(NT):
         i_t_int64 = i_t.to(tl.int64)
@@ -339,6 +347,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         else:
             p_h1 = h + i_t_int64 * HV*K*V + o_k1[:, None] * V + o_v[None, :]
             m_h1 = m_k1[:, None] & m_v[None, :]
+        if STAGE_RECOMPUTE:
+            b_w = tl.aiu_load(w, (t_aiu, 0), (BT, BK), (T, HV*K), DT_W, (1, 0))
         if not LATE_STATE and not PAIR_STATE:
             tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
         if K > BK:
@@ -404,7 +414,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
         # aiu_load clamps rows only; its BK-wide column block walks the physical row
         # stride (HV*K here), so it is only safe when K tiles into exact BK-wide blocks.
-        if USE_AIU and K % BK == 0:
+        if STAGE_RECOMPUTE:
+            p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
+            b_v_in = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0)
+        elif USE_AIU and K % BK == 0:
             b_w = tl.aiu_load(w, (t_aiu, 0), (BT, BK), (T, HV*K), DT_W, (1, 0))
         else:
             p_w = w + o_t[:, None] * (HV*K) + o_k1[None, :]
@@ -456,7 +469,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         if PAIR_LATE:
             b_state = tl.reshape(tl.permute(tl.join(b_h1, b_h2), (2, 0, 1)), (K, BV))
             tl.store(p_state, b_state.to(p_state.dtype.element_ty))
-        if CARRY_V:
+        if CARRY_V or STAGE_RECOMPUTE:
             b_v = b_v_in - b_v
         else:
             p_v = v + start * (HV*V) + row[:, None] * (HV*V) + o_v[None, :]
