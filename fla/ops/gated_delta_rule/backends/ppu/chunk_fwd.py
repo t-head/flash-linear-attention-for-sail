@@ -79,6 +79,7 @@ else:
 # Narrow K tiles can keep all four masked sub-chunks live. Wider tiles benefit
 # from skipping empty sub-chunks and staging the remaining operands in order.
 _MASKED_KKT_MAX_BK = tl.constexpr(32 if IS_PPU_M890 else 64 if IS_PPU_810E else 0)
+_BATCH_DIAGONALS = tl.constexpr(IS_PPU_M890)
 
 # M890P: heads on the fastest grid axis run the GQA-group heads sharing a k tile
 # back-to-back. The launcher reads this same constant so the grid cannot drift.
@@ -340,10 +341,23 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
 
     m_I = o_i[:, None] == o_i[None, :]
 
-    b_Ai00 = _tril_inverse_neumann(b_A00, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
-    b_Ai11 = _tril_inverse_neumann(b_A11, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
-    b_Ai22 = _tril_inverse_neumann(b_A22, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
-    b_Ai33 = _tril_inverse_neumann(b_A33, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+    # Keep each independent diagonal solve in a separate batch lane.
+    GROUPED_SOLVE: tl.constexpr = (
+        _BATCH_DIAGONALS and BK == 32 and H < HV and HV <= 32 and USE_G and K == 128
+        and BT == 64 and BC == 16 and k.dtype.element_ty == tl.bfloat16 and A.dtype.element_ty == tl.bfloat16
+    )
+    if GROUPED_SOLVE:
+        b_stack = tl.permute(tl.join(b_A00, b_A11), (2, 0, 1))
+        b_inverse = _tril_inverse_neumann(b_stack, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+        b_Ai00, b_Ai11 = tl.split(tl.permute(b_inverse, (1, 2, 0)))
+        b_stack = tl.permute(tl.join(b_A22, b_A33), (2, 0, 1))
+        b_inverse = _tril_inverse_neumann(b_stack, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+        b_Ai22, b_Ai33 = tl.split(tl.permute(b_inverse, (1, 2, 0)))
+    else:
+        b_Ai00 = _tril_inverse_neumann(b_A00, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+        b_Ai11 = _tril_inverse_neumann(b_A11, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+        b_Ai22 = _tril_inverse_neumann(b_A22, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+        b_Ai33 = _tril_inverse_neumann(b_A33, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
 
     ############################################################################
     # Step 4: block merge -> full (I + A)^{-1}
