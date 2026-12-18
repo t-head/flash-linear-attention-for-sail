@@ -269,8 +269,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     )
     # Keep the short live range for eight-warp and legacy BV=16 configurations.
     PREFETCH_G: tl.constexpr = DEFER_VALUE and (BV == 32 or PREFETCH_NARROW_G)
-    # Without a final-state store the medium tile can retain the next gate across the update.
-    RECOMPUTE_GATE: tl.constexpr = (
+    # On medium grids, avoid keeping the next gate live across both state projections.
+    LOCAL_GATE: tl.constexpr = HV > 8 and HV <= 16 and BK == 64 and USE_G and not USE_GK
+    RECOMPUTE_GATE: tl.constexpr = not LOCAL_GATE and (
         _DEFER_FWD_VALUE and not STORE_FINAL_STATE and H < HV and BV == 32 and BT == 64 and K == 128 and V == 128
         and not STATE_V_FIRST and k.dtype.element_ty == tl.bfloat16
     )
