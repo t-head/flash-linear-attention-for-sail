@@ -293,9 +293,22 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_g0 = g + (bos * HV + i_h).to(tl.int64) + o_t0 * HV
             b_g_reg = tl.load(p_g0, mask=m_t0, other=0.0).to(tl.float32)
 
-    # Issue each projection before the corresponding state store on larger grouped grids.
-    # A wide tile can keep the state live here only when the final state is omitted.
-    LATE_STATE: tl.constexpr = (
+    # Two complete key blocks can share a store. On narrow recomputations keep
+    # separate stores below 64 programs per sequence (eight value tiles per head).
+    PAIR_STATE: tl.constexpr = (
+        _DEFER_H and H < HV and not STATE_V_FIRST and USE_G and not USE_GK
+        and K == 128 and V == 128 and BT == 64 and BK == 64
+        and k.dtype.element_ty == tl.bfloat16 and h.dtype.element_ty == tl.bfloat16
+        and (
+            (BV == 16 and not PREPARE_DECAY and HV > 4 and HV <= 8 and (STORE_FINAL_STATE or HV == 8))
+            or (BV == 16 and PREPARE_DECAY and HV > 8 and HV <= 16)
+            or (BV == V and HV > 16 and HV <= 32)
+        )
+    )
+    PAIR_NARROW: tl.constexpr = PAIR_STATE and BV == 16 and not PREPARE_DECAY
+    PAIR_LATE: tl.constexpr = PAIR_STATE and BV == V and not STORE_FINAL_STATE
+    # Issue each projection before its individual store on larger grouped grids.
+    LATE_STATE: tl.constexpr = not PAIR_STATE and (
         _DEFER_H and H < HV and HV > 8 and HV <= 32 and K == 128 and V == 128 and BK == 64 and BT == 64
         and not STATE_V_FIRST and k.dtype.element_ty == tl.bfloat16
         and (BV == 16 or (BV == 128 and not STORE_FINAL_STATE))
@@ -326,7 +339,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         else:
             p_h1 = h + i_t_int64 * HV*K*V + o_k1[:, None] * V + o_v[None, :]
             m_h1 = m_k1[:, None] & m_v[None, :]
-        if not LATE_STATE:
+        if not LATE_STATE and not PAIR_STATE:
             tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
         if K > BK:
             if STATE_V_FIRST:
@@ -335,7 +348,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             else:
                 p_h2 = h + i_t_int64 * HV*K*V + o_k2[:, None] * V + o_v[None, :]
                 m_h2 = m_k2[:, None] & m_v[None, :]
-            if not LATE_STATE:
+            if not LATE_STATE and not PAIR_STATE:
                 tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), mask=m_h2)
         if K > 2*BK:
             if STATE_V_FIRST:
@@ -354,6 +367,11 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 m_h4 = m_k4[:, None] & m_v[None, :]
             tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), mask=m_h4)
 
+        if PAIR_STATE:
+            p_state = h + i_t_int64 * HV*K*V + tl.arange(0, K)[:, None] * V + o_v[None, :]
+        if PAIR_STATE and not PAIR_NARROW and not PAIR_LATE:
+            b_state = tl.reshape(tl.permute(tl.join(b_h1, b_h2), (2, 0, 1)), (K, BV))
+            tl.store(p_state, b_state.to(p_state.dtype.element_ty))
         last_idx = min((i_t + 1) * BT, T) - 1
         if CARRY_V or CARRY_G:
             o_tn = o_t + BT
@@ -377,6 +395,12 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
         if EARLY_DECAY:
             b_decay = tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
+
+        if PAIR_NARROW:
+            # Convert before joining to keep the narrow store in BF16 while the gate reads complete.
+            b_paired = tl.join(b_h1.to(p_state.dtype.element_ty), b_h2.to(p_state.dtype.element_ty))
+            b_state = tl.reshape(tl.permute(b_paired, (2, 0, 1)), (K, BV))
+            tl.store(p_state, b_state)
 
         # aiu_load clamps rows only; its BK-wide column block walks the physical row
         # stride (HV*K here), so it is only safe when K tiles into exact BK-wide blocks.
@@ -428,6 +452,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 b_v = tl.dot(b_w, tl.trans(b_h4).to(DT_W), b_v)
             else:
                 b_v = tl.dot(b_w, b_h4.to(DT_W), b_v)
+        # Both wide projections can consume their state operands before the recompute store.
+        if PAIR_LATE:
+            b_state = tl.reshape(tl.permute(tl.join(b_h1, b_h2), (2, 0, 1)), (K, BV))
+            tl.store(p_state, b_state.to(p_state.dtype.element_ty))
         if CARRY_V:
             b_v = b_v_in - b_v
         else:
