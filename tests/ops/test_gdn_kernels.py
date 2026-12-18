@@ -1060,6 +1060,27 @@ def test_chunk_bwd_dqkwg(B: int, T: int, H: int, HV: int, D: int, use_g: bool, u
         assert dg_ref is None and dg_tri is None
 
 
+@pytest.mark.skipif(not IS_PPU, reason='PPU FP32 gated backward precision')
+@pytest.mark.parametrize(
+    ('q_delta', 'k_delta'),
+    [pytest.param(2**-15, 0, id='low-bit-q'), pytest.param(0, 2**-15, id='low-bit-k')],
+)
+def test_chunk_bwd_dqkwg_fp32_gate_cancellation(q_delta: float, k_delta: float):
+    torch.manual_seed(42)
+    q = torch.full((1, 64, 1, 64), 1 / 8 + q_delta, dtype=torch.float32, device=device)
+    k = torch.full_like(q, 1 / 8 + k_delta)
+    v = torch.eye(64, dtype=q.dtype, device=device).view_as(q)
+    h = q.new_zeros((1, 1, 1, 64, 64))
+    g = q.new_zeros((1, 64, 1))
+
+    dq, dk, _, dg = chunk_bwd_dqkwg(q=q, k=k, v=v, do=v, h=h, dh=h, g=g, scale=1 / 8)
+
+    # with dS = I / 8, both terms of the gate gradient are exactly representable and cancel
+    assert torch.equal(dq, k / 8)
+    assert torch.equal(dk, q / 8)
+    assert torch.equal(dg, torch.zeros_like(g))
+
+
 def gdn_fwd_torch(
     q: torch.Tensor,
     k: torch.Tensor,
