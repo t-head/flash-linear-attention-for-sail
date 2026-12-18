@@ -444,9 +444,22 @@ def chunk_bwd_kernel_dqkwg(
     HOIST: tl.constexpr = HOIST_DG.value and (V.value > BV.value)
 
     all = (B * T).to(tl.int64)
+    WIDE_GROUP: tl.constexpr = (
+        _LATE_GRAD_INPUTS and USE_G and not USE_DW and not STATE_V_FIRST and H < HV and HV <= 32
+        and K == 128 and V == 128 and BT == 64 and BK == K and BV == V
+        and q.dtype.element_ty == tl.bfloat16 and k.dtype.element_ty == tl.bfloat16
+        and v.dtype.element_ty == tl.bfloat16 and do.dtype.element_ty == tl.bfloat16
+    )
+    EARLY_STATE: tl.constexpr = WIDE_GROUP and IS_VARLEN and not USE_G_GAMMA
     if IS_VARLEN:
         i_tg = i_t
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        # Both state tiles use the global chunk index, independent of the sequence bounds.
+        if EARLY_STATE:
+            state_start = (i_tg.to(tl.int64) * HV + i_h) * K*V
+            state_offsets = tl.arange(0, BV)[:, None] + tl.arange(0, BK)[None, :] * V
+            early_h = tl.load(h + state_start + state_offsets, cache_modifier='.cg')
+            early_dh = tl.load(dh + state_start + state_offsets, cache_modifier='.cg')
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
         NT = tl.cdiv(T, BT)
@@ -490,12 +503,6 @@ def chunk_bwd_kernel_dqkwg(
     o_k = i_k * BK + tl.arange(0, BK)
     m_k = o_k < K
     m_qk = m_t[:, None] & m_k[None, :]
-    WIDE_GROUP: tl.constexpr = (
-        _LATE_GRAD_INPUTS and USE_G and not USE_DW and not STATE_V_FIRST and H < HV and HV <= 32
-        and K == 128 and V == 128 and BT == 64 and BK == K and BV == V
-        and q.dtype.element_ty == tl.bfloat16 and k.dtype.element_ty == tl.bfloat16
-        and v.dtype.element_ty == tl.bfloat16 and do.dtype.element_ty == tl.bfloat16
-    )
     if not QK_EPILOGUE:
         # Keep grouped keys and queries out of the state projection when both tiles are live.
         p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
@@ -520,8 +527,11 @@ def chunk_bwd_kernel_dqkwg(
         b_v = tl.load(p_v, mask=m_hv, other=0.0, cache_modifier='.cg')
         b_do = tl.load(p_do, mask=m_hv, other=0.0, cache_modifier='.cg')
         # [BV, BK]
-        b_h = tl.load(p_h, mask=m_h, other=0.0, cache_modifier='.cg')
-        b_dh = tl.load(p_dh, mask=m_h, other=0.0, cache_modifier='.cg')
+        if EARLY_STATE:
+            b_h, b_dh = early_h, early_dh
+        else:
+            b_h = tl.load(p_h, mask=m_h, other=0.0, cache_modifier='.cg')
+            b_dh = tl.load(p_dh, mask=m_h, other=0.0, cache_modifier='.cg')
         if USE_G:
             if HOIST:
                 b_hd += b_h * b_dh
