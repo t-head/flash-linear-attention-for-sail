@@ -239,17 +239,19 @@ def make_fwd_launch(inp, T, H, variant="merged"):
         return launch, (stage1, stage2), hm
 
     if IS_PPU:
-        # PPU merged pre-process with its measured BLOCK_SIZE/num_warps autotune space
-        from fla.ops.cp.backends.ppu.chunk_delta_h import pre_process_fwd_kernel_merged as ppu_merged
-
-        def ppu_grid(meta):
-            return ((triton.cdiv(V, meta["BLOCK_SIZE"]) + triton.cdiv(K, meta["BLOCK_SIZE"])) * HV,)
+        # PPU merged pre-process: BLOCK_SIZE is caller-passed, autotune sweeps nw/ns
+        from fla.ops.cp.backends.ppu.chunk_delta_h import (
+            merged_fwd_block_size,
+            pre_process_fwd_kernel_merged as ppu_merged,
+        )
+        BLOCK_SIZE = merged_fwd_block_size(K, V)
+        ppu_grid = ((triton.cdiv(V, BLOCK_SIZE) + triton.cdiv(K, BLOCK_SIZE)) * HV,)
 
         def launch():
             ppu_merged[ppu_grid](
                 k=inp["k"], v=inp["v"], w=inp["w"], g=inp["g"], gk=None, bg=None,
                 u=inp["v"], hm=hm, cu_seqlens=cu, T=T, H=H, HV=HV, K=K, V=V,
-                BT=BT, BK1=BK, MULTI_SEQS=False,
+                BT=BT, BK1=BK, BLOCK_SIZE=BLOCK_SIZE, MULTI_SEQS=False,
             )
         return launch, ppu_merged, hm
 

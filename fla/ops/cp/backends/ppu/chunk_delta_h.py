@@ -38,19 +38,14 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 
-def _prune_fwd_merged_configs(configs, named_args, **kwargs):
-    """Drop BLOCK_SIZE=128 candidates when K or V < 128.
-
-    On PPU the masked-but-out-of-bounds pointer arithmetic in the stage-2
-    m-part (col = arange(0, BLOCK_SIZE) + i_k_col * BLOCK_SIZE with
-    BLOCK_SIZE > K) triggers hggcErrorLaunchFailure.  Pruning here avoids
-    the crash during autotune warmup while keeping BS=128 for K=V=128.
-    """
-    K = kwargs.get('K', 0)
-    V = kwargs.get('V', 0)
-    if K < 128 or V < 128:
-        return [c for c in configs if c.kwargs.get('BLOCK_SIZE', 32) <= 64]
-    return configs
+def merged_fwd_block_size(K: int, V: int) -> int:
+    # BLOCK_SIZE stays a caller-passed constexpr (the upstream contract): Megatron's
+    # gdp.py passes it explicitly, which conflicts with autotuned BLOCK_SIZE configs.
+    # The tf32x3 m-chain dot is compute-bound, and 32 is the measured autotune winner
+    # at K=V=128 on both PPU boards; smaller heads keep the pre-tuning 32/64 rule.
+    if K >= 128 and V >= 128:
+        return 32
+    return 32 if K <= 64 else 64
 
 
 # Split+Decompose head lists are per-board: the merged/split crossover flips between the
@@ -95,22 +90,15 @@ _FWD_SPLIT_HEADS = frozenset()
 })
 @triton.autotune(
     configs=[
-        triton.Config({'BLOCK_SIZE': bs}, num_warps=num_warps, num_stages=num_stages)
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         # num_warps=8 is kept because this kernel is latency-bound on
         # global-load dependencies and more warps per CTA hide that latency.
         # Non-fitting configs are pruned by the autotuner and the original
         # [2, 4] set stays, so the selected winner cannot regress.
-        for bs in [32, 64]
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
-    ] + [
-        # The benchmark picked BLOCK_SIZE=128 with nw=8: fewer grid columns
-        # trim the tail wave, and these stages bracket that winner.
-        triton.Config({'BLOCK_SIZE': 128}, num_warps=8, num_stages=ns)
-        for ns in [2, 3]
     ],
-    key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'USE_BG', 'IS_VARLEN', 'MULTI_SEQS'],
-    prune_configs_by={'early_config_prune': _prune_fwd_merged_configs},
+    key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'USE_BG', 'IS_VARLEN', 'MULTI_SEQS', 'BLOCK_SIZE'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -1376,9 +1364,8 @@ def chunk_cp_fwd_h_ppu(
         )
     else:
         num_subseqs = hm.shape[0] if multi_seqs else 1
-
-        def grid(meta):
-            return ((triton.cdiv(V, meta['BLOCK_SIZE']) + triton.cdiv(K, meta['BLOCK_SIZE'])) * HV * num_subseqs,)
+        BLOCK_SIZE = merged_fwd_block_size(K, V)
+        grid = ((triton.cdiv(V, BLOCK_SIZE) + triton.cdiv(K, BLOCK_SIZE)) * HV * num_subseqs,)
         pre_process_fwd_kernel_merged[grid](
             k=k,
             v=u if v is None else v,
@@ -1396,6 +1383,7 @@ def chunk_cp_fwd_h_ppu(
             V=V,
             BT=chunk_size,
             BK1=BK,
+            BLOCK_SIZE=BLOCK_SIZE,
             MULTI_SEQS=multi_seqs,
         )
 
