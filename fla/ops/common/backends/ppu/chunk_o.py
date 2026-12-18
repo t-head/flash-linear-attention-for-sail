@@ -26,10 +26,8 @@ from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 # Used to allocate dg with NK_MAX = cdiv(K, BK_MIN) slices.
 _DQKWG_BK_MIN = 64
 _REDUCE_GRAD = tl.constexpr(IS_PPU_M890 or IS_PPU_810E)
-_AIU_FWD_STATE = tl.constexpr(IS_PPU_M890 and _IS_AIU_ENABLED)
-_LOCAL_OUTPUT_ROWS = tl.constexpr(IS_PPU_810E)
-_LOCAL_DV_ROWS = tl.constexpr(IS_PPU_810E)
-_LATE_GRAD_INPUTS = tl.constexpr(IS_PPU_810E)
+_M890_AIU = tl.constexpr(IS_PPU_M890 and _IS_AIU_ENABLED)
+_ON_810E = tl.constexpr(IS_PPU_810E)
 
 
 @triton.heuristics({
@@ -89,9 +87,9 @@ def chunk_fwd_kernel_o(
         i_tg = i_b * NT + i_t
         bos, eos = i_b * T, i_b * T + T
 
-    # Keep the state index global and advance the token pointers to the start of this chunk.
+    # advance token pointers to the chunk origin while preserving the global state index
     if (
-        _LOCAL_OUTPUT_ROWS and H < HV and HV >= 8 and HV <= 32 and BT == 64 and K == 128 and V == 128
+        _ON_810E and H < HV and HV >= 8 and HV <= 32 and BT == 64 and K == 128 and V == 128
         and k.dtype.element_ty == tl.bfloat16
     ):
         bos += i_t * BT
@@ -107,7 +105,7 @@ def chunk_fwd_kernel_o(
     b_o = tl.zeros([BT, BV], dtype=tl.float32)
     b_A = tl.zeros([BT, BT], dtype=tl.float32)
     AIU_STATE: tl.constexpr = (
-        _AIU_FWD_STATE and not STATE_V_FIRST and h.dtype.element_ty == tl.bfloat16
+        _M890_AIU and not STATE_V_FIRST and h.dtype.element_ty == tl.bfloat16
         and BT == 64 and K == 128 and BK == 32 and V == 128 and BV == V
     )
     QK_FIRST: tl.constexpr = AIU_STATE and H < HV and USE_G and q.dtype.element_ty == tl.bfloat16
@@ -130,13 +128,13 @@ def chunk_fwd_kernel_o(
         b_q = tl.load(p_q, mask=m_t[:, None] & m_k[None, :], other=0.0)
         # [BK, BT]
         b_k = tl.load(p_k, mask=m_k[:, None] & m_t[None, :], other=0.0)
-        # Stage whole contiguous V rows through the AIU across the K loop.
+        # each AIU transfer covers complete V rows
         if AIU_STATE:
             b_h = tl.aiu_load(h, (i_k * BK, 0), (BK, BV), (K, V), tl.bfloat16, (1, 0))
         else:
             b_h = tl.load(p_h, mask=m_h, other=0.0)
 
-        # Issue the independent QK dot while the AIU stages the wider state tile.
+        # issue the independent QK dot while the AIU stages the wider state tile
         if QK_FIRST:
             b_A = tl.dot(b_q, b_k, b_A)
         # [BT, BK] @ [BK, BV] -> [BT, BV]
@@ -164,9 +162,9 @@ def chunk_fwd_kernel_o(
     p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
     p_o = o + o_t[:, None] * (HV*V) + o_v[None, :]
 
-    # The full value row fits in one tile. Rebase before the AIU load to keep the row offset in range.
+    # rebase the full value tile to keep the AIU row offset in range
     if (
-        _AIU_FWD_STATE and H < HV and HV <= 32 and BK == 32 and V == BV and V == 128
+        _M890_AIU and H < HV and HV <= 32 and BK == 32 and V == BV and V == 128
         and K == 128 and BT == 64 and v.dtype.element_ty == tl.bfloat16
     ):
         p_rows = v + i_t * BT * (HV*V)
@@ -445,7 +443,7 @@ def chunk_bwd_kernel_dqkwg(
 
     all = (B * T).to(tl.int64)
     WIDE_GROUP: tl.constexpr = (
-        _LATE_GRAD_INPUTS and USE_G and not USE_DW and not STATE_V_FIRST and H < HV and HV <= 32
+        _ON_810E and USE_G and not USE_DW and not STATE_V_FIRST and H < HV and HV <= 32
         and K == 128 and V == 128 and BT == 64 and BK == K and BV == V
         and q.dtype.element_ty == tl.bfloat16 and k.dtype.element_ty == tl.bfloat16
         and v.dtype.element_ty == tl.bfloat16 and do.dtype.element_ty == tl.bfloat16
@@ -454,7 +452,7 @@ def chunk_bwd_kernel_dqkwg(
     if IS_VARLEN:
         i_tg = i_t
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
-        # Both state tiles use the global chunk index, independent of the sequence bounds.
+        # the global chunk index addresses both state tiles before sequence bounds are available
         if EARLY_STATE:
             state_start = (i_tg.to(tl.int64) * HV + i_h) * K*V
             state_offsets = tl.arange(0, BV)[:, None] + tl.arange(0, BK)[None, :] * V
@@ -504,7 +502,7 @@ def chunk_bwd_kernel_dqkwg(
     m_k = o_k < K
     m_qk = m_t[:, None] & m_k[None, :]
     if not QK_EPILOGUE:
-        # Keep grouped keys and queries out of the state projection when both tiles are live.
+        # delay grouped key and query loads to limit live tiles during the state projection
         p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
         p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
         if not WIDE_GROUP:
@@ -583,10 +581,10 @@ def chunk_bwd_kernel_dqkwg(
             b_k = tl.load(p_k, mask=m_qk, other=0.0)
         b_ds = b_ds.to(b_k.dtype)
         if WIDE_GROUP:
-            # Finish the key reduction before the query tile becomes live.
+            # finish the key reduction before the query tile becomes live
             b_dk = b_dk * tl.where(m_t, exp2(-b_g + b_g_last), 0)[:, None]
             b_dg_last += tl.sum(b_dk * b_k)
-        # Fold ds @ k into the scaled dq before the dg reduction.
+        # fold ds @ k into the scaled dq before the dg reduction
         b_dq = b_dq * b_g_exp[:, None] * scale + _gated_qk_dot(b_ds, b_k)
         if WIDE_GROUP:
             b_q = tl.load(p_q, mask=m_qk, other=0.0)
@@ -599,7 +597,7 @@ def chunk_bwd_kernel_dqkwg(
         # MMA2
         b_dk += _gated_qk_dot(tl.trans(b_ds), b_q)
         if _REDUCE_GRAD:
-            # Combine the two fp32 contributions before the cross-warp reduction.
+            # combine both fp32 contributions before the cross-warp reduction
             b_dg = tl.sum(b_q * b_dq - b_k * b_dk, axis=1)
         else:
             b_dg -= tl.sum(b_k * b_dk, axis=1)
@@ -709,16 +707,17 @@ def chunk_bwd_kernel_dv_local(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    # The full key tile leaves the score projection independent of the gate differences.
-    EARLY_DECAY: tl.constexpr = (
-        _LOCAL_DV_ROWS and H < HV and HV > 4 and HV <= 16 and USE_G and not USE_G_GAMMA and not USE_A
+    FULL_K_DV: tl.constexpr = (
+        H < HV and HV > 4 and USE_G and not USE_G_GAMMA and not USE_A
         and BK == K and K == 128 and BV == 64 and V == 128 and BT == 64
         and k.dtype.element_ty == tl.bfloat16 and q.dtype.element_ty == tl.bfloat16
         and do.dtype.element_ty == tl.bfloat16
     )
-    # Use the chunk origin for token pointers and keep the per-row offsets local.
+    # the full key tile allows the gate differences to overlap the score projection
+    EARLY_DECAY: tl.constexpr = _ON_810E and FULL_K_DV and HV <= 16
+    # use the chunk origin to keep row offsets local
     LOCAL_ROWS: tl.constexpr = (
-        _LOCAL_DV_ROWS and H < HV and HV == 32 and K == 128 and V == 128 and BT == 64
+        _ON_810E and H < HV and HV == 32 and K == 128 and V == 128 and BT == 64
         and do.dtype.element_ty == tl.bfloat16
     )
     if EARLY_DECAY or LOCAL_ROWS:
@@ -733,14 +732,8 @@ def chunk_bwd_kernel_dv_local(
 
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
-    # With one complete key block, the AIU can read the score operands directly
-    # from the chunk origin and mask only the trailing token rows.
-    STAGE_DV: tl.constexpr = (
-        _AIU_FWD_STATE and H < HV and HV > 4 and HV <= 32 and USE_G and not USE_G_GAMMA and not USE_A
-        and BK == K and K == 128 and V == 128 and BV == 64 and BT == 64
-        and k.dtype.element_ty == tl.bfloat16 and q.dtype.element_ty == tl.bfloat16
-        and do.dtype.element_ty == tl.bfloat16
-    )
+    # with one complete K block, the AIU needs to mask only the trailing token rows
+    STAGE_DV: tl.constexpr = _M890_AIU and FULL_K_DV and HV <= 32
     if USE_A:
         p_A = A + (bos * HV + i_h) * BT + tl.arange(0, BT)[:, None] + o_t[None, :] * (HV*BT)
         b_A = tl.load(p_A, mask=m_t[None, :], other=0.0)
