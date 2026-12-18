@@ -832,6 +832,10 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
     LOAD_DO_EARLY: tl.constexpr = CARRY_DO or EARLY_DO or (
         GROUPED_DHU and USE_AIU and HV >= 12 and BK == 32 and BV == 128 and dv.dtype.element_ty == tl.bfloat16
     )
+    # On the four-block path, store each pair of key rows just before its projection.
+    PAIR_DH: tl.constexpr = (
+        GROUPED_DHU and LOAD_DO_EARLY and BV == V and BK == 32 and dh.dtype.element_ty == tl.bfloat16
+    )
     # On larger prefetch grids, issue the single K projection before storing its input gradient.
     LATE_DH: tl.constexpr = CARRY_DO and EARLY_DO and HV >= 8
     # Keep the wide value gradient available to both state updates before issuing the store.
@@ -870,7 +874,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         else:
             p_dh1 = dh + i_t_int64*HV*K*V + o_k1[:, None] * V + o_v[None, :]
             m_dh1 = m_k1[:, None] & m_v[None, :]
-        if not LATE_DH:
+        if not LATE_DH and not PAIR_DH:
             tl.store(p_dh1, b_dh1.to(p_dh1.dtype.element_ty), mask=m_dh1)
         if K > BK:
             if STATE_V_FIRST:
@@ -879,7 +883,8 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             else:
                 p_dh2 = dh + i_t_int64*HV*K*V + o_k2[:, None] * V + o_v[None, :]
                 m_dh2 = m_k2[:, None] & m_v[None, :]
-            tl.store(p_dh2, b_dh2.to(p_dh2.dtype.element_ty), mask=m_dh2)
+            if not PAIR_DH:
+                tl.store(p_dh2, b_dh2.to(p_dh2.dtype.element_ty), mask=m_dh2)
         if K > 2*BK:
             if STATE_V_FIRST:
                 p_dh3 = dh + i_t_int64*HV*K*V + o_v[:, None] * K + o_k3[None, :]
@@ -887,7 +892,8 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             else:
                 p_dh3 = dh + i_t_int64*HV*K*V + o_k3[:, None] * V + o_v[None, :]
                 m_dh3 = m_k3[:, None] & m_v[None, :]
-            tl.store(p_dh3, b_dh3.to(p_dh3.dtype.element_ty), mask=m_dh3)
+            if not PAIR_DH:
+                tl.store(p_dh3, b_dh3.to(p_dh3.dtype.element_ty), mask=m_dh3)
         if K > 3*BK:
             if STATE_V_FIRST:
                 p_dh4 = dh + i_t_int64*HV*K*V + o_v[:, None] * K + o_k4[None, :]
@@ -895,8 +901,14 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             else:
                 p_dh4 = dh + i_t_int64*HV*K*V + o_k4[:, None] * V + o_v[None, :]
                 m_dh4 = m_k4[:, None] & m_v[None, :]
-            tl.store(p_dh4, b_dh4.to(p_dh4.dtype.element_ty), mask=m_dh4)
+            if not PAIR_DH:
+                tl.store(p_dh4, b_dh4.to(p_dh4.dtype.element_ty), mask=m_dh4)
 
+        if PAIR_DH:
+            b_pair = tl.join(b_dh1.to(dh.dtype.element_ty), b_dh2.to(dh.dtype.element_ty))
+            b_pair = tl.reshape(tl.permute(b_pair, (2, 0, 1)), (2 * BK, V))
+            p_pair = dh + i_t_int64 * HV*K*V + tl.arange(0, 2 * BK)[:, None] * V + o_v[None, :]
+            tl.store(p_pair, b_pair)
         last_idx = min((i_t_int64 + 1) * BT, T) - 1
         if USE_G:
             if PREFETCH_G:
@@ -961,6 +973,10 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             else:
                 b_dv = tl.dot(b_k, b_dh2.to(b_k.dtype), b_dv)
 
+        if PAIR_DH:
+            b_pair = tl.join(b_dh3.to(dh.dtype.element_ty), b_dh4.to(dh.dtype.element_ty))
+            b_pair = tl.reshape(tl.permute(b_pair, (2, 0, 1)), (2 * BK, V))
+            tl.store(p_pair + 2 * BK * V, b_pair)
         if K > 2*BK:
             if USE_AIU and K % BK == 0:
                 b_k = tl.aiu_load(k, (t_aiu, 2*BK), (BT, BK), (T, H*K), DT_K, (1, 0))
