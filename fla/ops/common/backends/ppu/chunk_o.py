@@ -699,12 +699,19 @@ def chunk_bwd_kernel_dv_local(
     else:
         bos, eos = i_b * T, i_b * T + T
 
+    # The full key tile leaves the score projection independent of the gate differences.
+    EARLY_DECAY: tl.constexpr = (
+        _LOCAL_DV_ROWS and H < HV and HV > 4 and HV <= 16 and USE_G and not USE_G_GAMMA and not USE_A
+        and BK == K and K == 128 and BV == 64 and V == 128 and BT == 64
+        and k.dtype.element_ty == tl.bfloat16 and q.dtype.element_ty == tl.bfloat16
+        and do.dtype.element_ty == tl.bfloat16
+    )
     # Use the chunk origin for token pointers and keep the per-row offsets local.
     LOCAL_ROWS: tl.constexpr = (
         _LOCAL_DV_ROWS and H < HV and HV == 32 and K == 128 and V == 128 and BT == 64
         and do.dtype.element_ty == tl.bfloat16
     )
-    if LOCAL_ROWS:
+    if EARLY_DECAY or LOCAL_ROWS:
         bos += i_t * BT
         T -= i_t * BT
         i_t = 0
@@ -728,6 +735,8 @@ def chunk_bwd_kernel_dv_local(
             b_gamma = tl.load(g_gamma + i_h)
             b_g = b_gamma * (tl.arange(0, BT) + 1)
 
+        if EARLY_DECAY:
+            b_decay = exp2(b_g[None, :] - b_g[:, None])
         b_A = tl.zeros([BT, BT], dtype=tl.float32)
         for i_k in range(tl.cdiv(K, BK)):
             o_k = i_k * BK + tl.arange(0, BK)
@@ -738,7 +747,9 @@ def chunk_bwd_kernel_dv_local(
             b_k = tl.load(p_k, mask=m_t[:, None] & m_k[None, :], other=0.0)
             b_q = tl.load(p_q, mask=m_k[:, None] & m_t[None, :], other=0.0)
             b_A += tl.dot(b_k, b_q) * scale
-        if USE_G or USE_G_GAMMA:
+        if EARLY_DECAY:
+            b_A *= b_decay
+        elif USE_G or USE_G_GAMMA:
             b_A *= exp2(b_g[None, :] - b_g[:, None])
     m_A = (o_t[:, None] <= o_t[None, :]) & (m_t[:, None] & m_t)
     b_A = tl.where(m_A, b_A, 0).to(do.dtype.element_ty)
