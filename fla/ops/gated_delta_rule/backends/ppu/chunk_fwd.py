@@ -148,7 +148,15 @@ def _paired_tril_inverse(a, b, m_I, BC: tl.constexpr, PRECISION: tl.constexpr):
     i = tl.arange(0, BC)
     lower = (i[:, None] >= half) & (i[None, :] < half)
     pair = tl.permute(tl.join(a, b), (2, 0, 1))
-    diag = _nilpotent_inverse(-pair + tl.where(lower, pair, 0.), m_I, half, PRECISION)
+    n = -pair + tl.where(lower, pair, 0.)
+    p = n + m_I
+    n2 = tl.dot(n, n, input_precision=PRECISION)
+    # N^4 and P @ N^2 share the right operand and have no mutual dependency.
+    stack = tl.reshape(tl.permute(tl.join(n2, p), (0, 3, 1, 2)), (2, 2 * BC, BC))
+    products = tl.dot(stack, n2, input_precision=PRECISION)
+    n4, pn2 = tl.split(tl.permute(tl.reshape(products, (2, 2, BC, BC)), (0, 2, 3, 1)))
+    p = p + pn2
+    diag = p + tl.dot(p, n4, input_precision=PRECISION)
 
     # pack both X11 @ A10 @ X00 corrections on the diagonal to keep the reductions independent
     left, right = tl.split(tl.permute(tl.reshape(diag, (2, 2, half, 2, half)), (0, 2, 4, 1, 3)))
