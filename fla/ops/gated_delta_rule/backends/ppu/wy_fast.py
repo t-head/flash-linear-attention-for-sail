@@ -297,7 +297,7 @@ def prepare_wy_repr_bwd_kernel(
     )
     # three projections per key tile hide the next load with fewer pipeline stages
     SHORT_DK: tl.constexpr = (
-        _SWAP_GRID and VALUE_FIRST and HV > 12 and HV <= 32 and k.dtype.element_ty == tl.bfloat16
+        _SWAP_GRID and VALUE_FIRST and HV > 6 and HV <= 32 and k.dtype.element_ty == tl.bfloat16
         and dw.dtype.element_ty == tl.bfloat16 and du.dtype.element_ty == tl.bfloat16
     )
     # keep the chunk origin in the 64-bit pointer so row offsets stay local
