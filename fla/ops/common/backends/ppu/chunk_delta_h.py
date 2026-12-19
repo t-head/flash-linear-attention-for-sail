@@ -841,7 +841,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
     PAIR_DH: tl.constexpr = (
         GROUPED_DHU and LOAD_DO_EARLY and BV == V and BK == 32 and dh.dtype.element_ty == tl.bfloat16
     )
-    # on larger prefetch grids, issue the single K projection before storing its input gradient
+    # Keep the full state store off the critical path to the single K projection.
     LATE_DH: tl.constexpr = CARRY_DO and SINGLE_BLOCK_DO and HV >= 8
     # let both state updates consume the wide value gradient before its store
     LATE_DV: tl.constexpr = _ON_M890 and GATED_GROUPED_STATE and BK == 64 and BV == 64
@@ -849,6 +849,11 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         _ON_M890 and GATED_GROUPED_STATE and HV <= 16 and BK == 64 and BV == 32
         and q.dtype.element_ty == tl.bfloat16 and w.dtype.element_ty == tl.bfloat16
         and do.dtype.element_ty == tl.bfloat16
+    )
+    # One full key block lets us interleave the two state stores with gate and key loads.
+    STAGGER_ROWS: tl.constexpr = (
+        USE_AIU and GATED_GROUPED_STATE and LATE_DH
+        and q.dtype.element_ty == tl.bfloat16 and dh.dtype.element_ty == tl.bfloat16
     )
     # empty sequences have no tail to load
     if CARRY_DO or (PREFETCH_G and USE_G):
@@ -910,6 +915,12 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             b_pair = tl.reshape(tl.permute(b_pair, (2, 0, 1)), (2 * BK, V))
             p_pair = dh + i_t_int64 * HV*K*V + tl.arange(0, 2 * BK)[:, None] * V + o_v[None, :]
             tl.store(p_pair, b_pair)
+        if STAGGER_ROWS:
+            part = tl.permute(tl.reshape(b_dh1.to(dh.dtype.element_ty), (2, BK // 2, BV)), (1, 2, 0))
+            first_rows, rest_rows = tl.split(part)
+            rows = tl.arange(0, BK // 2)
+            p_first = dh + i_t_int64 * (HV*K*V) + rows[:, None] * V + o_v[None, :]
+            tl.store(p_first, first_rows)
         last_idx = min((i_t_int64 + 1) * BT, T) - 1
         if USE_G:
             if PREFETCH_G:
@@ -950,6 +961,8 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         if USE_GK:
             o_k1 = tl.arange(0, BK)
             b_gk_last1 = tl.load(gk + last_idx * HV*K + o_k1, mask=(o_k1 < K), other=0.).to(tl.float32)
+        if STAGGER_ROWS:
+            tl.store(p_first + (BK // 2) * V, rest_rows)
         if STATE_V_FIRST:
             b_dv = tl.dot(b_k, tl.trans(b_dh1).to(b_k.dtype))
         else:
@@ -958,7 +971,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             b_local = b_next_local
             p_local = dv + tl.maximum(o_t - BT, 0)[:, None] * (HV*V) + o_v[None, :]
             b_next_local = tl.load(p_local, mask=(o_t >= BT)[:, None] & m_v[None, :], other=0.0)
-        if LATE_DH:
+        if LATE_DH and not STAGGER_ROWS:
             tl.store(p_dh1, b_dh1.to(p_dh1.dtype.element_ty), mask=m_dh1)
 
         if K > BK:
