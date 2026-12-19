@@ -314,6 +314,14 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         and w.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
     )
 
+    # Share a chunk-local row count between the mask and the last gate index.
+    LOCAL_ROWS: tl.constexpr = (
+        _ON_M890 and GROUPED_STATE and USE_AIU and USE_G and not USE_GK and STORE_FINAL_STATE
+        and BK == 64 and BV == 32 and HV > 20 and HV <= 32 and w.dtype.element_ty == tl.bfloat16
+        and v.dtype.element_ty == tl.bfloat16
+    )
+    if LOCAL_ROWS:
+        tail = (T - (NT - 1) * BT).to(tl.int32)
     for i_t in range(NT):
         i_t_int64 = i_t.to(tl.int64)
         # aiu_load takes 32-bit offsets, while the varlen loop index is int64
@@ -326,7 +334,11 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         else:
             row = o_t
             start = 0
-        m_t = o_t < T
+        if LOCAL_ROWS:
+            valid = tl.where(i_t_int64 < NT - 1, BT, tail)
+            m_t = tl.arange(0, BT) < valid
+        else:
+            m_t = o_t < T
         if STATE_V_FIRST:
             p_h1 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k1[None, :]
             m_h1 = m_v[:, None] & m_k1[None, :]
@@ -368,7 +380,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         if PAIR_STATE and not PAIR_NARROW and not PAIR_LATE:
             b_state = tl.reshape(tl.permute(tl.join(b_h1, b_h2), (2, 0, 1)), (K, BV))
             tl.store(p_state, b_state.to(p_state.dtype.element_ty))
-        last_idx = min((i_t + 1) * BT, T) - 1
+        if LOCAL_ROWS:
+            last_idx = i_t_int64 * BT + valid - 1
+        else:
+            last_idx = min((i_t + 1) * BT, T) - 1
         if CARRY_V or CARRY_G:
             # the unused final prefetch masks token rows and clamps the scalar gate index
             o_tn = o_t + BT
