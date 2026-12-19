@@ -134,7 +134,7 @@ def recompute_w_u_fwd_kernel(
         SWAP_GRID and USE_G and HV <= 6 and HV >= 3 * H and BT == 64 and K == 128 and V == 128
         and BK == K and BV == V and k.dtype.element_ty == tl.bfloat16
     )
-    # keep the chunk origin in the 64-bit pointer so row offsets stay local
+    # keep the chunk base in the pointer so row offsets stay local
     if LOCAL_ROWS:
         bos += i_t * BT
         T -= i_t * BT
@@ -146,13 +146,12 @@ def recompute_w_u_fwd_kernel(
     p_b = beta + bos*HV + i_h + o_t * HV
     b_b = tl.load(p_b, mask=m_t, other=0.0)
 
-    # hide the gate read for the key projection behind the full-width value projection
+    # overlap the gate load with the full-width value projection
     EARLY_GATE: tl.constexpr = _ON_810E and H < HV and BV == 128 and V == 128 and K == 128 and BT == 64
     if USE_G and EARLY_GATE:
         p_g = g + (bos*HV + i_h) + o_t * HV
         b_g = exp2(tl.load(p_g, mask=m_t, other=0.0))
 
-    # rebase the shared inverse tile to keep the AIU row offset in range
     if _AIU_WY and H < HV and HV <= 32 and BT == 64 and BK == 64 and BV == 64 and A.dtype.element_ty == tl.bfloat16:
         p_A = A + ((bos + i_t * BT) * HV + i_h) * BT
         b_A = tl.aiu_load(p_A, (0, 0), (BT, BT), (T - i_t * BT, HV*BT), tl.bfloat16, (1, 0))
@@ -160,7 +159,7 @@ def recompute_w_u_fwd_kernel(
         p_A = A + (bos*HV + i_h) * BT + o_t[:, None] * (HV*BT) + o_A[None, :]
         b_A = tl.load(p_A, mask=m_A, other=0.0)
 
-    # reuse the inverse tile for both products before loading the next columns
+    # reuse the inverse tile for both projections of each column block
     if (
         SWAP_GRID and H < HV and HV > 16 and HV <= 32 and USE_G and K == 128 and V == 128 and BT == 64
         and BK == 64 and BV == BK and A.dtype.element_ty == tl.bfloat16
@@ -290,17 +289,15 @@ def prepare_wy_repr_bwd_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    # overlap the value projection with preparation of the scaled dA operand
     VALUE_FIRST: tl.constexpr = (
         _VALUE_FIRST and USE_G and H < HV and BT == 64 and K == 128 and V == 128
         and BK == 32 and BV == 16 and v.dtype.element_ty == tl.bfloat16
     )
-    # three projections per key tile hide the next load with fewer pipeline stages
+    # three products per key tile cover the next load with a shorter pipeline
     SHORT_DK: tl.constexpr = (
         _SWAP_GRID and VALUE_FIRST and HV > 6 and HV <= 32 and k.dtype.element_ty == tl.bfloat16
         and dw.dtype.element_ty == tl.bfloat16 and du.dtype.element_ty == tl.bfloat16
     )
-    # keep the chunk origin in the 64-bit pointer so row offsets stay local
     LOCAL_WY: tl.constexpr = VALUE_FIRST and HV <= 12 and k.dtype.element_ty == tl.bfloat16
     STORE_DV_EARLY: tl.constexpr = _ON_810E and LOCAL_WY
     if LOCAL_WY:
@@ -414,7 +411,7 @@ def prepare_wy_repr_bwd_kernel(
 
         tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_k)
 
-    # defer row offsets to avoid carrying a 64-bit index vector through the last key loop
+    # compute row offsets after the key loop to shorten their live range
     if SHORT_DK:
         row_base = (bos + i_t * BT) * HV + i_h
         row_offsets = o_A * HV

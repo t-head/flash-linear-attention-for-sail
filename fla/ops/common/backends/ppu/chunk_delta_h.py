@@ -251,30 +251,26 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     GROUPED_STATE: tl.constexpr = (
         H < HV and not STATE_V_FIRST and K == 128 and V == 128 and BT == 64 and k.dtype.element_ty == tl.bfloat16
     )
-    # Carry the next gate over the update once the narrow grids stop staging the value first.
+    # narrow tiles leave room to prefetch the next gate across the state update
     REPLAY_NARROW: tl.constexpr = (
         _ON_M890 and GROUPED_STATE and not STORE_FINAL_STATE and USE_G and not USE_GK and USE_AIU
         and PREFETCH_NARROW_G and BK == 128 and BV == 16 and HV >= 8 and HV <= 10
         and w.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
     )
-    # narrow tiles leave room to retain the output across the state update
     DEFER_VALUE: tl.constexpr = REPLAY_NARROW or (
         _ON_M890 and GROUPED_STATE and STORE_FINAL_STATE
         and ((BK == 128 and BV == 16 and HV <= 8) or (BK == 64 and BV == 32 and HV <= 20))
     )
-    # a deferred store keeps the current value live, so only narrow 810E tiles also carry the next value
     CARRY_V: tl.constexpr = PREFETCH_V and BV <= 16
-    # overlap decay with the two weight projections on the two-warp tile
     EARLY_DECAY: tl.constexpr = (
         PREPARE_DECAY and CARRY_V and STORE_FINAL_STATE and USE_G and not USE_GK and not STATE_V_FIRST
         and K == 128 and V == 128 and BK == 64 and BT == 64 and k.dtype.element_ty == tl.bfloat16
     )
-    # limit the gate live range on eight-warp and legacy BV=16 tiles
+
     PREFETCH_G: tl.constexpr = DEFER_VALUE and (BV == 32 or PREFETCH_NARROW_G)
-    # on medium grids, avoid keeping the next gate live across both projections
+    # avoid holding the next gate across both projections during recomputation
     LOCAL_GATE: tl.constexpr = HV > 8 and HV <= 16 and BK == 64 and USE_G and not USE_GK
     RECOMPUTE_GATE: tl.constexpr = _ON_M890 and GROUPED_STATE and not STORE_FINAL_STATE and BV == 32 and not LOCAL_GATE
-    # decay the first state tile while the second projection runs
     DECAY_H1_EARLY: tl.constexpr = RECOMPUTE_GATE and USE_G and not USE_GK and BK == 64
     MID_RECOMPUTE: tl.constexpr = DECAY_H1_EARLY and HV <= 20
     CARRY_G: tl.constexpr = USE_G and (CARRY_V or PREFETCH_G or RECOMPUTE_GATE)
@@ -292,7 +288,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_g0 = g + (bos * HV + i_h).to(tl.int64) + o_t0 * HV
             b_g_reg = tl.load(p_g0, mask=m_t0, other=0.0).to(tl.float32)
 
-    # pair full K blocks only when both stores cover the same complete value tile
+    # a paired store covers two complete key blocks at the same value offset
     PAIR_STATE: tl.constexpr = (
         _ON_810E and GROUPED_STATE and BK == 64 and USE_G and not USE_GK and h.dtype.element_ty == tl.bfloat16
         and (
@@ -303,30 +299,27 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     )
     PAIR_NARROW: tl.constexpr = PAIR_STATE and BV == 16 and not PREPARE_DECAY
     PAIR_LATE: tl.constexpr = PAIR_STATE and BV == V and not STORE_FINAL_STATE
-    # let each projection consume its state tile before the store on larger grids
     LATE_STATE: tl.constexpr = not PAIR_STATE and (
         _ON_810E and GROUPED_STATE and BK == 64 and HV > 8 and HV <= 32
         and (BV == 16 or (BV == 128 and not STORE_FINAL_STATE))
     )
-    # overlap the next gate read with the second projection during recomputation
     DEFER_GATE_READ: tl.constexpr = (
         _ON_810E and GROUPED_STATE and BK == 64 and HV <= 32 and not STORE_FINAL_STATE
         and CARRY_V and BV == 16 and USE_G and not USE_GK
     )
-    # hide the full weight load behind the state store on small recompute grids
+
     STAGE_RECOMPUTE: tl.constexpr = (
         _ON_M890 and GROUPED_STATE and not STORE_FINAL_STATE and HV > 4 and HV < 8
         and USE_AIU and BK == 128 and BV == 16 and USE_G and not USE_GK
         and w.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
     )
 
-    # On narrow grids, issue alternate row groups during the weight transfer.
     STAGGER_STATE: tl.constexpr = (
         _ON_M890 and GROUPED_STATE and USE_AIU and PREFETCH_NARROW_G and USE_G and not USE_GK
         and BK == 128 and BV == 16 and HV > 4 and HV < 8 and w.dtype.element_ty == tl.bfloat16
         and v.dtype.element_ty == tl.bfloat16 and h.dtype.element_ty == tl.bfloat16
     )
-    # Share a chunk-local row count between the mask and the last gate index.
+    # share the tail bound between the token mask and the last gate index
     LOCAL_ROWS: tl.constexpr = (
         _ON_M890 and GROUPED_STATE and USE_AIU and USE_G and not USE_GK and STORE_FINAL_STATE
         and BK == 64 and BV == 32 and HV > 20 and HV <= 32 and w.dtype.element_ty == tl.bfloat16
@@ -339,7 +332,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         # aiu_load takes 32-bit offsets, while the varlen loop index is int64
         t_aiu = (i_t * BT).to(tl.int32)
         o_t = i_t_int64 * BT + tl.arange(0, BT)
-        # share the 64-bit chunk origin between the value load and the recomputed value store
+        # share the 64-bit chunk base between the value load and store
         if MID_RECOMPUTE:
             row = tl.arange(0, BT)
             start = i_t_int64 * BT
@@ -360,6 +353,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         if STAGE_RECOMPUTE:
             b_w = tl.aiu_load(w, (t_aiu, 0), (BT, BK), (T, HV*K), DT_W, (1, 0))
         if STAGGER_STATE:
+            # alternate row groups when saving the final state, otherwise write contiguous halves
             ROWS: tl.constexpr = 16 if STORE_FINAL_STATE else 64
             blocks = tl.reshape(b_h1.to(h.dtype.element_ty), (BK // (2 * ROWS), 2, ROWS, BV))
             blocks = tl.reshape(tl.permute(blocks, (0, 2, 3, 1)), (BK // 2, BV, 2))
@@ -406,7 +400,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         else:
             last_idx = min((i_t + 1) * BT, T) - 1
         if CARRY_V or CARRY_G:
-            # the unused final prefetch masks token rows and clamps the scalar gate index
+            # mask the final prefetch and clamp its scalar gate index
             o_tn = o_t + BT
             m_tn = o_tn < T
             if CARRY_V:
@@ -430,7 +424,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_decay = tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
 
         if PAIR_NARROW:
-            # cast before packing so the narrow store stays in BF16 while the gate reads complete
+            # cast before packing to keep the paired tile in bf16
             b_paired = tl.join(b_h1.to(p_state.dtype.element_ty), b_h2.to(p_state.dtype.element_ty))
             b_state = tl.reshape(tl.permute(b_paired, (2, 0, 1)), (K, BV))
             tl.store(p_state, b_state)
@@ -490,7 +484,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 b_v = tl.dot(b_w, tl.trans(b_h4).to(DT_W), b_v)
             else:
                 b_v = tl.dot(b_w, b_h4.to(DT_W), b_v)
-        # both wide projections can consume their state operands before the recompute store
         if PAIR_LATE:
             b_state = tl.reshape(tl.permute(tl.join(b_h1, b_h2), (2, 0, 1)), (K, BV))
             tl.store(p_state, b_state.to(p_state.dtype.element_ty))
@@ -560,7 +553,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_h1 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
         else:
             b_h1 = tl.dot(b_k, b_v.to(DT_K), b_h1)
-        # overlap the value store with the second key update
         if SAVE_NEW_VALUE and MID_RECOMPUTE:
             tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
         if K > BK:
@@ -844,41 +836,36 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         and q.dtype.element_ty == tl.bfloat16 and w.dtype.element_ty == tl.bfloat16
         and do.dtype.element_ty == tl.bfloat16
     )
-    # on small grids, carry both derivatives across the two key projections
+    # narrow tiles can prefetch both do and dv for the previous chunk
     CARRY_BOTH: tl.constexpr = (
         GROUPED_DHU and HV <= 8 and BK == 64 and BV == 16 and dv.dtype.element_ty == tl.bfloat16
     )
-    # one K block leaves room to overlap the narrow do load with the dv projection
     SINGLE_BLOCK_DO: tl.constexpr = _ON_M890 and K == BK and BK == 128 and BV == 16 and BT == 64 and V == 128
     PREFETCH_G: tl.constexpr = SINGLE_BLOCK_DO and H < HV
-    # narrow tiles can carry just the output gradient on two-way grouped grids
     CARRY_DO: tl.constexpr = CARRY_BOTH or (
         _ON_M890 and HV == 2 * H and HV >= 6 and HV <= 12 and BV == 16 and BT == 64 and K == 128 and V == 128
         and not STATE_V_FIRST and do.dtype.element_ty == tl.bfloat16
     )
-    # four key projections can hide the full-width output gradient load
     LOAD_DO_EARLY: tl.constexpr = CARRY_DO or SINGLE_BLOCK_DO or (
         GROUPED_DHU and USE_AIU and HV >= 12 and BK == 32 and BV == 128 and dv.dtype.element_ty == tl.bfloat16
     )
-    # store each pair of key blocks just before its projections
+
     PAIR_DH: tl.constexpr = (
         GROUPED_DHU and LOAD_DO_EARLY and BV == V and BK == 32 and dh.dtype.element_ty == tl.bfloat16
     )
-    # Keep the full state store off the critical path to the single K projection.
     LATE_DH: tl.constexpr = CARRY_DO and SINGLE_BLOCK_DO and HV >= 8
-    # let both state updates consume the wide value gradient before its store
     LATE_DV: tl.constexpr = _ON_M890 and GATED_GROUPED_STATE and BK == 64 and BV == 64
     SHARE_SIGNED_DV: tl.constexpr = (
         _ON_M890 and GATED_GROUPED_STATE and HV <= 16 and BK == 64 and BV == 32
         and q.dtype.element_ty == tl.bfloat16 and w.dtype.element_ty == tl.bfloat16
         and do.dtype.element_ty == tl.bfloat16
     )
-    # One full key block lets us interleave the two state stores with gate and key loads.
+    # interleave the two halves of the state gradient with gate and key loads
     STAGGER_ROWS: tl.constexpr = (
         USE_AIU and GATED_GROUPED_STATE and LATE_DH
         and q.dtype.element_ty == tl.bfloat16 and dh.dtype.element_ty == tl.bfloat16
     )
-    # empty sequences have no tail to load
+
     if CARRY_DO or (PREFETCH_G and USE_G):
         t_last = tl.maximum(NT - 1, 0).to(tl.int64) * BT + tl.arange(0, BT)
     if CARRY_BOTH:
@@ -949,7 +936,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             if PREFETCH_G:
                 bg_last = b_end
                 b_g = b_prefetch
-                # all chunks before the tail have BT valid rows
+                # only the last chunk can be partial
                 prev = tl.maximum(o_t - BT, 0)
                 end = tl.maximum(i_t_int64 * BT - 1, 0)
                 b_prefetch = tl.load(p_gate + prev * HV, mask=o_t >= BT, other=0.0).to(tl.float32)
@@ -1049,12 +1036,10 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 
         if not LATE_DV:
             tl.store(p_dv2, b_dv.to(p_dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
-        # negate the narrower operand once and reuse it across both key blocks
+        # negate dv once for both key blocks
         if SHARE_SIGNED_DV:
             b_signed_dv = -b_dv.to(w.dtype.element_ty)
 
-        # Update dh
-        # keep scale on the fp32 result to avoid fp16 overflow for large custom scales
         if not LOAD_DO_EARLY:
             b_do = tl.load(p_do, mask=m_t[:, None] & m_v[None, :], other=0.0, eviction_policy='evict_first')
             if USE_G:
@@ -1070,13 +1055,10 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
                 b_dh1 *= exp2(b_gk_last1)[None, :]
             else:
                 b_dh1 *= exp2(b_gk_last1[:, None])
+        # apply scale after the dot to preserve fp32 range
         if STATE_V_FIRST:
-            # keep the stock transposed subtraction on this path: the two dots already
-            # produce the [K, V] tile and only the final add needs the transpose
             b_dh1 += tl.trans(tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype)))
         else:
-            # keep `scale` on the q @ do result (see the b_do load above) and chain only
-            # the w @ dv term onto the fp32 accumulator
             b_dh1 += tl.dot(b_q, b_do.to(b_q.dtype)) * scale
             if SHARE_SIGNED_DV:
                 b_dh1 = tl.dot(b_w, b_signed_dv, acc=b_dh1)
