@@ -18,13 +18,16 @@ import triton.language as tl
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import AutotuneKey, fla_cache_autotune
 from fla.ops.utils.op import exp2, unflatten_program_id
-from fla.ops.utils.ppu import sum_group_heads
+from fla.ops.utils.ppu import _IS_AIU_ENABLED, sum_group_heads
 from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 
 # Minimum BK value in chunk_bwd_kernel_dqkwg autotune configs.
 # Must match the smallest BK in the autotune configs below.
 # Used to allocate dg with NK_MAX = cdiv(K, BK_MIN) slices.
 _DQKWG_BK_MIN = 64
+_REDUCE_GRAD = tl.constexpr(IS_PPU_M890 or IS_PPU_810E)
+_M890_AIU = tl.constexpr(IS_PPU_M890 and _IS_AIU_ENABLED)
+_ON_810E = tl.constexpr(IS_PPU_810E)
 
 
 @triton.heuristics({
@@ -69,9 +72,20 @@ def chunk_fwd_kernel_o(
     IS_VARLEN: tl.constexpr,
     FOLD_O_SCALE: tl.constexpr,
 ):
+    AIU_STATE: tl.constexpr = (
+        _M890_AIU and not STATE_V_FIRST and h.dtype.element_ty == tl.bfloat16
+        and BT == 64 and K == 128 and BK == 32 and V == 128 and BV == V
+    )
+    QK_FIRST: tl.constexpr = AIU_STATE and H < HV and USE_G and q.dtype.element_ty == tl.bfloat16
+
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
+    HEAD_MAJOR: tl.constexpr = QK_FIRST and HV >= 6 and HV <= 32 and k.dtype.element_ty == tl.bfloat16
+    if HEAD_MAJOR:
+        # schedule adjacent value heads together to reuse their shared Q/K rows
+        index = i_h * tl.num_programs(0).to(tl.int64) + i_t
+        i_t, i_h = index // HV, index % HV
 
     if IS_VARLEN:
         i_tg = i_t
@@ -84,6 +98,15 @@ def chunk_fwd_kernel_o(
         i_tg = i_b * NT + i_t
         bos, eos = i_b * T, i_b * T + T
 
+    # keep the global state index when rebasing token pointers
+    if HEAD_MAJOR or (
+        _ON_810E and H < HV and HV >= 8 and HV <= 32 and BT == 64 and K == 128 and V == 128
+        and k.dtype.element_ty == tl.bfloat16
+    ):
+        bos += i_t * BT
+        T -= i_t * BT
+        i_t = 0
+
     q += (bos * H + i_h // (HV // H)) * K
     k += (bos * H + i_h // (HV // H)) * K
     v += (bos * HV + i_h) * V
@@ -92,7 +115,6 @@ def chunk_fwd_kernel_o(
 
     b_o = tl.zeros([BT, BV], dtype=tl.float32)
     b_A = tl.zeros([BT, BT], dtype=tl.float32)
-
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
     o_v = i_v * BV + tl.arange(0, BV)
@@ -111,15 +133,21 @@ def chunk_fwd_kernel_o(
         b_q = tl.load(p_q, mask=m_t[:, None] & m_k[None, :], other=0.0)
         # [BK, BT]
         b_k = tl.load(p_k, mask=m_k[:, None] & m_t[None, :], other=0.0)
-        b_h = tl.load(p_h, mask=m_h, other=0.0)
+        if AIU_STATE:
+            b_h = tl.aiu_load(h, (i_k * BK, 0), (BK, BV), (K, V), tl.bfloat16, (1, 0))
+        else:
+            b_h = tl.load(p_h, mask=m_h, other=0.0)
 
+        # overlap the independent QK product with the state load
+        if QK_FIRST:
+            b_A = tl.dot(b_q, b_k, b_A)
         # [BT, BK] @ [BK, BV] -> [BT, BV]
         if STATE_V_FIRST:
             b_o = tl.dot(b_q, tl.trans(b_h), b_o)
         else:
             b_o = tl.dot(b_q, b_h, b_o)
-        # [BT, BK] @ [BK, BT] -> [BT, BT]
-        b_A = tl.dot(b_q, b_k, b_A)
+        if not QK_FIRST:
+            b_A = tl.dot(b_q, b_k, b_A)
 
     if USE_G:
         g += bos * HV + i_h
@@ -138,7 +166,14 @@ def chunk_fwd_kernel_o(
     p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
     p_o = o + o_t[:, None] * (HV*V) + o_v[None, :]
 
-    b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
+    if (
+        _M890_AIU and H < HV and HV <= 32 and BK == 32 and V == BV and V == 128
+        and K == 128 and BT == 64 and v.dtype.element_ty == tl.bfloat16
+    ):
+        p_rows = v + i_t * BT * (HV*V)
+        b_v = tl.aiu_load(p_rows, (0, 0), (BT, BV), (T - i_t * BT, HV*V), tl.bfloat16, (1, 0))
+    else:
+        b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
     if FOLD_O_SCALE:
         # Accumulate A@v into b_o and scale the sum once, so a second [BT, BV]
         # fp32 temporary is not live alongside the inter-chunk accumulator.
@@ -410,9 +445,22 @@ def chunk_bwd_kernel_dqkwg(
     HOIST: tl.constexpr = HOIST_DG.value and (V.value > BV.value)
 
     all = (B * T).to(tl.int64)
+    WIDE_GROUP: tl.constexpr = (
+        _ON_810E and USE_G and not USE_DW and not STATE_V_FIRST and H < HV and HV <= 32
+        and K == 128 and V == 128 and BT == 64 and BK == K and BV == V
+        and q.dtype.element_ty == tl.bfloat16 and k.dtype.element_ty == tl.bfloat16
+        and v.dtype.element_ty == tl.bfloat16 and do.dtype.element_ty == tl.bfloat16
+    )
+    EARLY_STATE: tl.constexpr = WIDE_GROUP and IS_VARLEN and not USE_G_GAMMA
     if IS_VARLEN:
         i_tg = i_t
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        # the global chunk index locates both states before the sequence bounds are known
+        if EARLY_STATE:
+            state_start = (i_tg.to(tl.int64) * HV + i_h) * K*V
+            state_offsets = tl.arange(0, BV)[:, None] + tl.arange(0, BK)[None, :] * V
+            early_h = tl.load(h + state_start + state_offsets, cache_modifier='.cg')
+            early_dh = tl.load(dh + state_start + state_offsets, cache_modifier='.cg')
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
         NT = tl.cdiv(T, BT)
@@ -457,12 +505,11 @@ def chunk_bwd_kernel_dqkwg(
     m_k = o_k < K
     m_qk = m_t[:, None] & m_k[None, :]
     if not QK_EPILOGUE:
-        # Pre-load q, k before the V loop to overlap their loads with the V-loop MMAs
-        # (they are only consumed in the gated branches after the loop).
         p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
         p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
-        b_q = tl.load(p_q, mask=m_qk, other=0.0)
-        b_k = tl.load(p_k, mask=m_qk, other=0.0)
+        if not WIDE_GROUP:
+            b_q = tl.load(p_q, mask=m_qk, other=0.0)
+            b_k = tl.load(p_k, mask=m_qk, other=0.0)
     for i_v in range(tl.cdiv(V, BV)):
         o_v = i_v * BV + tl.arange(0, BV)
         m_v = o_v < V
@@ -480,8 +527,11 @@ def chunk_bwd_kernel_dqkwg(
         b_v = tl.load(p_v, mask=m_hv, other=0.0, cache_modifier='.cg')
         b_do = tl.load(p_do, mask=m_hv, other=0.0, cache_modifier='.cg')
         # [BV, BK]
-        b_h = tl.load(p_h, mask=m_h, other=0.0, cache_modifier='.cg')
-        b_dh = tl.load(p_dh, mask=m_h, other=0.0, cache_modifier='.cg')
+        if EARLY_STATE:
+            b_h, b_dh = early_h, early_dh
+        else:
+            b_h = tl.load(p_h, mask=m_h, other=0.0, cache_modifier='.cg')
+            b_dh = tl.load(p_dh, mask=m_h, other=0.0, cache_modifier='.cg')
         if USE_G:
             if HOIST:
                 b_hd += b_h * b_dh
@@ -529,17 +579,28 @@ def chunk_bwd_kernel_dqkwg(
         b_dg_last *= exp2(b_g_last)
 
         b_ds = tl.where(m_A, b_ds * exp2(b_g[:, None] - b_g[None, :]) * scale, 0)
+        if WIDE_GROUP:
+            b_k = tl.load(p_k, mask=m_qk, other=0.0)
         b_ds = b_ds.to(b_k.dtype)
-        # MMA1: fold the ds@k term into the scaled dq before the dg reduction
+        if WIDE_GROUP:
+            # finish the key reduction before loading the query tile
+            b_dk = b_dk * tl.where(m_t, exp2(-b_g + b_g_last), 0)[:, None]
+            b_dg_last += tl.sum(b_dk * b_k)
         b_dq = b_dq * b_g_exp[:, None] * scale + _gated_qk_dot(b_ds, b_k)
-        b_dg = tl.sum(b_q * b_dq, axis=1)
+        if WIDE_GROUP:
+            b_q = tl.load(p_q, mask=m_qk, other=0.0)
+        if not _REDUCE_GRAD:
+            b_dg = tl.sum(b_q * b_dq, axis=1)
 
-        # scale dk and accumulate b_dg_last before MMA2
-        b_dk = b_dk * tl.where(m_t, exp2(-b_g + b_g_last), 0)[:, None]
-        b_dg_last += tl.sum(b_dk * b_k)
-        # MMA2
+        if not WIDE_GROUP:
+            b_dk = b_dk * tl.where(m_t, exp2(-b_g + b_g_last), 0)[:, None]
+            b_dg_last += tl.sum(b_dk * b_k)
         b_dk += _gated_qk_dot(tl.trans(b_ds), b_q)
-        b_dg -= tl.sum(b_k * b_dk, axis=1)
+        if _REDUCE_GRAD:
+            # combine the fp32 terms before the cross-warp reduction
+            b_dg = tl.sum(b_q * b_dq - b_k * b_dk, axis=1)
+        else:
+            b_dg -= tl.sum(b_k * b_dk, axis=1)
 
         p_dg = dg + o_t * HV
         # reverse cumsum runs in a separate kernel to avoid a Triton compiler issue.
@@ -646,6 +707,22 @@ def chunk_bwd_kernel_dv_local(
     else:
         bos, eos = i_b * T, i_b * T + T
 
+    FULL_K_DV: tl.constexpr = (
+        H < HV and HV > 4 and USE_G and not USE_G_GAMMA and not USE_A
+        and BK == K and K == 128 and BV == 64 and V == 128 and BT == 64
+        and k.dtype.element_ty == tl.bfloat16 and q.dtype.element_ty == tl.bfloat16
+        and do.dtype.element_ty == tl.bfloat16
+    )
+    EARLY_DECAY: tl.constexpr = _ON_810E and FULL_K_DV and HV <= 16
+    LOCAL_ROWS: tl.constexpr = (
+        _ON_810E and H < HV and HV == 32 and K == 128 and V == 128 and BT == 64
+        and do.dtype.element_ty == tl.bfloat16
+    )
+    if EARLY_DECAY or LOCAL_ROWS:
+        bos += i_t * BT
+        T -= i_t * BT
+        i_t = 0
+
     q += (bos * H + i_h // (HV // H)) * K
     k += (bos * H + i_h // (HV // H)) * K
     do += (bos * HV + i_h) * V
@@ -653,6 +730,8 @@ def chunk_bwd_kernel_dv_local(
 
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
+    # a full key tile needs masking only along the token axis
+    STAGE_DV: tl.constexpr = _M890_AIU and FULL_K_DV and HV <= 32
     if USE_A:
         p_A = A + (bos * HV + i_h) * BT + tl.arange(0, BT)[:, None] + o_t[None, :] * (HV*BT)
         b_A = tl.load(p_A, mask=m_t[None, :], other=0.0)
@@ -665,17 +744,27 @@ def chunk_bwd_kernel_dv_local(
             b_gamma = tl.load(g_gamma + i_h)
             b_g = b_gamma * (tl.arange(0, BT) + 1)
 
+        if EARLY_DECAY:
+            b_decay = exp2(b_g[None, :] - b_g[:, None])
         b_A = tl.zeros([BT, BT], dtype=tl.float32)
         for i_k in range(tl.cdiv(K, BK)):
-            o_k = i_k * BK + tl.arange(0, BK)
-            m_k = o_k < K
-            p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
-            p_q = q + o_k[:, None] + o_t[None, :] * (H*K)
-
-            b_k = tl.load(p_k, mask=m_t[:, None] & m_k[None, :], other=0.0)
-            b_q = tl.load(p_q, mask=m_k[:, None] & m_t[None, :], other=0.0)
+            if STAGE_DV:
+                row = i_t * BT
+                p_k = k + row * (H*K)
+                p_q = q + row * (H*K)
+                b_k = tl.aiu_load(p_k, (0, 0), (BT, BK), (T - row, H*K), tl.bfloat16, (1, 0))
+                b_q = tl.aiu_load(p_q, (0, 0), (BK, BT), (H*K, T - row), tl.bfloat16, (0, 1))
+            else:
+                o_k = i_k * BK + tl.arange(0, BK)
+                m_k = o_k < K
+                p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
+                p_q = q + o_k[:, None] + o_t[None, :] * (H*K)
+                b_k = tl.load(p_k, mask=m_t[:, None] & m_k[None, :], other=0.0)
+                b_q = tl.load(p_q, mask=m_k[:, None] & m_t[None, :], other=0.0)
             b_A += tl.dot(b_k, b_q) * scale
-        if USE_G or USE_G_GAMMA:
+        if EARLY_DECAY:
+            b_A *= b_decay
+        elif USE_G or USE_G_GAMMA:
             b_A *= exp2(b_g[None, :] - b_g[:, None])
     m_A = (o_t[:, None] <= o_t[None, :]) & (m_t[:, None] & m_t)
     b_A = tl.where(m_A, b_A, 0).to(do.dtype.element_ty)
