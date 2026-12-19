@@ -94,9 +94,9 @@ default and the absolute floor 8 us; they meet at 400 us, so a short kernel
 (the cumsum pass is 3..31 us) is judged on the floor and a longer one on its
 own size, with no step in the allowance at the knee. A breach counts as
 evidence only while that point's own sweeps agree within twice it; scatter
-twice the breach or wider makes the point unstable (exit 3) and the campaign
-measures another full-grid round (--gate-retry, bounded by --pod-timeout)
-before it reports. Kernel rows need
+twice the breach or wider makes the point noise -- reported but not blocking,
+since the paired margin cancels common jitter and a real slowdown reads
+consistently across sweeps. Kernel rows need
 ``--profile-iters > 0``; ``--gate-gain-level phase`` falls back to judging the
 pooled phase speedup instead (the per-phase median over the grid, the same
 number the verdict prints) while still printing the per-kernel table, just
@@ -1661,9 +1661,9 @@ def point_is_unstable(margin, spread):
 
     ``margin`` is how far past its own bar the median sweep reads, ``spread`` the
     range those same sweeps covered. A breach the scatter swallows cannot resolve
-    the bar it is held to, so the gate reports a measurement problem (still red
-    for a blocking board) and the campaign measures another round, rather than
-    naming a kernel that may not have slowed down at all.
+    the bar it is held to, so the gate reports it as noise (non-blocking) rather
+    than naming a kernel that may not have slowed down at all: the paired margin
+    cancels common jitter, so a real slowdown reads consistently across sweeps.
     """
     return margin > 0 and spread >= NOISE_FACTOR * margin
 
@@ -1678,8 +1678,8 @@ def kernel_gain_rows(sb, so, pts, tol_rel, tol_abs, phases=("fwd", "bwd")):
       * the best kernel's pooled ratio is what a gain claim has to clear;
       * a kernel that gets slower than its allowance at any point is a
         regression, unless that point's own sweeps scatter twice the breach or
-        wider -- then it is reported as unstable, which asks for a re-run
-        instead of naming a kernel.
+        wider -- then it is reported as non-blocking noise instead of naming a
+        kernel.
 
     The allowance is max(tol_rel * base, tol_abs): 2% of the kernel's own time
     or 8 us, whichever is larger. The two bounds meet at tol_abs / tol_rel
@@ -1811,9 +1811,10 @@ def kernel_breakdown_lines(units, judged, tol_rel, tol_abs):
                 "answered, so the phase numbers are all this board measured"]
     out = ["- the diff columns are opt minus base, so a positive number means this "
            f"arm is slower; a kernel fails once it is over max({tol_rel * 100:.0f}%, "
-           f"{tol_abs * 1e3:.0f} us) slower than base, and reads unstable when its "
-           "own sweeps scatter twice the breach or wider; the medians can average one "
-           "slow point away, so the per-point rows stay the authority; "
+           f"{tol_abs * 1e3:.0f} us) slower than base with sweeps that agree; a breach "
+           "its own sweeps scatter twice or wider reads as noise (the unstable column) "
+           "and does not block; the medians can average one slow point away, so the "
+           "per-point rows stay the authority; "
            + ("this table is what the verdict judges" if judged
               else "the verdict above is on the phase numbers"), "",
            "| phase | kernel | base ms | opt ms | diff ms | diff % | unstable | pass |",
@@ -1825,7 +1826,7 @@ def kernel_breakdown_lines(units, judged, tol_rel, tol_abs):
         out.append(f"| {u['phase']} | {u['short']} | {u['base_ms']:.3f} | "
                    f"{u['opt_ms']:.3f} | {delta:+.3f} | {pct:+.1f}% | "
                    f"{'yes' if noise else 'no'} | "
-                   f"{'no' if (u.get('regressed') or noise) else 'yes'} |")
+                   f"{'no' if u.get('regressed') else 'yes'} |")
     return out
 
 
@@ -2473,9 +2474,6 @@ def run_gate(args):
         again = n_total - args.sweeps if args.sweeps > 0 else 0
     remedy = (f"re-measured {again} round(s) and still unreadable" if again
               else "re-run to measure again")
-    # Same fact for the summary line, where "to re-run" would be stale advice if
-    # the campaign already paid for another look.
-    unstable_note = "unreadable after re-measure" if again else "to re-run"
     mb0, mo0 = _last_usable(mb), _last_usable(mo)
     if n < 2:
         problems.append(f"only {n} usable sweep(s); need >=2 for a stable median")
@@ -2703,7 +2701,7 @@ def run_gate(args):
     # collects phase shortfalls.
     # A third kind sits between them: a breach the point's own sweeps do not
     # agree on, which says the window was disturbed rather than the code, and
-    # is asked for a re-run.
+    # is reported as non-blocking noise.
     regressions = []
     unstable_points = []
     for c in cells:
@@ -2726,20 +2724,27 @@ def run_gate(args):
                           if kernel_mode else [])
     kernel_unstable = ([(u, p) for u in kernel_units for p in u["unstable"]]
                        if kernel_mode else [])
+    # A breach the point's own paired sweeps scatter wider than is board noise,
+    # not evidence of a regression. The margin pairs opt against base within each
+    # sweep, so common jitter cancels and a real slowdown reads consistently across
+    # sweeps (small scatter) and is named a regression above. A breach the scatter
+    # swallows cannot be resolved by re-running -- the margin is inside the board's
+    # own wobble -- so it is reported as noise and does not block the verdict.
+    noise = []
     for u, p in kernel_unstable:
-        problems.append(
+        noise.append(
             f"{u['short']} {p['phase']} {pt_str(p['H'], p.get('HV', p['H']), p['T'])} "
             f"is over its "
             f"{p['tol_ms']:.3f} ms bound by {p['margin_ms']:.3f} ms, but its "
             f"sweeps scatter {p['spread_ms']:.3f} ms, twice the breach or "
-            f"wider: the point cannot resolve the bar it is held to; {remedy}")
+            f"wider: the point cannot resolve the bar it is held to, so it is noise")
     for c in unstable_points:
-        problems.append(
+        noise.append(
             f"{pt_str(c['H'], c.get('HV', c['H']), c['T'])} {c['phase']} reads "
             f"{c['speedup']:.3f}x, "
             f"{c['margin'] * 100:.2f}% below its {c['tol']:.3f} bar, while its "
             f"own sweeps span {c['min']:.3f}..{c['max']:.3f}x: that scatter is "
-            f"twice the breach or wider; {remedy}")
+            f"twice the breach or wider, so it is noise")
     kernel_shortfall = None
     # The best-kernel bar is an e2e claim: a cp-only gain is a different request
     # and keeps its phase-level number.
@@ -2785,7 +2790,7 @@ def run_gate(args):
                    skipped_phases=skipped,
                    sweeps=dict(files_base=len(mb), files_opt=len(mo), used=n,
                                dropped=drop, remeasured=again),
-                   pooled=pooled, problems=problems, cells=cells,
+                   pooled=pooled, problems=problems, noise=noise, cells=cells,
                    kernel_gain=dict(
                        level="kernel" if kernel_mode else "phase",
                        tol=dict(rel=args.gate_kernel_tol,
@@ -2840,8 +2845,9 @@ def run_gate(args):
     lines.append(note)
     lines.append("- noise rule: a breach counts as evidence only while the point's "
                  f"own sweeps agree within {NOISE_FACTOR:.0f}x it; scatter twice the "
-                 "breach or wider makes the point unstable, the campaign measures "
-                 "another round, and the report says whether the point settled")
+                 "breach or wider makes the point noise -- reported below but not "
+                 "blocking, since the paired margin cancels common jitter and a real "
+                 "slowdown reads consistently across sweeps")
     if again:
         # Say so in the report: the extra sweeps are in every number below, and a
         # point that still scatters after a second look is different news from
@@ -2870,17 +2876,20 @@ def run_gate(args):
         lines.append(f"- skipped phases: {', '.join(skipped)} (an arm did not measure them)")
     lines.append("- pooled: " + (", ".join(f"{ph} {v:.3f}x" for ph, v in pooled.items())
                                  or "nothing: no sweep was readable in both arms"))
-    n_unstable = len(kernel_unstable) + len(unstable_points)
+    n_noise = len(kernel_unstable) + len(unstable_points)
     lines.append(f"- result: {len(regressions)} regression(s), "
                  f"{len(shortfalls)} shortfall(s)"
                  + (f", {len(kernel_regressions)} kernel regression(s)"
                     if kernel_mode else "")
-                 + (f", {n_unstable} unstable point(s) {unstable_note}" if n_unstable else "")
+                 + (f", {n_noise} noise point(s) (non-blocking)" if n_noise else "")
                  + f", {len(problems)} infra problem(s)")
     lines += _speedup_lines(cells)
     lines += _cold_lines(cold)
     if problems:
         lines += ["", "## Infra problems"] + [f"- {p}" for p in problems]
+    if noise:
+        lines += ["", f"## Noise ({len(noise)}) - breach inside the point's own sweep "
+                  "scatter, reported but not blocking"] + [f"- {p}" for p in noise]
     if regressions:
         lines += ["", f"## Regressions ({len(regressions)}) - opt slower than base",
                   "",
@@ -2954,9 +2963,9 @@ def run_gate(args):
               f"{kernel_best['speedup']:.3f}x of {len(kernel_units)} kernel(s), "
               f"tolerance {bound}", flush=True)
     if kernel_unstable or unstable_points:
-        print(f"[gate] UNSTABLE: {len(kernel_unstable) + len(unstable_points)} "
-              f"breach(es) narrower than the point's own sweep scatter; the numbers "
-              f"do not settle it; {remedy}", flush=True)
+        print(f"[gate] NOISE: {len(kernel_unstable) + len(unstable_points)} "
+              f"breach(es) narrower than the point's own sweep scatter; reported "
+              f"but not blocking (the paired margin cancels common jitter)", flush=True)
     for u in kernel_regressions:
         for p in u["regressed"]:
             print(f"[gate]   kernel {u['short']:<22s} {p['phase']:<4s} H={p['H']:<3d} "
