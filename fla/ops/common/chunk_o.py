@@ -237,7 +237,15 @@ def chunk_bwd_kernel_dw(
     tl.store(p_dw, -b_dw.to(p_dw.dtype.element_ty), mask=m_qk)
 
 
+@triton.jit
+def _gated_bwd_dot(a, b, USE_IEEE: tl.constexpr):
+    if USE_IEEE:
+        return tl.dot(a, b, input_precision="ieee")
+    return tl.dot(a, b)
+
+
 @triton.heuristics({
+    'USE_IEEE': lambda args: IS_PPU and args['g'] is not None and args['q'].dtype == torch.float32,
     'USE_G': lambda args: args['g'] is not None,
     'USE_G_GAMMA': lambda args: args['g_gamma'] is not None,
     'USE_DW': lambda args: args['dw'] is not None,
@@ -290,6 +298,7 @@ def chunk_bwd_kernel_dqkwg(
     USE_DW: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_IEEE: tl.constexpr,
 ):
     i_k, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
@@ -397,14 +406,14 @@ def chunk_bwd_kernel_dqkwg(
         b_ds = tl.where(m_A, b_ds * exp2(b_g[:, None] - b_g[None, :]) * scale, 0)
         b_ds = b_ds.to(b_k.dtype)
         # MMA1: fold the ds@k term into the scaled dq before the dg reduction
-        b_dq = b_dq * b_g_exp[:, None] * scale + tl.dot(b_ds, b_k)
+        b_dq = b_dq * b_g_exp[:, None] * scale + _gated_bwd_dot(b_ds, b_k, USE_IEEE)
         b_dg = tl.sum(b_q * b_dq, axis=1)
 
         # scale dk and accumulate b_dg_last before MMA2
         b_dk = b_dk * tl.where(m_t, exp2(-b_g + b_g_last), 0)[:, None]
         b_dg_last += tl.sum(b_dk * b_k)
         # MMA2
-        b_dk += tl.dot(tl.trans(b_ds), b_q)
+        b_dk += _gated_bwd_dot(tl.trans(b_ds), b_q, USE_IEEE)
         b_dg -= tl.sum(b_k * b_dk, axis=1)
 
         p_dg = dg + o_t * HV
