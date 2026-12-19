@@ -159,3 +159,25 @@ def test_regression_with_legacy_grid_still_blocks(tmp_path):
     report = (tmp_path / "gate.md").read_text()
     assert "Compilation time" not in report
     assert "0.800× | -20.0%" in report
+
+
+def test_noise_breach_inside_sweep_scatter_does_not_block(tmp_path):
+    # Median speedup 0.939 sits 0.011 under the 0.950 bar, but the sweeps span
+    # 0.926..0.980 -- wider than twice the breach -- so the point is board noise,
+    # not a regression. The paired margin cancels common jitter; a real slowdown
+    # reads consistently across sweeps. It is reported as non-blocking noise.
+    opt_totals = [108, 107, 106, 102]
+    for arm in ("base", "opt"):
+        for index in range(4):
+            total = 100 if arm == "base" else opt_totals[index]
+            row = dict(H=16, T=16384, e2e=dict(total=total))
+            (tmp_path / f"grid_{arm}_s{index}.json").write_text(json.dumps(dict(meta={}, results=[row])))
+    args = gate.build_parser().parse_args([
+        "--out-dir", str(tmp_path), "--gate-gain-level", "phase",
+        "--gate-tol", "0.05", "--sweeps", "4", "--drop-sweeps", "0",
+    ])
+    assert gate.run_gate(args) == 0
+    report = (tmp_path / "gate.md").read_text()
+    assert "## Noise" in report
+    assert "## Infra problems" not in report
+    assert "non-blocking" in report

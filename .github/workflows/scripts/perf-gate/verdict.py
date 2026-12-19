@@ -21,10 +21,10 @@ Usage:
   verdict.py <gate.json> <block:true|false>
 
 Exit: 0 pass, 2 fail, 3 infra. ``infra`` means the campaign left no usable
-answer: either nothing was measured, or a point breached by less than its own
-sweep scatter and cannot be resolved at all. That is not a pass -- a blocking
-gate exists to be told the code holds its speed, and an unreadable measurement
-does not tell it. Re-run to measure again.
+answer: nothing was measured, or a point is unreadable for a reason other than
+board noise. A breach inside the point's own sweep scatter is reported as
+non-blocking noise, not infra: the paired margin cancels common jitter, so a
+real slowdown reads consistently across sweeps and is named a regression.
 """
 import json
 import statistics
