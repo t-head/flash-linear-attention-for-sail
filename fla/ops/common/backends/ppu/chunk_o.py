@@ -72,9 +72,20 @@ def chunk_fwd_kernel_o(
     IS_VARLEN: tl.constexpr,
     FOLD_O_SCALE: tl.constexpr,
 ):
+    AIU_STATE: tl.constexpr = (
+        _M890_AIU and not STATE_V_FIRST and h.dtype.element_ty == tl.bfloat16
+        and BT == 64 and K == 128 and BK == 32 and V == 128 and BV == V
+    )
+    QK_FIRST: tl.constexpr = AIU_STATE and H < HV and USE_G and q.dtype.element_ty == tl.bfloat16
+
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
+    HEAD_MAJOR: tl.constexpr = QK_FIRST and HV >= 6 and HV <= 32 and k.dtype.element_ty == tl.bfloat16
+    if HEAD_MAJOR:
+        # A full value tile leaves one program per chunk and head. Adjacent heads reuse the same Q/K rows.
+        index = i_h * tl.num_programs(0).to(tl.int64) + i_t
+        i_t, i_h = index // HV, index % HV
 
     if IS_VARLEN:
         i_tg = i_t
@@ -88,7 +99,7 @@ def chunk_fwd_kernel_o(
         bos, eos = i_b * T, i_b * T + T
 
     # advance token pointers to the chunk origin while preserving the global state index
-    if (
+    if HEAD_MAJOR or (
         _ON_810E and H < HV and HV >= 8 and HV <= 32 and BT == 64 and K == 128 and V == 128
         and k.dtype.element_ty == tl.bfloat16
     ):
@@ -104,12 +115,6 @@ def chunk_fwd_kernel_o(
 
     b_o = tl.zeros([BT, BV], dtype=tl.float32)
     b_A = tl.zeros([BT, BT], dtype=tl.float32)
-    AIU_STATE: tl.constexpr = (
-        _M890_AIU and not STATE_V_FIRST and h.dtype.element_ty == tl.bfloat16
-        and BT == 64 and K == 128 and BK == 32 and V == 128 and BV == V
-    )
-    QK_FIRST: tl.constexpr = AIU_STATE and H < HV and USE_G and q.dtype.element_ty == tl.bfloat16
-
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
     o_v = i_v * BV + tl.arange(0, BV)
