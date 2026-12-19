@@ -76,9 +76,9 @@ else:
         for num_warps in [1, 2, 4]
     ]
 
-# Narrow K tiles can keep all four masked sub-chunks live. Wider tiles benefit
-# from skipping empty sub-chunks and staging the remaining operands in order.
+# narrow key tiles can hold all four masked sub-chunks
 _MASKED_KKT_MAX_BK = tl.constexpr(32 if IS_PPU_M890 else 64 if IS_PPU_810E else 0)
+_BATCH_DIAGONALS = tl.constexpr(IS_PPU_M890)
 
 # M890P: heads on the fastest grid axis run the GQA-group heads sharing a k tile
 # back-to-back. The launcher reads this same constant so the grid cannot drift.
@@ -139,6 +139,50 @@ def _tril_inverse_neumann(b_A, m_I, BC: tl.constexpr, PRECISION: tl.constexpr):
         b_X = b_P - tl.dot(tl.dot(b_P, b_A10, input_precision=PRECISION), b_P,
                            input_precision=PRECISION)
     return b_X
+
+
+@triton.jit
+def _paired_tril_inverse(a, b, m_I, BC: tl.constexpr, PRECISION: tl.constexpr):
+    """Solve adjacent blocks with the same two half-block inverses as _tril_inverse_neumann."""
+    half: tl.constexpr = BC // 2
+    i = tl.arange(0, BC)
+    lower = (i[:, None] >= half) & (i[None, :] < half)
+    pair = tl.permute(tl.join(a, b), (2, 0, 1))
+    n = -pair + tl.where(lower, pair, 0.)
+    p = n + m_I
+    n2 = tl.dot(n, n, input_precision=PRECISION)
+    # stack the two products that share N^2 as their right operand
+    stack = tl.reshape(tl.permute(tl.join(n2, p), (0, 3, 1, 2)), (2, 2 * BC, BC))
+    products = tl.dot(stack, n2, input_precision=PRECISION)
+    n4, pn2 = tl.split(tl.permute(tl.reshape(products, (2, 2, BC, BC)), (0, 2, 3, 1)))
+    p = p + pn2
+    diag = p + tl.dot(p, n4, input_precision=PRECISION)
+
+    # pack the corrections on the diagonal to keep the two solves independent
+    left, right = tl.split(tl.permute(tl.reshape(diag, (2, 2, half, 2, half)), (0, 2, 4, 1, 3)))
+    x00, _ = tl.split(left)
+    _, x11 = tl.split(right)
+    left, _ = tl.split(tl.permute(tl.reshape(pair, (2, 2, half, 2, half)), (0, 2, 4, 1, 3)))
+    _, a10 = tl.split(left)
+    operands = (x11, a10, x00)
+    packed = ()
+    on_diag = (i[:, None] // half) == (i[None, :] // half)
+    for j in tl.static_range(3):
+        block = operands[j]
+        tile = tl.reshape(tl.permute(tl.join(block, block), (0, 1, 3, 2)), (BC, BC))
+        packed += (tl.where(on_diag, tile, 0.),)
+    prod = tl.dot(packed[0], packed[1], input_precision=PRECISION)
+    corr = tl.dot(prod, packed[2], input_precision=PRECISION)
+
+    # restore the lower-left block of each inverse
+    left, right = tl.split(tl.permute(tl.reshape(corr, (2, half, 2, half)), (1, 3, 0, 2)))
+    first, _ = tl.split(left)
+    _, second = tl.split(right)
+    both = tl.permute(tl.join(first, second), (2, 0, 1))
+    cols = tl.permute(tl.join(both, both), (0, 1, 3, 2))
+    rows = tl.permute(tl.join(cols, cols), (0, 4, 1, 2, 3))
+    inverse = diag - tl.where(lower, tl.reshape(rows, (2, BC, BC)), 0.)
+    return tl.split(tl.permute(inverse, (1, 2, 0)))
 
 
 @triton.heuristics({
@@ -340,10 +384,18 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
 
     m_I = o_i[:, None] == o_i[None, :]
 
-    b_Ai00 = _tril_inverse_neumann(b_A00, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
-    b_Ai11 = _tril_inverse_neumann(b_A11, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
-    b_Ai22 = _tril_inverse_neumann(b_A22, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
-    b_Ai33 = _tril_inverse_neumann(b_A33, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+    PAIR_DIAGONALS: tl.constexpr = (
+        _BATCH_DIAGONALS and BK == 32 and H < HV and HV <= 32 and USE_G and K == 128
+        and BT == 64 and BC == 16 and k.dtype.element_ty == tl.bfloat16 and A.dtype.element_ty == tl.bfloat16
+    )
+    if PAIR_DIAGONALS:
+        b_Ai00, b_Ai11 = _paired_tril_inverse(b_A00, b_A11, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+        b_Ai22, b_Ai33 = _paired_tril_inverse(b_A22, b_A33, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+    else:
+        b_Ai00 = _tril_inverse_neumann(b_A00, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+        b_Ai11 = _tril_inverse_neumann(b_A11, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+        b_Ai22 = _tril_inverse_neumann(b_A22, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+        b_Ai33 = _tril_inverse_neumann(b_A33, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
 
     ############################################################################
     # Step 4: block merge -> full (I + A)^{-1}

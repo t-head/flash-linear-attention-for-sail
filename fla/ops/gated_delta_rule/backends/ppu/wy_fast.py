@@ -19,8 +19,7 @@ from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 
 RECOMPUTE_W_U_NUM_WARPS = [2, 4, 8]
 _AIU_WY = tl.constexpr(IS_PPU_810E and _IS_AIU_ENABLED)
-_EARLY_GATE = tl.constexpr(IS_PPU_810E)
-_EARLY_DV_STORE = tl.constexpr(IS_PPU_810E)
+_ON_810E = tl.constexpr(IS_PPU_810E)
 _VALUE_FIRST = tl.constexpr(IS_PPU_M890 or IS_PPU_810E)
 
 # M890P: heads on the fastest grid axis run the GQA-group heads sharing a k tile
@@ -131,13 +130,12 @@ def recompute_w_u_fwd_kernel(
         T = eos - bos
     else:
         bos, eos = i_b * T, i_b * T + T
-    # The full-width key tile can start the gated projection before the independent value pass.
-    KEY_FIRST: tl.constexpr = (
+    LOCAL_ROWS: tl.constexpr = (
         SWAP_GRID and USE_G and HV <= 6 and HV >= 3 * H and BT == 64 and K == 128 and V == 128
         and BK == K and BV == V and k.dtype.element_ty == tl.bfloat16
     )
-    # Keep the chunk origin in the 64-bit pointer and use local row offsets within the tile.
-    if KEY_FIRST:
+    # keep the chunk base in the pointer so row offsets stay local
+    if LOCAL_ROWS:
         bos += i_t * BT
         T -= i_t * BT
         i_t = 0
@@ -148,13 +146,12 @@ def recompute_w_u_fwd_kernel(
     p_b = beta + bos*HV + i_h + o_t * HV
     b_b = tl.load(p_b, mask=m_t, other=0.0)
 
-    # Let the full-width value projection cover the gate read for the key projection.
-    EARLY_GATE: tl.constexpr = _EARLY_GATE and H < HV and BV == 128 and V == 128 and K == 128 and BT == 64
+    # overlap the gate load with the full-width value projection
+    EARLY_GATE: tl.constexpr = _ON_810E and H < HV and BV == 128 and V == 128 and K == 128 and BT == 64
     if USE_G and EARLY_GATE:
         p_g = g + (bos*HV + i_h) + o_t * HV
         b_g = exp2(tl.load(p_g, mask=m_t, other=0.0))
 
-    # Stage the shared left operand on narrow grouped tiles. Keep the chunk offset in the 64-bit pointer.
     if _AIU_WY and H < HV and HV <= 32 and BT == 64 and BK == 64 and BV == 64 and A.dtype.element_ty == tl.bfloat16:
         p_A = A + ((bos + i_t * BT) * HV + i_h) * BT
         b_A = tl.aiu_load(p_A, (0, 0), (BT, BT), (T - i_t * BT, HV*BT), tl.bfloat16, (1, 0))
@@ -162,8 +159,33 @@ def recompute_w_u_fwd_kernel(
         p_A = A + (bos*HV + i_h) * BT + o_t[:, None] * (HV*BT) + o_A[None, :]
         b_A = tl.load(p_A, mask=m_A, other=0.0)
 
-    if not KEY_FIRST:
-        _project_values(v, u, b_A, b_b, bos, i_h, o_t, m_t, HV, V, BV)
+    # reuse the inverse tile for both projections of each column block
+    if (
+        SWAP_GRID and H < HV and HV > 16 and HV <= 32 and USE_G and K == 128 and V == 128 and BT == 64
+        and BK == 64 and BV == BK and A.dtype.element_ty == tl.bfloat16
+        and k.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
+    ):
+        base_k = k + (bos*H + i_h // (HV // H)) * K
+        base_v = v + (bos*HV + i_h) * V
+        base_w = w + (bos*HV + i_h) * K
+        base_u = u + (bos*HV + i_h) * V
+        for i in tl.static_range(K // BK):
+            o_col = i * BK + tl.arange(0, BK)
+            o_hv = o_t[:, None] * (HV*V) + o_col[None, :]
+            o_hk = o_t[:, None] * (H*K) + o_col[None, :]
+            b_v = tl.load(base_v + o_hv, mask=m_t[:, None], other=0.0)
+            if i == 0:
+                b_g = exp2(tl.load(g + bos*HV + i_h + o_t * HV, mask=m_t, other=0.0))
+            b_k = tl.load(base_k + o_hk, mask=m_t[:, None], other=0.0)
+            b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
+            b_u = tl.dot(b_A, b_vb, allow_tf32=False)
+            b_kbg = (b_k * b_b[:, None] * b_g[:, None]).to(b_k.dtype)
+            tl.store(base_u + o_hv, b_u.to(u.dtype.element_ty), mask=m_t[:, None])
+            b_w = tl.dot(b_A, b_kbg)
+            tl.store(base_w + o_hv, b_w.to(w.dtype.element_ty), mask=m_t[:, None])
+        return
+
+    _project_values(v, u, b_A, b_b, bos, i_h, o_t, m_t, HV, V, BV)
 
     if USE_G and not EARLY_GATE:
         p_g = g + (bos*HV + i_h) + o_t * HV
@@ -180,9 +202,6 @@ def recompute_w_u_fwd_kernel(
             b_kb *= b_g[:, None]
         b_w = tl.dot(b_A, b_kb.to(b_k.dtype))
         tl.store(p_w, b_w.to(p_w.dtype.element_ty), mask=m_k)
-
-    if KEY_FIRST:
-        _project_values(v, u, b_A, b_b, bos, i_h, o_t, m_t, HV, V, BV)
 
 
 def _prune_wy_bwd_configs(configs, named_args, **kwargs):
@@ -270,13 +289,17 @@ def prepare_wy_repr_bwd_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    # Issue the independent value projection while the scaled tile for dA is prepared.
     VALUE_FIRST: tl.constexpr = (
         _VALUE_FIRST and USE_G and H < HV and BT == 64 and K == 128 and V == 128
         and BK == 32 and BV == 16 and v.dtype.element_ty == tl.bfloat16
     )
-    # Keep the chunk origin in the 64-bit pointer and use local row offsets within the tile.
+    # three products per key tile cover the next load with a shorter pipeline
+    SHORT_DK: tl.constexpr = (
+        _SWAP_GRID and VALUE_FIRST and HV > 6 and HV <= 32 and k.dtype.element_ty == tl.bfloat16
+        and dw.dtype.element_ty == tl.bfloat16 and du.dtype.element_ty == tl.bfloat16
+    )
     LOCAL_WY: tl.constexpr = VALUE_FIRST and HV <= 12 and k.dtype.element_ty == tl.bfloat16
+    STORE_DV_EARLY: tl.constexpr = _ON_810E and LOCAL_WY
     if LOCAL_WY:
         bos += i_t * BT
         T -= i_t * BT
@@ -286,7 +309,6 @@ def prepare_wy_repr_bwd_kernel(
     m_t = o_t < T
     m_AT = (o_A[:, None] < BT) & m_t[None, :]
     p_b = beta + (bos*HV + i_h) + o_t * HV
-    p_db = db + (bos*HV + i_h) + o_t * HV
     p_A = A + (bos*HV + i_h) * BT + o_A[:, None] + o_t[None, :] * (HV*BT)
 
     b_b = tl.load(p_b, mask=m_t, other=0.0)
@@ -336,10 +358,10 @@ def prepare_wy_repr_bwd_kernel(
         if not VALUE_FIRST:
             b_dvb = tl.dot(b_A, b_du)
         b_dv = b_dvb * b_b[:, None]
-        if _EARLY_DV_STORE and LOCAL_WY:
+        if STORE_DV_EARLY:
             tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_v)
         b_db += tl.sum(b_dvb * b_v, 1)
-        if not (_EARLY_DV_STORE and LOCAL_WY):
+        if not STORE_DV_EARLY:
             tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_v)
 
     m_A = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t)
@@ -356,7 +378,7 @@ def prepare_wy_repr_bwd_kernel(
     # (dA^T @ (k*beta) == (dA*beta)^T @ k)
     b_dAbt = tl.trans((b_dA * b_b[:, None]).to(b_dA.dtype))
     tl.debug_barrier()
-    for i_k in range(tl.cdiv(K, BK)):
+    for i_k in tl.range(tl.cdiv(K, BK), num_stages=2 if SHORT_DK else None):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = m_t[:, None] & (o_k[None, :] < K)
         p_k = k + (bos*H + i_h // (HV // H)) * K + o_t[:, None] * (H*K) + o_k[None, :]
@@ -388,10 +410,18 @@ def prepare_wy_repr_bwd_kernel(
             b_db += tl.sum(b_dkbg * b_k, 1)
 
         tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_k)
-    tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_t)
 
+    # compute row offsets after the key loop to shorten their live range
+    if SHORT_DK:
+        row_base = (bos + i_t * BT) * HV + i_h
+        row_offsets = o_A * HV
+    else:
+        row_base = bos * HV + i_h
+        row_offsets = o_t * HV
+    p_db = db + row_base + row_offsets
+    tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_t)
     if USE_G:
-        p_dg = dg + (bos*HV + i_h) + o_t * HV
+        p_dg = dg + row_base + row_offsets
         tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_t)
 
 
