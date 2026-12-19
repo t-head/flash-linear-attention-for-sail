@@ -28,9 +28,9 @@ Two modes:
 
 Two variants per phase (--variants, both modes):
   * merged : one kernel covering both the h[K,V] and the m[K,K] part of the
-              state. BLOCK_SIZE is a hand-set constant on the pre-split trees
-              and an autotuned constexpr once the merged kernel gained
-              {BLOCK_SIZE} configs, so the launcher detects which applies.
+              state. BLOCK_SIZE is an autotuned constexpr on trees whose merged
+              kernel carries {BLOCK_SIZE} configs and caller-passed otherwise,
+              so the launcher detects which applies.
   * split  : stage1 (h or dh) + stage2 (m or dm) on disjoint write regions,
               which is what the CP wrapper runs whenever its gate clears (any
               head on the ZW810E, once there is enough work in the rank
@@ -241,7 +241,11 @@ def make_fwd_launch(inp, T, H, variant="merged"):
             )
         return launch, pre_process_fwd_kernel_merged, hm
 
-    BLOCK_SIZE = 32 if K <= 64 else 64
+    try:
+        from fla.ops.cp.chunk_delta_h import merged_fwd_block_size
+        BLOCK_SIZE = merged_fwd_block_size(K, V, H)
+    except ImportError:
+        BLOCK_SIZE = 32 if K <= 64 else 64
     static_grid = (triton.cdiv(V, BLOCK_SIZE) + triton.cdiv(K, BLOCK_SIZE), HV)
 
     def launch():
