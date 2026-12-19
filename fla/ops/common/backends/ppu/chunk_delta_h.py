@@ -314,6 +314,12 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         and w.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
     )
 
+    # Alternate 16-row groups so the first state store can overlap the weight load.
+    STAGGER_STATE: tl.constexpr = (
+        DEFER_VALUE and STORE_FINAL_STATE and PREFETCH_NARROW_G and USE_AIU and USE_G and not USE_GK
+        and BK == 128 and BV == 16 and HV > 4 and HV < 8 and w.dtype.element_ty == tl.bfloat16
+        and v.dtype.element_ty == tl.bfloat16 and h.dtype.element_ty == tl.bfloat16
+    )
     # Share a chunk-local row count between the mask and the last gate index.
     LOCAL_ROWS: tl.constexpr = (
         _ON_M890 and GROUPED_STATE and USE_AIU and USE_G and not USE_GK and STORE_FINAL_STATE
@@ -347,7 +353,15 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             m_h1 = m_k1[:, None] & m_v[None, :]
         if STAGE_RECOMPUTE:
             b_w = tl.aiu_load(w, (t_aiu, 0), (BT, BK), (T, HV*K), DT_W, (1, 0))
-        if not LATE_STATE and not PAIR_STATE:
+        if STAGGER_STATE:
+            blocks = tl.reshape(b_h1.to(h.dtype.element_ty), (BK // 32, 2, 16, BV))
+            blocks = tl.reshape(tl.permute(blocks, (0, 2, 3, 1)), (BK // 2, BV, 2))
+            low, high = tl.split(blocks)
+            offsets = tl.arange(0, BK // 2)
+            groups = offsets // 16 * 32 + offsets % 16
+            p_rows = h + i_t_int64 * (HV*K*V) + groups[:, None] * V + o_v[None, :]
+            tl.store(p_rows, low)
+        elif not LATE_STATE and not PAIR_STATE:
             tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
         if K > BK:
             if STATE_V_FIRST:
@@ -424,6 +438,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         else:
             p_w = w + o_t[:, None] * (HV*K) + o_k1[None, :]
             b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
+        if STAGGER_STATE:
+            tl.store(p_rows + 16 * V, high)
         if STATE_V_FIRST:
             b_v = tl.dot(b_w, tl.trans(b_h1).to(DT_W))
         else:
