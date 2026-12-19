@@ -130,13 +130,12 @@ def recompute_w_u_fwd_kernel(
         T = eos - bos
     else:
         bos, eos = i_b * T, i_b * T + T
-    # a full-width key tile can start the gated projection before the value pass
-    KEY_FIRST: tl.constexpr = (
+    LOCAL_ROWS: tl.constexpr = (
         SWAP_GRID and USE_G and HV <= 6 and HV >= 3 * H and BT == 64 and K == 128 and V == 128
         and BK == K and BV == V and k.dtype.element_ty == tl.bfloat16
     )
     # keep the chunk origin in the 64-bit pointer so row offsets stay local
-    if KEY_FIRST:
+    if LOCAL_ROWS:
         bos += i_t * BT
         T -= i_t * BT
         i_t = 0
@@ -187,8 +186,7 @@ def recompute_w_u_fwd_kernel(
             tl.store(base_w + o_hv, b_w.to(w.dtype.element_ty), mask=m_t[:, None])
         return
 
-    if not KEY_FIRST:
-        _project_values(v, u, b_A, b_b, bos, i_h, o_t, m_t, HV, V, BV)
+    _project_values(v, u, b_A, b_b, bos, i_h, o_t, m_t, HV, V, BV)
 
     if USE_G and not EARLY_GATE:
         p_g = g + (bos*HV + i_h) + o_t * HV
@@ -205,9 +203,6 @@ def recompute_w_u_fwd_kernel(
             b_kb *= b_g[:, None]
         b_w = tl.dot(b_A, b_kb.to(b_k.dtype))
         tl.store(p_w, b_w.to(p_w.dtype.element_ty), mask=m_k)
-
-    if KEY_FIRST:
-        _project_values(v, u, b_A, b_b, bos, i_h, o_t, m_t, HV, V, BV)
 
 
 def _prune_wy_bwd_configs(configs, named_args, **kwargs):
