@@ -446,7 +446,8 @@ def chunk_bwd_kernel_dqkwg(
 
     all = (B * T).to(tl.int64)
     FULL_STATE: tl.constexpr = (
-        USE_G and not USE_DW and not STATE_V_FIRST and H < HV and HV <= 32
+        USE_G and not USE_DW and not STATE_V_FIRST and HV <= 32
+        and (H < HV or (_ON_810E and H == HV and HV == 16 and not USE_G_GAMMA))
         and K == 128 and V == 128 and BT == 64 and BK == K and BV == V
         and q.dtype.element_ty == tl.bfloat16 and k.dtype.element_ty == tl.bfloat16
         and v.dtype.element_ty == tl.bfloat16 and do.dtype.element_ty == tl.bfloat16
