@@ -78,6 +78,12 @@ def chunk_fwd_kernel_o(
     )
     QK_FIRST: tl.constexpr = AIU_STATE and H < HV and USE_G and q.dtype.element_ty == tl.bfloat16
 
+    DENSE_ROWS: tl.constexpr = (
+        _ON_810E and H == HV and HV == 16 and K == 128 and V == 128 and BT == 64 and BK == K and BV == V
+        and USE_G and not USE_G_GAMMA and not STATE_V_FIRST
+        and q.dtype.element_ty == tl.bfloat16 and k.dtype.element_ty == tl.bfloat16
+        and v.dtype.element_ty == tl.bfloat16 and h.dtype.element_ty == tl.bfloat16
+    )
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
@@ -99,7 +105,7 @@ def chunk_fwd_kernel_o(
         bos, eos = i_b * T, i_b * T + T
 
     # keep the global state index when rebasing token pointers
-    if HEAD_MAJOR or (
+    if HEAD_MAJOR or DENSE_ROWS or (
         _ON_810E and H < HV and HV >= 8 and HV <= 32 and BT == 64 and K == 128 and V == 128
         and k.dtype.element_ty == tl.bfloat16
     ):
@@ -139,14 +145,14 @@ def chunk_fwd_kernel_o(
             b_h = tl.load(p_h, mask=m_h, other=0.0)
 
         # overlap the independent QK product with the state load
-        if QK_FIRST:
+        if QK_FIRST or DENSE_ROWS:
             b_A = tl.dot(b_q, b_k, b_A)
         # [BT, BK] @ [BK, BV] -> [BT, BV]
         if STATE_V_FIRST:
             b_o = tl.dot(b_q, tl.trans(b_h), b_o)
         else:
             b_o = tl.dot(b_q, b_h, b_o)
-        if not QK_FIRST:
+        if not QK_FIRST and not DENSE_ROWS:
             b_A = tl.dot(b_q, b_k, b_A)
 
     if USE_G:
