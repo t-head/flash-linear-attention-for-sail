@@ -298,10 +298,14 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_g_reg = tl.load(p_g0, mask=m_t0, other=0.0).to(tl.float32)
 
     # a paired store covers two complete key blocks at the same value offset
+    PAIR_REPLAY: tl.constexpr = (
+        H == 2 and HV == 6 and USE_AIU and PREFETCH_V
+        and w.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
+    )
     PAIR_STATE: tl.constexpr = DENSE_PREFETCH or (
         _ON_810E and GROUPED_STATE and BK == 64 and USE_G and not USE_GK and h.dtype.element_ty == tl.bfloat16
         and (
-            (BV == 16 and not PREPARE_DECAY and HV > 4 and HV <= 8 and (STORE_FINAL_STATE or HV == 8))
+            (BV == 16 and not PREPARE_DECAY and HV > 4 and HV <= 8 and (STORE_FINAL_STATE or HV == 8 or PAIR_REPLAY))
             or (BV == 16 and PREPARE_DECAY and HV > 8 and HV <= 16)
             or (BV == V and HV > 16 and HV <= 32)
         )
