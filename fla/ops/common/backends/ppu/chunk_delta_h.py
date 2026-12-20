@@ -163,7 +163,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         T = eos - bos
         NT = tl.cdiv(T, BT)
         boh = tl.load(chunk_offsets + i_n).to(tl.int64)
-        if _ON_M890 and USE_AIU:
+        if (_ON_M890 or _ON_810E) and USE_AIU:
             # Empty sequences can start one past the last token.
             bos = tl.where(T > 0, bos, 0)
     else:
