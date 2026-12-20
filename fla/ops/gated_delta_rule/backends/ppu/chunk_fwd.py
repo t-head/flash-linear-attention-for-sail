@@ -79,6 +79,7 @@ else:
 # narrow key tiles can hold all four masked sub-chunks
 _MASKED_KKT_MAX_BK = tl.constexpr(32 if IS_PPU_M890 else 64 if IS_PPU_810E else 0)
 _BATCH_DIAGONALS = tl.constexpr(IS_PPU_M890)
+_ON_810E = tl.constexpr(IS_PPU_810E)
 
 # M890P: heads on the fastest grid axis run the GQA-group heads sharing a k tile
 # back-to-back. The launcher reads this same constant so the grid cannot drift.
@@ -283,6 +284,13 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     # Step 1: compute all 10 lower-triangular [BC, BC] blocks of K @ K^T
     ############################################################################
 
+    STAGE_KEYS: tl.constexpr = (
+        _ON_810E and USE_G
+        and ((HV == 8 and (H == 2 or H == 4)) or (HV == 16 and H == 4))
+        and K == 128 and BK == 64 and BT == 64 and BC == 16
+        and k.dtype.element_ty == tl.bfloat16 and A.dtype.element_ty == tl.bfloat16
+    )
+
     # 4 diagonal blocks
     b_A00 = tl.zeros([BC, BC], dtype=tl.float32)
     b_A11 = tl.zeros([BC, BC], dtype=tl.float32)
@@ -301,20 +309,26 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
         o_k = i_k * BK + tl.arange(0, BK)
         p_k0 = k + (i_tc0 + o_i)[:, None] * (H*K) + o_k[None, :]
         b_k0 = tl.load(p_k0, mask=m_tc0[:, None] & (o_k[None, :] < K), other=0.0)
+        if STAGE_KEYS:
+            b_k1 = tl.load(p_k0 + BC * (H*K), mask=m_tc1[:, None], other=0.0)
+            b_k2 = tl.load(p_k0 + 2 * BC * (H*K), mask=m_tc2[:, None], other=0.0)
+            b_k3 = tl.load(p_k0 + 3 * BC * (H*K), mask=m_tc3[:, None], other=0.0)
         # diagonal block 0
         b_A00 = tl.dot(b_k0, tl.trans(b_k0), b_A00)
 
         if BK <= _MASKED_KKT_MAX_BK or i_tc1 < T:
-            p_k1 = k + (i_tc1 + o_i)[:, None] * (H*K) + o_k[None, :]
-            b_k1 = tl.load(p_k1, mask=m_tc1[:, None] & (o_k[None, :] < K), other=0.0)
+            if not STAGE_KEYS:
+                p_k1 = k + (i_tc1 + o_i)[:, None] * (H*K) + o_k[None, :]
+                b_k1 = tl.load(p_k1, mask=m_tc1[:, None] & (o_k[None, :] < K), other=0.0)
             # diagonal block 1
             b_A11 = tl.dot(b_k1, tl.trans(b_k1), b_A11)
             # off-diagonal (1,0)
             b_A10 = tl.dot(b_k1, tl.trans(b_k0), b_A10)
 
             if BK <= _MASKED_KKT_MAX_BK or i_tc2 < T:
-                p_k2 = k + (i_tc2 + o_i)[:, None] * (H*K) + o_k[None, :]
-                b_k2 = tl.load(p_k2, mask=m_tc2[:, None] & (o_k[None, :] < K), other=0.0)
+                if not STAGE_KEYS:
+                    p_k2 = k + (i_tc2 + o_i)[:, None] * (H*K) + o_k[None, :]
+                    b_k2 = tl.load(p_k2, mask=m_tc2[:, None] & (o_k[None, :] < K), other=0.0)
                 # diagonal block 2
                 b_A22 = tl.dot(b_k2, tl.trans(b_k2), b_A22)
                 # off-diagonal (2,0), (2,1)
@@ -322,8 +336,9 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
                 b_A21 = tl.dot(b_k2, tl.trans(b_k1), b_A21)
 
                 if BK <= _MASKED_KKT_MAX_BK or i_tc3 < T:
-                    p_k3 = k + (i_tc3 + o_i)[:, None] * (H*K) + o_k[None, :]
-                    b_k3 = tl.load(p_k3, mask=m_tc3[:, None] & (o_k[None, :] < K), other=0.0)
+                    if not STAGE_KEYS:
+                        p_k3 = k + (i_tc3 + o_i)[:, None] * (H*K) + o_k[None, :]
+                        b_k3 = tl.load(p_k3, mask=m_tc3[:, None] & (o_k[None, :] < K), other=0.0)
                     # diagonal block 3
                     b_A33 = tl.dot(b_k3, tl.trans(b_k3), b_A33)
                     # off-diagonal (3,0), (3,1), (3,2)
