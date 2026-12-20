@@ -161,7 +161,7 @@ def recompute_w_u_fwd_kernel(
 
     # reuse the inverse tile for both projections of each column block
     if (
-        SWAP_GRID and H < HV and HV > 16 and HV <= 32 and USE_G and K == 128 and V == 128 and BT == 64
+        SWAP_GRID and H < HV and HV > 6 and HV <= 32 and USE_G and K == 128 and V == 128 and BT == 64
         and BK == 64 and BV == BK and A.dtype.element_ty == tl.bfloat16
         and k.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
     ):
