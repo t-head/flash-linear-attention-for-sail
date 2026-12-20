@@ -855,6 +855,12 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
     )
     LATE_DH: tl.constexpr = CARRY_DO and SINGLE_BLOCK_DO and HV >= 8
     LATE_DV: tl.constexpr = _ON_M890 and GATED_GROUPED_STATE and BK == 64 and BV == 64
+    # Issue the first key load between the two state stores.
+    DEFER_DH2: tl.constexpr = (
+        _ON_M890 and GATED_GROUPED_STATE and USE_AIU and BK == 64 and HV > 16 and HV <= 32 and BV == 64
+        and dh.dtype.element_ty == tl.bfloat16 and q.dtype.element_ty == tl.bfloat16
+        and w.dtype.element_ty == tl.bfloat16 and do.dtype.element_ty == tl.bfloat16
+    )
     SHARE_SIGNED_DV: tl.constexpr = (
         _ON_M890 and GATED_GROUPED_STATE and HV <= 16 and BK == 64 and BV == 32
         and q.dtype.element_ty == tl.bfloat16 and w.dtype.element_ty == tl.bfloat16
@@ -899,7 +905,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             else:
                 p_dh2 = dh + i_t_int64*HV*K*V + o_k2[:, None] * V + o_v[None, :]
                 m_dh2 = m_k2[:, None] & m_v[None, :]
-            if not PAIR_DH:
+            if not PAIR_DH and not DEFER_DH2:
                 tl.store(p_dh2, b_dh2.to(p_dh2.dtype.element_ty), mask=m_dh2)
         if K > 2*BK:
             if STATE_V_FIRST:
@@ -971,6 +977,8 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         if USE_GK:
             o_k1 = tl.arange(0, BK)
             b_gk_last1 = tl.load(gk + last_idx * HV*K + o_k1, mask=(o_k1 < K), other=0.).to(tl.float32)
+        if DEFER_DH2:
+            tl.store(p_dh2, b_dh2.to(p_dh2.dtype.element_ty), mask=m_dh2)
         if STAGGER_ROWS:
             tl.store(p_first + (BK // 2) * V, rest_rows)
         if STATE_V_FIRST:
