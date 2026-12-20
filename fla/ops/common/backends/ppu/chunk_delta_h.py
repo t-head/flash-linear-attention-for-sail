@@ -779,6 +779,16 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         if K > 3*BK:
             b_dh4 = tl.zeros([BK, BV], dtype=tl.float32)
 
+    STAGE_QUERY: tl.constexpr = (
+        _ON_810E and USE_AIU and USE_G and not USE_GK and not STATE_V_FIRST
+        and K == 128 and V == 128 and BT == 64 and BK == 64 and BV == 16
+        and HV == 16 and (H == 4 or H == 8 or H == 16)
+        and q.dtype.element_ty == tl.bfloat16 and k.dtype.element_ty == tl.bfloat16 and w.dtype.element_ty == tl.bfloat16
+        and dv.dtype.element_ty == tl.bfloat16 and do.dtype.element_ty == tl.bfloat16 and dh.dtype.element_ty == tl.bfloat16
+    )
+    if STAGE_QUERY and IS_VARLEN:
+        bos = tl.where(T > 0, bos, 0)
+
     # calculate offset
     q += (bos * H + i_h // (HV // H)).to(tl.int64) * K
     k += (bos * H + i_h // (HV // H)).to(tl.int64) * K
@@ -851,9 +861,8 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         and do.dtype.element_ty == tl.bfloat16
     )
     # narrow tiles can prefetch both do and dv for the previous chunk
-    CARRY_BOTH: tl.constexpr = (
-        GROUPED_DHU and BK == 64 and BV == 16 and dv.dtype.element_ty == tl.bfloat16
-        and (HV <= 8 or (HV == 16 and (H == 4 or H == 8) and USE_AIU and dh.dtype.element_ty == tl.bfloat16))
+    CARRY_BOTH: tl.constexpr = STAGE_QUERY or (
+        GROUPED_DHU and HV <= 8 and BK == 64 and BV == 16 and dv.dtype.element_ty == tl.bfloat16
     )
     SINGLE_BLOCK_DO: tl.constexpr = _ON_M890 and K == BK and BK == 128 and BV == 16 and BT == 64 and V == 128
     PREFETCH_G: tl.constexpr = SINGLE_BLOCK_DO and H < HV
@@ -1070,9 +1079,12 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             if USE_G:
                 b_do *= b_g_exp[:, None]
         p_w = w + o_k1[:, None] + o_t[None, :] * (HV*K)
-        p_q = q + o_k1[:, None] + o_t[None, :] * (H*K)
         b_w = tl.load(p_w, mask=m_k1[:, None] & m_t[None, :], other=0.0)
-        b_q = tl.load(p_q, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        if STAGE_QUERY:
+            b_q = tl.aiu_load(q, (0, t_aiu), (BK, BT), (H*K, T), tl.bfloat16, (0, 1))
+        else:
+            p_q = q + o_k1[:, None] + o_t[None, :] * (H*K)
+            b_q = tl.load(p_q, mask=m_k1[:, None] & m_t[None, :], other=0.0)
         if USE_G:
             b_dh1 *= bg_last_exp
         if USE_GK:
@@ -1090,9 +1102,12 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             else:
                 b_dh1 = tl.dot((-b_w), b_dv.to(b_w.dtype), acc=b_dh1)
         if K > BK:
-            p_q = q + o_k2[:, None] + o_t[None, :] * (H*K)
             p_w = w + o_k2[:, None] + o_t[None, :] * (HV*K)
-            b_q = tl.load(p_q, mask=m_k2[:, None] & m_t[None, :], other=0.0)
+            if STAGE_QUERY:
+                b_q = tl.aiu_load(q, (BK, t_aiu), (BK, BT), (H*K, T), tl.bfloat16, (0, 1))
+            else:
+                p_q = q + o_k2[:, None] + o_t[None, :] * (H*K)
+                b_q = tl.load(p_q, mask=m_k2[:, None] & m_t[None, :], other=0.0)
             b_w = tl.load(p_w, mask=m_k2[:, None] & m_t[None, :], other=0.0)
             if USE_G:
                 b_dh2 *= bg_last_exp
