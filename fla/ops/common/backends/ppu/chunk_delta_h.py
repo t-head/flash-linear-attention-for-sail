@@ -311,6 +311,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         and CARRY_V and BV == 16 and USE_G and not USE_GK
     )
 
+    MID_VALUE: tl.constexpr = MID_RECOMPUTE or (PAIR_NARROW and not STORE_FINAL_STATE)
     STAGE_RECOMPUTE: tl.constexpr = (
         _ON_M890 and GROUPED_STATE and not STORE_FINAL_STATE and HV > 4 and HV < 8
         and USE_AIU and BK == 128 and BV == 16 and USE_G and not USE_GK
@@ -499,7 +500,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         if SAVE_NEW_VALUE:
             p_v = v_new + start * (HV*V) + row[:, None] * (HV*V) + o_v[None, :]
             b_out = b_v.to(p_v.dtype.element_ty)
-            if not DEFER_VALUE and not MID_RECOMPUTE:
+            if not DEFER_VALUE and not MID_VALUE:
                 tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
 
         if USE_G:
@@ -556,7 +557,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_h1 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
         else:
             b_h1 = tl.dot(b_k, b_v.to(DT_K), b_h1)
-        if SAVE_NEW_VALUE and MID_RECOMPUTE:
+        if SAVE_NEW_VALUE and MID_VALUE:
             tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
         if K > BK:
             if USE_AIU and K % BK == 0:
