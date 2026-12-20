@@ -157,7 +157,14 @@ def recompute_w_u_fwd_kernel(
         p_g = g + (bos*HV + i_h) + o_t * HV
         b_g = exp2(tl.load(p_g, mask=m_t, other=0.0))
 
-    if _AIU_WY and H < HV and HV <= 32 and BT == 64 and BK == 64 and BV == 64 and A.dtype.element_ty == tl.bfloat16:
+    DENSE_INVERSE: tl.constexpr = (
+        H == HV and HV == 16 and K == 128 and V == 128 and USE_G
+        and k.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
+    )
+    if (
+        _AIU_WY and ((H < HV and HV <= 32) or DENSE_INVERSE)
+        and BT == 64 and BK == 64 and BV == 64 and A.dtype.element_ty == tl.bfloat16
+    ):
         p_A = A + ((bos + i_t * BT) * HV + i_h) * BT
         b_A = tl.aiu_load(p_A, (0, 0), (BT, BT), (T - i_t * BT, HV*BT), tl.bfloat16, (1, 0))
     else:
