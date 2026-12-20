@@ -254,10 +254,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     # narrow tiles leave room to prefetch the next gate across the state update
     REPLAY_NARROW: tl.constexpr = (
         _ON_M890 and GROUPED_STATE and not STORE_FINAL_STATE and USE_G and not USE_GK and USE_AIU
-        and PREFETCH_NARROW_G and BK == 128 and BV == 16 and HV >= 8 and HV <= 10
+        and PREFETCH_NARROW_G and BK == 128 and BV == 16 and HV > 4 and HV <= 10
         and w.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
     )
-    DEFER_VALUE: tl.constexpr = REPLAY_NARROW or (
+    DEFER_VALUE: tl.constexpr = (REPLAY_NARROW and HV >= 8) or (
         _ON_M890 and GROUPED_STATE and STORE_FINAL_STATE
         and ((BK == 128 and BV == 16 and HV <= 8) or (BK == 64 and BV == 32 and HV <= 20))
     )
@@ -267,7 +267,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         and K == 128 and V == 128 and BK == 64 and BT == 64 and k.dtype.element_ty == tl.bfloat16
     )
 
-    PREFETCH_G: tl.constexpr = DEFER_VALUE and (BV == 32 or PREFETCH_NARROW_G)
+    PREFETCH_G: tl.constexpr = REPLAY_NARROW or (DEFER_VALUE and (BV == 32 or PREFETCH_NARROW_G))
     # avoid holding the next gate across both projections during recomputation
     LOCAL_GATE: tl.constexpr = HV > 8 and HV <= 16 and BK == 64 and USE_G and not USE_GK
     RECOMPUTE_GATE: tl.constexpr = _ON_M890 and GROUPED_STATE and not STORE_FINAL_STATE and BV == 32 and not LOCAL_GATE
