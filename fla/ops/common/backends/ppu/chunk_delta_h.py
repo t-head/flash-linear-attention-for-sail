@@ -869,6 +869,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
     )
     PAIR_DH: tl.constexpr = dh.dtype.element_ty == tl.bfloat16 and (
         (GROUPED_DHU and LOAD_DO_EARLY and BV == V and BK == 32)
+        or (CARRY_BOTH and HV == 2 * H)
         or (SHARE_SIGNED_DV and USE_AIU and HV > 12)
     )
     # interleave the two halves of the state gradient with gate and key loads
