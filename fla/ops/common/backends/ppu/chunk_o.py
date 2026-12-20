@@ -445,13 +445,18 @@ def chunk_bwd_kernel_dqkwg(
     HOIST: tl.constexpr = HOIST_DG.value and (V.value > BV.value)
 
     all = (B * T).to(tl.int64)
-    WIDE_GROUP: tl.constexpr = (
-        _ON_810E and USE_G and not USE_DW and not STATE_V_FIRST and H < HV and HV <= 32
+    FULL_STATE: tl.constexpr = (
+        USE_G and not USE_DW and not STATE_V_FIRST and H < HV and HV <= 32
         and K == 128 and V == 128 and BT == 64 and BK == K and BV == V
         and q.dtype.element_ty == tl.bfloat16 and k.dtype.element_ty == tl.bfloat16
         and v.dtype.element_ty == tl.bfloat16 and do.dtype.element_ty == tl.bfloat16
     )
-    EARLY_STATE: tl.constexpr = WIDE_GROUP and IS_VARLEN and not USE_G_GAMMA
+    WIDE_GROUP: tl.constexpr = _ON_810E and FULL_STATE
+    PREFETCH_STATE: tl.constexpr = (
+        QK_EPILOGUE and FULL_STATE and HV >= 8 and (HV & (HV - 1)) == 0
+        and h.dtype.element_ty == tl.bfloat16 and dh.dtype.element_ty == tl.bfloat16
+    )
+    EARLY_STATE: tl.constexpr = (WIDE_GROUP or PREFETCH_STATE) and IS_VARLEN and not USE_G_GAMMA
     if IS_VARLEN:
         i_tg = i_t
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -557,8 +562,12 @@ def chunk_bwd_kernel_dqkwg(
         # no longer caps residency at one block per CU.
         p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
         p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
-        b_q = tl.load(p_q, mask=m_qk, other=0.0)
-        b_k = tl.load(p_k, mask=m_qk, other=0.0)
+        if EARLY_STATE:
+            b_k = tl.load(p_k, mask=m_qk, other=0.0)
+            b_q = tl.load(p_q, mask=m_qk, other=0.0)
+        else:
+            b_q = tl.load(p_q, mask=m_qk, other=0.0)
+            b_k = tl.load(p_k, mask=m_qk, other=0.0)
 
     if USE_DW:
         p_dw = dw + o_t[:, None] * (HV*K) + o_k[None, :]
