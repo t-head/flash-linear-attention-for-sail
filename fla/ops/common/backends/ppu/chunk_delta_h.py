@@ -302,7 +302,12 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         H == 2 and HV == 6 and USE_AIU and PREFETCH_V
         and w.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
     )
-    PAIR_STATE: tl.constexpr = DENSE_PREFETCH or (
+    SHORT_PANEL: tl.constexpr = (
+        _ON_810E and GROUPED_STATE and H == 2 and HV == 4 and STORE_FINAL_STATE and USE_G and not USE_GK
+        and USE_AIU and CARRY_V and BV == 16 and BK == 64 and not PREPARE_DECAY
+        and h.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16 and w.dtype.element_ty == tl.bfloat16
+    )
+    PAIR_STATE: tl.constexpr = DENSE_PREFETCH or SHORT_PANEL or (
         _ON_810E and GROUPED_STATE and BK == 64 and USE_G and not USE_GK and h.dtype.element_ty == tl.bfloat16
         and (
             (BV == 16 and not PREPARE_DECAY and HV > 4 and HV <= 8 and (STORE_FINAL_STATE or HV == 8 or PAIR_REPLAY))
@@ -321,7 +326,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         and CARRY_V and BV == 16 and USE_G and not USE_GK
     )
 
-    MID_VALUE: tl.constexpr = MID_RECOMPUTE or (PAIR_NARROW and not STORE_FINAL_STATE)
+    MID_VALUE: tl.constexpr = MID_RECOMPUTE or SHORT_PANEL or (PAIR_NARROW and not STORE_FINAL_STATE)
     STAGE_RECOMPUTE: tl.constexpr = (
         _ON_M890 and GROUPED_STATE and not STORE_FINAL_STATE and HV > 4 and HV < 8
         and USE_AIU and BK == 128 and BV == 16 and USE_G and not USE_GK
