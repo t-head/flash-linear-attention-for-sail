@@ -852,7 +852,8 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
     )
     # narrow tiles can prefetch both do and dv for the previous chunk
     CARRY_BOTH: tl.constexpr = (
-        GROUPED_DHU and HV <= 8 and BK == 64 and BV == 16 and dv.dtype.element_ty == tl.bfloat16
+        GROUPED_DHU and BK == 64 and BV == 16 and dv.dtype.element_ty == tl.bfloat16
+        and (HV <= 8 or (HV == 16 and (H == 4 or H == 8) and USE_AIU and dh.dtype.element_ty == tl.bfloat16))
     )
     SINGLE_BLOCK_DO: tl.constexpr = _ON_M890 and K == BK and BK == 128 and BV == 16 and BT == 64 and V == 128
     PREFETCH_G: tl.constexpr = SINGLE_BLOCK_DO and H < HV
@@ -879,7 +880,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
     )
     PAIR_DH: tl.constexpr = dh.dtype.element_ty == tl.bfloat16 and (
         (GROUPED_DHU and LOAD_DO_EARLY and BV == V and BK == 32)
-        or (CARRY_BOTH and HV == 2 * H)
+        or (CARRY_BOTH and (HV == 2 * H or HV == 16))
         or (SHARE_SIGNED_DV and USE_AIU and HV > 12)
     )
     # interleave the two halves of the state gradient with gate and key loads
