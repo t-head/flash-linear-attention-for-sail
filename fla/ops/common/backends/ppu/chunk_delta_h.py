@@ -850,9 +850,6 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         GROUPED_DHU and USE_AIU and HV >= 12 and BK == 32 and BV == 128 and dv.dtype.element_ty == tl.bfloat16
     )
 
-    PAIR_DH: tl.constexpr = (
-        GROUPED_DHU and LOAD_DO_EARLY and BV == V and BK == 32 and dh.dtype.element_ty == tl.bfloat16
-    )
     LATE_DH: tl.constexpr = CARRY_DO and SINGLE_BLOCK_DO and HV >= 8
     LATE_DV: tl.constexpr = _ON_M890 and GATED_GROUPED_STATE and BK == 64 and BV == 64
     # Issue the first key load between the two state stores.
@@ -865,6 +862,10 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         _ON_M890 and GATED_GROUPED_STATE and HV <= 16 and BK == 64 and BV == 32
         and q.dtype.element_ty == tl.bfloat16 and w.dtype.element_ty == tl.bfloat16
         and do.dtype.element_ty == tl.bfloat16
+    )
+    PAIR_DH: tl.constexpr = dh.dtype.element_ty == tl.bfloat16 and (
+        (GROUPED_DHU and LOAD_DO_EARLY and BV == V and BK == 32)
+        or (SHARE_SIGNED_DV and USE_AIU and HV > 12)
     )
     # interleave the two halves of the state gradient with gate and key loads
     STAGGER_ROWS: tl.constexpr = (
@@ -928,7 +929,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 
         if PAIR_DH:
             b_pair = tl.join(b_dh1.to(dh.dtype.element_ty), b_dh2.to(dh.dtype.element_ty))
-            b_pair = tl.reshape(tl.permute(b_pair, (2, 0, 1)), (2 * BK, V))
+            b_pair = tl.reshape(tl.permute(b_pair, (2, 0, 1)), (2 * BK, BV))
             p_pair = dh + i_t_int64 * HV*K*V + tl.arange(0, 2 * BK)[:, None] * V + o_v[None, :]
             tl.store(p_pair, b_pair)
         if STAGGER_ROWS:
@@ -1005,7 +1006,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             else:
                 b_dv = tl.dot(b_k, b_dh2.to(b_k.dtype), b_dv)
 
-        if PAIR_DH:
+        if PAIR_DH and K > 2*BK:
             b_pair = tl.join(b_dh3.to(dh.dtype.element_ty), b_dh4.to(dh.dtype.element_ty))
             b_pair = tl.reshape(tl.permute(b_pair, (2, 0, 1)), (2 * BK, V))
             tl.store(p_pair + 2 * BK * V, b_pair)
