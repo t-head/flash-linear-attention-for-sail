@@ -130,12 +130,17 @@ def recompute_w_u_fwd_kernel(
         T = eos - bos
     else:
         bos, eos = i_b * T, i_b * T + T
+    PAIRED_COLUMNS: tl.constexpr = (
+        SWAP_GRID and H < HV and HV > 6 and HV <= 32 and USE_G and K == 128 and V == 128 and BT == 64
+        and BK == 64 and BV == BK and A.dtype.element_ty == tl.bfloat16
+        and k.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
+    )
     LOCAL_ROWS: tl.constexpr = (
         SWAP_GRID and USE_G and HV <= 6 and HV >= 3 * H and BT == 64 and K == 128 and V == 128
         and BK == K and BV == V and k.dtype.element_ty == tl.bfloat16
     )
     # keep the chunk base in the pointer so row offsets stay local
-    if LOCAL_ROWS:
+    if LOCAL_ROWS or PAIRED_COLUMNS:
         bos += i_t * BT
         T -= i_t * BT
         i_t = 0
@@ -160,11 +165,7 @@ def recompute_w_u_fwd_kernel(
         b_A = tl.load(p_A, mask=m_A, other=0.0)
 
     # reuse the inverse tile for both projections of each column block
-    if (
-        SWAP_GRID and H < HV and HV > 6 and HV <= 32 and USE_G and K == 128 and V == 128 and BT == 64
-        and BK == 64 and BV == BK and A.dtype.element_ty == tl.bfloat16
-        and k.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
-    ):
+    if PAIRED_COLUMNS:
         base_k = k + (bos*H + i_h // (HV // H)) * K
         base_v = v + (bos*HV + i_h) * V
         base_w = w + (bos*HV + i_h) * K
