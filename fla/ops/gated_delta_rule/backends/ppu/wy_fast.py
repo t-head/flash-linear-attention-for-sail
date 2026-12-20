@@ -301,6 +301,9 @@ def prepare_wy_repr_bwd_kernel(
     )
     LOCAL_WY: tl.constexpr = VALUE_FIRST and HV <= 12 and k.dtype.element_ty == tl.bfloat16
     STORE_DV_EARLY: tl.constexpr = _ON_810E and LOCAL_WY
+    # Narrow the key tile only while accumulating dA.
+    NARROW_DA: tl.constexpr = SHORT_DK and IS_VARLEN and HV > 12
+    BK_DA: tl.constexpr = 16 if NARROW_DA else BK
     if LOCAL_WY:
         bos += i_t * BT
         T -= i_t * BT
@@ -327,12 +330,12 @@ def prepare_wy_repr_bwd_kernel(
     # The backend drops eviction_policy before LLVM lowering, so these hints emit
     # no machine code. They change the compile key, which changes the config the
     # sweep settles on; that selection effect is what is measured. M890P only.
-    for i_k in range(tl.cdiv(K, BK)):
-        o_k = i_k * BK + tl.arange(0, BK)
+    for i_k in tl.range(tl.cdiv(K, BK_DA), num_stages=4 if NARROW_DA else None):
+        o_k = i_k * BK_DA + tl.arange(0, BK_DA)
         m_k = m_t[:, None] & (o_k[None, :] < K)
         p_k = k + (bos*H + i_h // (HV // H)) * K + o_t[:, None] * (H*K) + o_k[None, :]
         p_dw = dw + (bos*HV + i_h) * K + o_t[:, None] * (HV*K) + o_k[None, :]
-        # [BT, BK]
+        # [BT, BK_DA]
         b_k = tl.load(p_k, mask=m_k, other=0.0, eviction_policy=EL)
         b_dw = tl.load(p_dw, mask=m_k, other=0.0, eviction_policy=EL)
         if USE_G:
