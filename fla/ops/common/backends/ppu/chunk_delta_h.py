@@ -264,7 +264,13 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         _ON_M890 and GROUPED_STATE and STORE_FINAL_STATE
         and ((BK == 128 and BV == 16 and HV <= 8) or (BK == 64 and BV == 32 and HV <= 20))
     )
-    CARRY_V: tl.constexpr = PREFETCH_V and BV <= 16
+    DENSE_PREFETCH: tl.constexpr = (
+        _ON_810E and H == HV and HV == 16 and PREPARE_DECAY and BV == 16 and BK == 64
+        and K == 128 and V == 128 and BT == 64 and USE_G and not USE_GK and not STATE_V_FIRST
+        and k.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
+        and w.dtype.element_ty == tl.bfloat16 and h.dtype.element_ty == tl.bfloat16
+    )
+    CARRY_V: tl.constexpr = (PREFETCH_V and BV <= 16) or DENSE_PREFETCH
     EARLY_DECAY: tl.constexpr = (
         PREPARE_DECAY and CARRY_V and STORE_FINAL_STATE and USE_G and not USE_GK and not STATE_V_FIRST
         and K == 128 and V == 128 and BK == 64 and BT == 64 and k.dtype.element_ty == tl.bfloat16
@@ -292,7 +298,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_g_reg = tl.load(p_g0, mask=m_t0, other=0.0).to(tl.float32)
 
     # a paired store covers two complete key blocks at the same value offset
-    PAIR_STATE: tl.constexpr = (
+    PAIR_STATE: tl.constexpr = DENSE_PREFETCH or (
         _ON_810E and GROUPED_STATE and BK == 64 and USE_G and not USE_GK and h.dtype.element_ty == tl.bfloat16
         and (
             (BV == 16 and not PREPARE_DECAY and HV > 4 and HV <= 8 and (STORE_FINAL_STATE or HV == 8))
@@ -306,7 +312,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         _ON_810E and GROUPED_STATE and BK == 64 and HV > 8 and HV <= 32
         and (BV == 16 or (BV == 128 and not STORE_FINAL_STATE))
     )
-    DEFER_GATE_READ: tl.constexpr = (
+    DEFER_GATE_READ: tl.constexpr = (DENSE_PREFETCH and not STORE_FINAL_STATE) or (
         _ON_810E and GROUPED_STATE and BK == 64 and HV <= 32 and not STORE_FINAL_STATE
         and CARRY_V and BV == 16 and USE_G and not USE_GK
     )
