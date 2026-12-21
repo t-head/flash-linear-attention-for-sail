@@ -969,16 +969,11 @@ jobs:
               best_s = ("%s %s %.3fx" % (best.get("kernel"), best.get("phase"),
                                          best.get("speedup", 0.0))
                         if best else "none")
-              # An INFRA verdict from an unstable point reads as "nothing
-              # regressed but red", so name the count and what was already done
-              # about it: the campaign re-measures on its own while it has the
-              # pod budget for it, and then says so.
-              unstable = len(gain.get("unstable") or [])
-              again = (gate.get("sweeps") or {}).get("remeasured") or 0
-              note = ""
-              if unstable:
-                  what = ("re-measured %d round(s)" % again) if again else "re-run"
-                  note = " | %d unstable point(s), %s" % (unstable, what)
+              # A breach inside the point's own sweep scatter is non-blocking
+              # noise, not a regression: name the count so a green run with noise
+              # stays readable, without re-run advice the policy no longer asks for.
+              noise = len(gate.get("noise") or [])
+              note = " | %d noise point(s) (non-blocking)" % noise if noise else ""
               print("::notice::gate %s on %s (%s tier): pooled %s | best kernel %s | "
                     "%d phase, %d kernel regression(s)%s"
                     % (verdict, board, tier, pooled_s, best_s,

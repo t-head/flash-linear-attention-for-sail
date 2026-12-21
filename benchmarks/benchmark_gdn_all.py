@@ -1656,16 +1656,17 @@ def kernel_knee(tol_rel, tol_abs):
 NOISE_FACTOR = 2.0
 
 
-def point_is_unstable(margin, spread):
-    """True when the point's sweeps disagree by more than twice the breach.
+def point_is_unstable(margin, spread, lo):
+    """True when the breach is ambiguous board noise, not a consistent slowdown.
 
     ``margin`` is how far past its own bar the median sweep reads, ``spread`` the
-    range those same sweeps covered. A breach the scatter swallows cannot resolve
-    the bar it is held to, so the gate reports it as noise (non-blocking) rather
-    than naming a kernel that may not have slowed down at all: the paired margin
-    cancels common jitter, so a real slowdown reads consistently across sweeps.
+    range those same sweeps covered, ``lo`` the lowest per-sample margin. A breach
+    is noise only when the scatter spans the passing side (``lo <= 0``: at least
+    one sweep held its speed) and swallows the breach (``spread >= 2 * margin``).
+    When every sweep breaches (``lo > 0``) the slowdown is consistent and stays a
+    regression however wide the scatter -- a large spread alone is not noise.
     """
-    return margin > 0 and spread >= NOISE_FACTOR * margin
+    return margin > 0 and spread >= NOISE_FACTOR * margin and lo <= 0
 
 
 def kernel_gain_rows(sb, so, pts, tol_rel, tol_abs, phases=("fwd", "bwd")):
@@ -1747,6 +1748,7 @@ def kernel_gain_rows(sb, so, pts, tol_rel, tol_abs, phases=("fwd", "bwd")):
                     speedup=median([b / o for b, o in pairs]),
                     base_ms=base_ms, opt_ms=opt_ms,
                     delta_ms=median(deltas), margin_ms=median(margins),
+                    min_margin_ms=min(margins),
                     spread_ms=spread, tol_ms=allowed, rule=rule,
                     paired=len(pairs)))
 
@@ -1778,7 +1780,8 @@ def kernel_gain_rows(sb, so, pts, tol_rel, tol_abs, phases=("fwd", "bwd")):
                 delta_ms=p["delta_ms"], margin_ms=p["margin_ms"],
                 spread_ms=p["spread_ms"], tol_ms=p["tol_ms"], rule=p["rule"]),
                 p["H"], p["HV"])
-            (unstable if point_is_unstable(p["margin_ms"], p["spread_ms"])
+            (unstable if point_is_unstable(p["margin_ms"], p["spread_ms"],
+                                           p["min_margin_ms"])
              else regressed).append(row)
         u["unstable"], u["regressed"] = unstable, regressed
         out.append(u)
@@ -2710,7 +2713,8 @@ def run_gate(args):
         # sweep range: the breach the point is blamed for.
         c["margin"] = 1.0 - c["tol"] - c["speedup"]
         if c["margin"] > 0:
-            if point_is_unstable(c["margin"], c["max"] - c["min"]):
+            lo = 1.0 - c["tol"] - c["max"]
+            if point_is_unstable(c["margin"], c["max"] - c["min"], lo):
                 c["reason"] = "unstable"
                 unstable_points.append(c)
             else:
