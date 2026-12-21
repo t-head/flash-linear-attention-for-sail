@@ -45,6 +45,15 @@ if IS_PPU_M890:
     ]
 
 
+def _prune_fwd_o_configs(configs, named_args, **kwargs):
+    """The BK=64 candidates are measured winners at the M890P K=64/V=128
+    tuning shapes only; other shapes keep the shared BK=32/128 sweep."""
+    a = {**named_args, **kwargs}
+    if a.get('K') == 64 and a.get('V') == 128:
+        return configs
+    return [c for c in configs if c.kwargs.get('BK') != 64]
+
+
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
     'USE_G_GAMMA': lambda args: args['g_gamma'] is not None,
@@ -53,6 +62,7 @@ if IS_PPU_M890:
 @fla_cache_autotune(
     configs=_FWD_O_CONFIGS,
     key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
+    prune_configs_by={'early_config_prune': _prune_fwd_o_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
