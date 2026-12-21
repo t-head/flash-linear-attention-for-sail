@@ -271,7 +271,12 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         and w.dtype.element_ty == tl.bfloat16 and h.dtype.element_ty == tl.bfloat16
     )
     CARRY_V: tl.constexpr = (PREFETCH_V and BV <= 16) or DENSE_PREFETCH
-    EARLY_DECAY: tl.constexpr = (
+    STAGE_VALUE: tl.constexpr = (
+        _ON_810E and GROUPED_STATE and HV == 24 and H == 8 and BK == 64 and BV == 32
+        and USE_AIU and not CARRY_V and STORE_FINAL_STATE and USE_G and not USE_GK
+        and v.dtype.element_ty == tl.bfloat16 and w.dtype.element_ty == tl.bfloat16 and h.dtype.element_ty == tl.bfloat16
+    )
+    EARLY_DECAY: tl.constexpr = STAGE_VALUE or (
         PREPARE_DECAY and CARRY_V and STORE_FINAL_STATE and USE_G and not USE_GK and not STATE_V_FIRST
         and K == 128 and V == 128 and BK == 64 and BT == 64 and k.dtype.element_ty == tl.bfloat16
     )
@@ -280,7 +285,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     # avoid holding the next gate across both projections during recomputation
     LOCAL_GATE: tl.constexpr = HV > 8 and HV <= 16 and BK == 64 and USE_G and not USE_GK
     RECOMPUTE_GATE: tl.constexpr = _ON_M890 and GROUPED_STATE and not STORE_FINAL_STATE and BV == 32 and not LOCAL_GATE
-    DECAY_H1_EARLY: tl.constexpr = RECOMPUTE_GATE and USE_G and not USE_GK and BK == 64
+    DECAY_H1_EARLY: tl.constexpr = STAGE_VALUE or (RECOMPUTE_GATE and USE_G and not USE_GK and BK == 64)
     MID_RECOMPUTE: tl.constexpr = DECAY_H1_EARLY and HV <= 20
     CARRY_G: tl.constexpr = USE_G and (CARRY_V or PREFETCH_G or RECOMPUTE_GATE)
     if CARRY_V or CARRY_G:
@@ -448,6 +453,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_state = tl.reshape(tl.permute(b_paired, (2, 0, 1)), (K, BV))
             tl.store(p_state, b_state)
 
+        if STAGE_VALUE:
+            b_v_in = tl.aiu_load(v + i_v * BV, (t_aiu, 0), (BT, BV), (T, HV*V), tl.bfloat16, (1, 0))
         # aiu_load clamps rows only; its BK-wide column block walks the physical row
         # stride (HV*K here), so it is only safe when K tiles into exact BK-wide blocks.
         if STAGE_RECOMPUTE:
@@ -506,7 +513,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         if PAIR_LATE:
             b_state = tl.reshape(tl.permute(tl.join(b_h1, b_h2), (2, 0, 1)), (K, BV))
             tl.store(p_state, b_state.to(p_state.dtype.element_ty))
-        if CARRY_V or STAGE_RECOMPUTE:
+        if CARRY_V or STAGE_RECOMPUTE or STAGE_VALUE:
             b_v = b_v_in - b_v
         else:
             p_v = v + start * (HV*V) + row[:, None] * (HV*V) + o_v[None, :]
