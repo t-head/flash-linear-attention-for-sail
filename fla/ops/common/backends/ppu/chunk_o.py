@@ -25,7 +25,6 @@ from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 # Must match the smallest BK in the autotune configs below.
 # Used to allocate dg with NK_MAX = cdiv(K, BK_MIN) slices.
 _DQKWG_BK_MIN = 64
-_REDUCE_GRAD = tl.constexpr(IS_PPU_M890 or IS_PPU_810E)
 _M890_AIU = tl.constexpr(IS_PPU_M890 and _IS_AIU_ENABLED)
 _ON_810E = tl.constexpr(IS_PPU_810E)
 
@@ -605,14 +604,14 @@ def chunk_bwd_kernel_dqkwg(
         b_dq = b_dq * b_g_exp[:, None] * scale + _gated_qk_dot(b_ds, b_k)
         if WIDE_GROUP:
             b_q = tl.load(p_q, mask=m_qk, other=0.0)
-        if not _REDUCE_GRAD:
+        if not _ON_810E:
             b_dg = tl.sum(b_q * b_dq, axis=1)
 
         if not WIDE_GROUP:
             b_dk = b_dk * tl.where(m_t, exp2(-b_g + b_g_last), 0)[:, None]
             b_dg_last += tl.sum(b_dk * b_k)
         b_dk += _gated_qk_dot(tl.trans(b_ds), b_q)
-        if _REDUCE_GRAD:
+        if _ON_810E:
             # combine the fp32 terms before the cross-warp reduction
             b_dg = tl.sum(b_q * b_dq - b_k * b_dk, axis=1)
         else:
