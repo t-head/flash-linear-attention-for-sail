@@ -241,8 +241,17 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
+    CHUNK_GATES: tl.constexpr = (
+        _ON_810E and HV == 4 and H == 2 and USE_G and K == 128 and BT == 64 and BC == 16
+        and BK == 32 and k.dtype.element_ty == tl.bfloat16 and A.dtype.element_ty == tl.bfloat16
+    )
     if i_t * BT >= T:
         return
+
+    if CHUNK_GATES:
+        bos += i_t * BT
+        T -= i_t * BT
+        i_t = 0
 
     i_tc0 = i_t * BT
     i_tc1 = i_t * BT + BC
@@ -259,26 +268,42 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     m_tc3 = (i_tc3 + o_i) < T
 
     # load beta for each sub-chunk
-    p_b0 = beta + bos * HV + i_h + (i_tc0 + o_i) * HV
-    p_b1 = beta + bos * HV + i_h + (i_tc1 + o_i) * HV
-    p_b2 = beta + bos * HV + i_h + (i_tc2 + o_i) * HV
-    p_b3 = beta + bos * HV + i_h + (i_tc3 + o_i) * HV
-    b_b0 = tl.load(p_b0, mask=m_tc0, other=0.0).to(tl.float32)
-    b_b1 = tl.load(p_b1, mask=m_tc1, other=0.0).to(tl.float32)
-    b_b2 = tl.load(p_b2, mask=m_tc2, other=0.0).to(tl.float32)
-    b_b3 = tl.load(p_b3, mask=m_tc3, other=0.0).to(tl.float32)
+    if CHUNK_GATES:
+        rows = i_tc0 + tl.arange(0, BT)
+        p_tile = beta + bos * HV + i_h + rows * HV
+        values = tl.load(p_tile, mask=rows < T, other=0.0).to(tl.float32)
+        first, last = tl.split(tl.permute(tl.reshape(values, (2, 2, BC)), (2, 1, 0)))
+        b_b0, b_b1 = tl.split(first)
+        b_b2, b_b3 = tl.split(last)
+    else:
+        p_b0 = beta + bos * HV + i_h + (i_tc0 + o_i) * HV
+        p_b1 = beta + bos * HV + i_h + (i_tc1 + o_i) * HV
+        p_b2 = beta + bos * HV + i_h + (i_tc2 + o_i) * HV
+        p_b3 = beta + bos * HV + i_h + (i_tc3 + o_i) * HV
+        b_b0 = tl.load(p_b0, mask=m_tc0, other=0.0).to(tl.float32)
+        b_b1 = tl.load(p_b1, mask=m_tc1, other=0.0).to(tl.float32)
+        b_b2 = tl.load(p_b2, mask=m_tc2, other=0.0).to(tl.float32)
+        b_b3 = tl.load(p_b3, mask=m_tc3, other=0.0).to(tl.float32)
 
     # load gate if used
     if USE_G:
-        p_g0 = g + bos * HV + i_h + (i_tc0 + o_i) * HV
-        p_g1 = g + bos * HV + i_h + (i_tc1 + o_i) * HV
-        p_g2 = g + bos * HV + i_h + (i_tc2 + o_i) * HV
-        p_g3 = g + bos * HV + i_h + (i_tc3 + o_i) * HV
+        if CHUNK_GATES:
+            rows = i_tc0 + tl.arange(0, BT)
+            p_tile = g + bos * HV + i_h + rows * HV
+            values = tl.load(p_tile, mask=rows < T, other=0.0).to(tl.float32)
+            first, last = tl.split(tl.permute(tl.reshape(values, (2, 2, BC)), (2, 1, 0)))
+            b_g0, b_g1 = tl.split(first)
+            b_g2, b_g3 = tl.split(last)
+        else:
+            p_g0 = g + bos * HV + i_h + (i_tc0 + o_i) * HV
+            p_g1 = g + bos * HV + i_h + (i_tc1 + o_i) * HV
+            p_g2 = g + bos * HV + i_h + (i_tc2 + o_i) * HV
+            p_g3 = g + bos * HV + i_h + (i_tc3 + o_i) * HV
 
-        b_g0 = tl.load(p_g0, mask=m_tc0, other=0.0).to(tl.float32)
-        b_g1 = tl.load(p_g1, mask=m_tc1, other=0.0).to(tl.float32)
-        b_g2 = tl.load(p_g2, mask=m_tc2, other=0.0).to(tl.float32)
-        b_g3 = tl.load(p_g3, mask=m_tc3, other=0.0).to(tl.float32)
+            b_g0 = tl.load(p_g0, mask=m_tc0, other=0.0).to(tl.float32)
+            b_g1 = tl.load(p_g1, mask=m_tc1, other=0.0).to(tl.float32)
+            b_g2 = tl.load(p_g2, mask=m_tc2, other=0.0).to(tl.float32)
+            b_g3 = tl.load(p_g3, mask=m_tc3, other=0.0).to(tl.float32)
 
     ############################################################################
     # Step 1: compute all 10 lower-triangular [BC, BC] blocks of K @ K^T
