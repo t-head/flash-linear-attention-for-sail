@@ -1084,11 +1084,11 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             if USE_G:
                 b_do *= b_g_exp[:, None]
         p_w = w + o_k1[:, None] + o_t[None, :] * (HV*K)
+        p_q = q + o_k1[:, None] + o_t[None, :] * (H*K)
         b_w = tl.load(p_w, mask=m_k1[:, None] & m_t[None, :], other=0.0)
         if STAGE_QUERY:
             b_q = tl.aiu_load(q, (0, t_aiu), (BK, BT), (H*K, T), tl.bfloat16, (0, 1))
         else:
-            p_q = q + o_k1[:, None] + o_t[None, :] * (H*K)
             b_q = tl.load(p_q, mask=m_k1[:, None] & m_t[None, :], other=0.0)
         if USE_G:
             b_dh1 *= bg_last_exp
@@ -1107,11 +1107,11 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             else:
                 b_dh1 = tl.dot((-b_w), b_dv.to(b_w.dtype), acc=b_dh1)
         if K > BK:
+            p_q = q + o_k2[:, None] + o_t[None, :] * (H*K)
             p_w = w + o_k2[:, None] + o_t[None, :] * (HV*K)
             if STAGE_QUERY:
                 b_q = tl.aiu_load(q, (BK, t_aiu), (BK, BT), (H*K, T), tl.bfloat16, (0, 1))
             else:
-                p_q = q + o_k2[:, None] + o_t[None, :] * (H*K)
                 b_q = tl.load(p_q, mask=m_k2[:, None] & m_t[None, :], other=0.0)
             b_w = tl.load(p_w, mask=m_k2[:, None] & m_t[None, :], other=0.0)
             if USE_G:
