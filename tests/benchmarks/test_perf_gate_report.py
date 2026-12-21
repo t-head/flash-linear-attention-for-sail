@@ -159,3 +159,84 @@ def test_regression_with_legacy_grid_still_blocks(tmp_path):
     report = (tmp_path / "gate.md").read_text()
     assert "Compilation time" not in report
     assert "0.800× | -20.0%" in report
+
+
+def test_noise_breach_inside_sweep_scatter_does_not_block(tmp_path):
+    # Median speedup 0.939 sits 0.011 under the 0.950 bar, but the sweeps span
+    # 0.926..0.980 -- wider than twice the breach -- so the point is board noise,
+    # not a regression. The paired margin cancels common jitter; a real slowdown
+    # reads consistently across sweeps. It is reported as non-blocking noise.
+    opt_totals = [108, 107, 106, 102]
+    for arm in ("base", "opt"):
+        for index in range(4):
+            total = 100 if arm == "base" else opt_totals[index]
+            row = dict(H=16, T=16384, e2e=dict(total=total))
+            (tmp_path / f"grid_{arm}_s{index}.json").write_text(json.dumps(dict(meta={}, results=[row])))
+    args = gate.build_parser().parse_args([
+        "--out-dir", str(tmp_path), "--gate-gain-level", "phase",
+        "--gate-tol", "0.05", "--sweeps", "4", "--drop-sweeps", "0",
+    ])
+    assert gate.run_gate(args) == 0
+    report = (tmp_path / "gate.md").read_text()
+    assert "## Noise" in report
+    assert "## Infra problems" not in report
+    assert "non-blocking" in report
+
+
+_FWD_K = "chunk_gated_delta_rule_fwd_kernel_h_blockdim64"
+_BWD_K = "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64"
+
+
+def _write_kernel_grids(path, opt_fwd, opt_bwd):
+    meta = dict(profile_iters=50, shapes=[(16, 32)], seqlens=[16384])
+    for arm in ("base", "opt"):
+        for index in range(4):
+            fwd = 1.0 if arm == "base" else opt_fwd[index]
+            bwd = 1.0 if arm == "base" else opt_bwd[index]
+            row = dict(H=16, HV=32, T=16384, e2e=dict(total=100),
+                       profile=dict(fwd={_FWD_K: {"ms": fwd, "count": 1}},
+                                    bwd={_BWD_K: {"ms": bwd, "count": 1}}))
+            (path / f"grid_{arm}_s{index}.json").write_text(json.dumps(dict(meta=meta, results=[row])))
+
+
+def _kernel_gate_args(path):
+    return gate.build_parser().parse_args([
+        "--out-dir", str(path), "--gate-phase", "total", "--gate-gain-level", "kernel",
+        "--sweeps", "4", "--drop-sweeps", "0",
+    ])
+
+
+def test_kernel_noise_is_non_blocking(tmp_path):
+    # fwd_h median +2.3% but one sweep held its speed (min margin <= 0) and the
+    # scatter swallows the breach -> noise: unstable=yes yet pass=yes, verdict PASS.
+    _write_kernel_grids(tmp_path, [1.015, 1.021, 1.025, 1.060], [1.0, 1.0, 1.0, 1.0])
+    assert gate.run_gate(_kernel_gate_args(tmp_path)) == 0
+    payload = json.loads((tmp_path / "gate.json").read_text())
+    assert len(payload["noise"]) == 1
+    assert payload["kernel_gain"]["regressions"] == []
+    unit = {u["kernel"]: u for u in payload["kernel_gain"]["units"]}["fwd_h_blockdim64"]
+    assert unit["unstable"] == 1 and unit["regressed"] == 0
+    report = (tmp_path / "gate.md").read_text()
+    row = [l for l in report.splitlines() if l.startswith("| fwd | fwd_h_blockdim64")]
+    assert row and row[0].endswith("| yes | yes |")
+
+
+def test_kernel_noise_does_not_hide_a_consistent_regression(tmp_path):
+    # Same noise on fwd_h, but bwd_dhu breaches in every sweep (min margin > 0):
+    # a consistent slowdown stays a regression however wide the scatter, so the
+    # verdict is FAIL and the noise point does not mask it.
+    _write_kernel_grids(tmp_path, [1.015, 1.021, 1.025, 1.060], [1.5, 1.5, 1.5, 1.5])
+    assert gate.run_gate(_kernel_gate_args(tmp_path)) == 2
+    payload = json.loads((tmp_path / "gate.json").read_text())
+    regs = payload["kernel_gain"]["regressions"]
+    assert len(regs) == 1 and regs[0]["kernel"] == "bwd_dhu_blockdim64"
+
+
+def test_every_sweep_breaching_is_a_regression_not_noise(tmp_path):
+    # opt [1.1, 1.1, 1.4, 1.1] vs base 1.0: every sweep is over the 2% allowance,
+    # so the large spread (0.30 ms) does not make it noise -- it is a regression.
+    _write_kernel_grids(tmp_path, [1.1, 1.1, 1.4, 1.1], [1.0, 1.0, 1.0, 1.0])
+    assert gate.run_gate(_kernel_gate_args(tmp_path)) == 2
+    payload = json.loads((tmp_path / "gate.json").read_text())
+    assert len(payload["kernel_gain"]["regressions"]) == 1
+    assert payload["noise"] == []

@@ -23,10 +23,11 @@
 #                   sweep cannot decide it; three was one blip away from a
 #                   false verdict at the 5% band.
 #   PERF_GATE_RETRY  extra full-grid rounds to measure when a blocking gate
-#                   reads an unstable point (default: 1, 0 = report it as it
-#                   is). A breach inside the point's own sweep scatter is not a
-#                   measurement, so the campaign takes another look while the
-#                   pod still has budget instead of handing the author a red.
+#                   is infra and still carries an unreadable point (default: 1,
+#                   0 = report it as it is). A breach inside the point's own
+#                   sweep scatter is reported as non-blocking noise, not a red,
+#                   so this retry only spends budget on a run that is infra for
+#                   another reason while the pod still has time.
 #   PERF_POD_TIMEOUT  minutes this campaign may spend, given to the re-measure
 #                   as a budget so it refuses to start a round the pod cannot
 #                   finish (default: 0 = unknown, no guard). Set it to the
