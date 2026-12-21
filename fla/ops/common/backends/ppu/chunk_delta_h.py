@@ -696,6 +696,10 @@ if IS_PPU_M890:
     _DHU_CONFIGS += [
         triton.Config({'BV': 16, 'BK': 64}, num_warps=4, num_stages=2),
         triton.Config({'BV': 32, 'BK': 64}, num_warps=8, num_stages=2),
+        # nw=4 halves the per-program warp footprint of the BV=32 tile; at
+        # small batch*heads the extra resident programs fill more CUs along
+        # the sequential chunk recurrence (K=64 heads, V-split 4).
+        triton.Config({'BV': 32, 'BK': 64}, num_warps=4, num_stages=2),
         triton.Config({'BV': 64, 'BK': 64}, num_warps=8, num_stages=2),
         # BK=128 folds K=128 into a single unrolled group; the extra stage keeps
         # the next chunk's k/w/q copies in flight behind the sequential recurrence.
