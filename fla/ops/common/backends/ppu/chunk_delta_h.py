@@ -254,6 +254,12 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     GROUPED_STATE: tl.constexpr = (
         H < HV and not STATE_V_FIRST and K == 128 and V == 128 and BT == 64 and k.dtype.element_ty == tl.bfloat16
     )
+    EQUAL_REPLAY: tl.constexpr = (
+        _ON_M890 and H == HV and HV == 16 and not STORE_FINAL_STATE and USE_G and not USE_GK
+        and not STATE_V_FIRST and USE_AIU and K == 128 and V == 128 and BT == 64 and BK == 64 and BV == 32
+        and k.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
+        and w.dtype.element_ty == tl.bfloat16 and h.dtype.element_ty == tl.bfloat16
+    )
     # narrow tiles leave room to prefetch the next gate across the state update
     REPLAY_NARROW: tl.constexpr = (
         _ON_M890 and GROUPED_STATE and not STORE_FINAL_STATE and USE_G and not USE_GK and USE_AIU
@@ -331,7 +337,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         and CARRY_V and BV == 16 and USE_G and not USE_GK
     )
 
-    MID_VALUE: tl.constexpr = MID_RECOMPUTE or SHORT_PANEL or (PAIR_NARROW and not STORE_FINAL_STATE)
+    MID_VALUE: tl.constexpr = EQUAL_REPLAY or MID_RECOMPUTE or SHORT_PANEL or (PAIR_NARROW and not STORE_FINAL_STATE)
     STAGE_RECOMPUTE: tl.constexpr = (
         _ON_M890 and GROUPED_STATE and not STORE_FINAL_STATE and HV > 4 and HV < 8
         and USE_AIU and BK == 128 and BV == 16 and USE_G and not USE_GK
