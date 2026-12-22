@@ -32,7 +32,6 @@ def intracard_pre_scan_ppu(
     K = k.shape[-1]
     HV, V = u.shape[2:]
     hm = k.new_empty(num_subseqs, HV, K, V + K, dtype=torch.float32)
-    # the merged kernel derives its grid from the autotuned BLOCK_SIZE instead of a fixed one
     chunk_cp_fwd_h_ppu(
         k=k,
         w=w,
