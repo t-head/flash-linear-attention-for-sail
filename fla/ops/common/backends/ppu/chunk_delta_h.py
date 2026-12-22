@@ -68,6 +68,28 @@ def _prune_fwd_h_configs(configs, named_args, **kwargs):
     return [c for c in configs if c.kwargs.get('BK', 64) in allowed_bk]
 
 
+def _narrow_chunk_idx_ok(N, T_total, H, HV, K, V, BT, NT):
+    """Compile-time guard for the 32-bit chunk-local indexing in fwd_h.
+
+    The narrowing is enabled per specialization only when every chunk-local
+    index product is provably below 2^31 from launch-time host values (tensor
+    shapes and chunk counts); the guard is passed as a constexpr, so Triton
+    resolves it at compile time with zero runtime cost. Anything not provably
+    below the limit keeps the 64-bit wide-address arithmetic. Covers the three
+    overflow families flagged on the original unconditional narrowing:
+    i_nh*K*V state offsets, bos/eos/boh-derived varlen offsets, and
+    i_t*HV*K*V chunk offsets.
+    """
+    bound = max(
+        NT * HV * K * V,                      # i_t * HV*K*V chunk offset into h
+        N * HV * K * V,                       # i_nh * K*V offset into h0/ht
+        (T_total + 2 * BT) * HV * max(K, V),  # token-row offsets incl. prefetch
+        (T_total + 2 * BT) * H * K,           # k row offsets
+        (T_total + BT) * HV + HV,             # (bos + last_idx) * HV + i_h gate index
+    )
+    return bound < 2**31
+
+
 def _m890_fwd_h_bench(fn, quantiles=None, **kwargs):
     """Time a fwd_h candidate warm, the way the op is actually called.
 
@@ -153,16 +175,23 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     PREFETCH_V: tl.constexpr = False,
     PREFETCH_NARROW_G: tl.constexpr = False,
     PREPARE_DECAY: tl.constexpr = False,
+    NARROW_IDX: tl.constexpr = False,
 ):
-    pid = tl.program_id(0).to(tl.int64)
+    # Chunk-local index width: int32 only when the host-side guard proved every
+    # index product < 2^31 (NARROW_IDX); otherwise the 64-bit wide-address path.
+    # Tensor base pointers are always advanced in int64.
+    IDX: tl.constexpr = tl.int32 if NARROW_IDX else tl.int64
+    pid = tl.program_id(0)
+    if not NARROW_IDX:
+        pid = pid.to(tl.int64)
     NV = tl.cdiv(V, BV)
-    i_v, i_nh = pid % NV, (pid // NV).to(tl.int64)
+    i_v, i_nh = pid % NV, pid // NV
     i_n, i_h = i_nh // HV, i_nh % HV
     if IS_VARLEN:
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        bos, eos = tl.load(cu_seqlens + i_n).to(IDX), tl.load(cu_seqlens + i_n + 1).to(IDX)
         T = eos - bos
         NT = tl.cdiv(T, BT)
-        boh = tl.load(chunk_offsets + i_n).to(tl.int64)
+        boh = tl.load(chunk_offsets + i_n).to(IDX)
         if (_ON_M890 or _ON_810E) and USE_AIU:
             # Empty sequences can start one past the last token.
             bos = tl.where(T > 0, bos, 0)
@@ -189,7 +218,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_h4 = tl.zeros([BK, BV], dtype=tl.float32)
 
     # calculate offset
-    h += (boh * HV + i_h).to(tl.int64) * K*V
+    h += (boh.to(tl.int64) * HV + i_h) * K*V
     v += (bos * HV + i_h).to(tl.int64) * V
     k += (bos * H + i_h // (HV // H)).to(tl.int64) * K
     w += (bos * HV + i_h).to(tl.int64) * K
@@ -295,7 +324,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     MID_RECOMPUTE: tl.constexpr = DECAY_H1_EARLY and HV <= 20
     CARRY_G: tl.constexpr = USE_G and (CARRY_V or PREFETCH_G or RECOMPUTE_GATE)
     if CARRY_V or CARRY_G:
-        o_t0 = tl.arange(0, BT).to(tl.int64)
+        o_t0 = tl.arange(0, BT).to(IDX)
         m_t0 = o_t0 < T
         if CARRY_V:
             p_v0 = v + o_t0[:, None] * (HV*V) + o_v[None, :]
@@ -358,27 +387,27 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     if LOCAL_ROWS:
         tail = (T - (NT - 1) * BT).to(tl.int32)
     for i_t in range(NT):
-        i_t_int64 = i_t.to(tl.int64)
-        # aiu_load takes 32-bit offsets, while the varlen loop index is int64
+        i_t_idx = i_t.to(IDX)
+        # aiu_load takes 32-bit offsets regardless of the chunk-local index width
         t_aiu = (i_t * BT).to(tl.int32)
-        o_t = i_t_int64 * BT + tl.arange(0, BT)
-        # share the 64-bit chunk base between the value load and store
+        o_t = i_t_idx * BT + tl.arange(0, BT)
+        # share the chunk base between the value load and store
         if MID_RECOMPUTE:
             row = tl.arange(0, BT)
-            start = i_t_int64 * BT
+            start = i_t_idx * BT
         else:
             row = o_t
             start = 0
         if LOCAL_ROWS:
-            valid = tl.where(i_t_int64 < NT - 1, BT, tail)
+            valid = tl.where(i_t_idx < NT - 1, BT, tail)
             m_t = tl.arange(0, BT) < valid
         else:
             m_t = o_t < T
         if STATE_V_FIRST:
-            p_h1 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k1[None, :]
+            p_h1 = h + i_t_idx * HV*K*V + o_v[:, None] * K + o_k1[None, :]
             m_h1 = m_v[:, None] & m_k1[None, :]
         else:
-            p_h1 = h + i_t_int64 * HV*K*V + o_k1[:, None] * V + o_v[None, :]
+            p_h1 = h + i_t_idx * HV*K*V + o_k1[:, None] * V + o_v[None, :]
             m_h1 = m_k1[:, None] & m_v[None, :]
         if STAGE_RECOMPUTE:
             b_w = tl.aiu_load(w, (t_aiu, 0), (BT, BK), (T, HV*K), DT_W, (1, 0))
@@ -390,43 +419,43 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             low, high = tl.split(blocks)
             offsets = tl.arange(0, BK // 2)
             groups = offsets // ROWS * (2 * ROWS) + offsets % ROWS
-            p_rows = h + i_t_int64 * (HV*K*V) + groups[:, None] * V + o_v[None, :]
+            p_rows = h + i_t_idx * (HV*K*V) + groups[:, None] * V + o_v[None, :]
             tl.store(p_rows, low)
         elif not LATE_STATE and not PAIR_STATE:
             tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
         if K > BK:
             if STATE_V_FIRST:
-                p_h2 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k2[None, :]
+                p_h2 = h + i_t_idx * HV*K*V + o_v[:, None] * K + o_k2[None, :]
                 m_h2 = m_v[:, None] & m_k2[None, :]
             else:
-                p_h2 = h + i_t_int64 * HV*K*V + o_k2[:, None] * V + o_v[None, :]
+                p_h2 = h + i_t_idx * HV*K*V + o_k2[:, None] * V + o_v[None, :]
                 m_h2 = m_k2[:, None] & m_v[None, :]
             if not LATE_STATE and not PAIR_STATE:
                 tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), mask=m_h2)
         if K > 2*BK:
             if STATE_V_FIRST:
-                p_h3 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k3[None, :]
+                p_h3 = h + i_t_idx * HV*K*V + o_v[:, None] * K + o_k3[None, :]
                 m_h3 = m_v[:, None] & m_k3[None, :]
             else:
-                p_h3 = h + i_t_int64 * HV*K*V + o_k3[:, None] * V + o_v[None, :]
+                p_h3 = h + i_t_idx * HV*K*V + o_k3[:, None] * V + o_v[None, :]
                 m_h3 = m_k3[:, None] & m_v[None, :]
             tl.store(p_h3, b_h3.to(p_h3.dtype.element_ty), mask=m_h3)
         if K > 3*BK:
             if STATE_V_FIRST:
-                p_h4 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k4[None, :]
+                p_h4 = h + i_t_idx * HV*K*V + o_v[:, None] * K + o_k4[None, :]
                 m_h4 = m_v[:, None] & m_k4[None, :]
             else:
-                p_h4 = h + i_t_int64 * HV*K*V + o_k4[:, None] * V + o_v[None, :]
+                p_h4 = h + i_t_idx * HV*K*V + o_k4[:, None] * V + o_v[None, :]
                 m_h4 = m_k4[:, None] & m_v[None, :]
             tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), mask=m_h4)
 
         if PAIR_STATE:
-            p_state = h + i_t_int64 * HV*K*V + tl.arange(0, K)[:, None] * V + o_v[None, :]
+            p_state = h + i_t_idx * HV*K*V + tl.arange(0, K)[:, None] * V + o_v[None, :]
         if PAIR_STATE and not PAIR_NARROW and not PAIR_LATE:
             b_state = tl.reshape(tl.permute(tl.join(b_h1, b_h2), (2, 0, 1)), (K, BV))
             tl.store(p_state, b_state.to(p_state.dtype.element_ty))
         if LOCAL_ROWS:
-            last_idx = i_t_int64 * BT + valid - 1
+            last_idx = i_t_idx * BT + valid - 1
         else:
             last_idx = min((i_t + 1) * BT, T) - 1
         if CARRY_V or CARRY_G:
@@ -1281,6 +1310,7 @@ def chunk_gated_delta_rule_fwd_h_ppu(
         STATE_V_FIRST=state_v_first,
         USE_AIU=_aiu_enabled_for(k, w),
         PREFETCH_V=IS_PPU_810E and H < HV,
+        NARROW_IDX=_narrow_chunk_idx_ok(N, B * T, H, HV, K, V, BT, NT),
     )
     return h, v_new, final_state
 
