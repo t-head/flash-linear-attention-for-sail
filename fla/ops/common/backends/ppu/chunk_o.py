@@ -70,6 +70,8 @@ def chunk_fwd_kernel_o(
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     FOLD_O_SCALE: tl.constexpr,
+    FULL_TILES: tl.constexpr = False,
+    PRELOAD_V: tl.constexpr = False,
 ):
     AIU_STATE: tl.constexpr = (
         _M890_AIU and not STATE_V_FIRST and h.dtype.element_ty == tl.bfloat16
@@ -83,6 +85,15 @@ def chunk_fwd_kernel_o(
         and q.dtype.element_ty == tl.bfloat16 and k.dtype.element_ty == tl.bfloat16
         and v.dtype.element_ty == tl.bfloat16 and h.dtype.element_ty == tl.bfloat16
     )
+    # FULL_TILES is only set for non-varlen launches with T % BT == 0, so every
+    # token mask is provably all-true and can be dropped at compile time.
+    FULL_K: tl.constexpr = FULL_TILES and K % BK == 0
+    FULL_V: tl.constexpr = FULL_TILES and V % BV == 0
+    AIU_V: tl.constexpr = (
+        _M890_AIU and H < HV and HV <= 32 and BK == 32 and V == BV and V == 128
+        and K == 128 and BT == 64 and v.dtype.element_ty == tl.bfloat16
+    )
+    PRELOAD_V_EARLY: tl.constexpr = PRELOAD_V and not AIU_V
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
@@ -123,6 +134,16 @@ def chunk_fwd_kernel_o(
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
     o_v = i_v * BV + tl.arange(0, BV)
+    if PRELOAD_V_EARLY:
+        # v_new does not depend on the state loop; issue its load first so the
+        # memory latency overlaps the q/k/h loads and the dots below.
+        p_v_early = v + o_t[:, None] * (HV*V) + o_v[None, :]
+        if FULL_TILES and FULL_V:
+            b_v = tl.load(p_v_early)
+        elif FULL_TILES:
+            b_v = tl.load(p_v_early, mask=(o_v < V)[None, :], other=0.0)
+        else:
+            b_v = tl.load(p_v_early, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
@@ -135,11 +156,21 @@ def chunk_fwd_kernel_o(
             p_h = h + o_k[:, None] * V + o_v[None, :]
             m_h = m_k[:, None] & (o_v[None, :] < V)
         # [BT, BK]
-        b_q = tl.load(p_q, mask=m_t[:, None] & m_k[None, :], other=0.0)
-        # [BK, BT]
-        b_k = tl.load(p_k, mask=m_k[:, None] & m_t[None, :], other=0.0)
+        if FULL_TILES and FULL_K:
+            b_q = tl.load(p_q)
+            # [BK, BT]
+            b_k = tl.load(p_k)
+        elif FULL_TILES:
+            b_q = tl.load(p_q, mask=m_k[None, :], other=0.0)
+            b_k = tl.load(p_k, mask=m_k[:, None], other=0.0)
+        else:
+            b_q = tl.load(p_q, mask=m_t[:, None] & m_k[None, :], other=0.0)
+            # [BK, BT]
+            b_k = tl.load(p_k, mask=m_k[:, None] & m_t[None, :], other=0.0)
         if AIU_STATE:
             b_h = tl.aiu_load(h, (i_k * BK, 0), (BK, BV), (K, V), tl.bfloat16, (1, 0))
+        elif FULL_K and FULL_V:
+            b_h = tl.load(p_h)
         else:
             b_h = tl.load(p_h, mask=m_h, other=0.0)
 
@@ -157,7 +188,10 @@ def chunk_fwd_kernel_o(
     if USE_G:
         g += bos * HV + i_h
         p_g = g + o_t * HV
-        b_g = tl.load(p_g, mask=m_t, other=0.0)
+        if FULL_TILES:
+            b_g = tl.load(p_g)
+        else:
+            b_g = tl.load(p_g, mask=m_t, other=0.0)
         b_o = b_o * exp2(b_g)[:, None]
         b_A = b_A * exp2(b_g[:, None] - b_g[None, :])
     if USE_G_GAMMA:
@@ -165,20 +199,25 @@ def chunk_fwd_kernel_o(
         b_g = b_gamma * (tl.arange(0, BT) + 1)
         b_o = b_o * exp2(b_g)[:, None]
         b_A = b_A * exp2(b_g[:, None] - b_g[None, :])
-    m_A = (o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t)
+    if FULL_TILES:
+        m_A = o_t[:, None] >= o_t[None, :]
+    else:
+        m_A = (o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t)
     b_A = tl.where(m_A, b_A, 0)
 
     p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
     p_o = o + o_t[:, None] * (HV*V) + o_v[None, :]
 
-    if (
-        _M890_AIU and H < HV and HV <= 32 and BK == 32 and V == BV and V == 128
-        and K == 128 and BT == 64 and v.dtype.element_ty == tl.bfloat16
-    ):
+    if AIU_V:
         p_rows = v + i_t * BT * (HV*V)
         b_v = tl.aiu_load(p_rows, (0, 0), (BT, BV), (T - i_t * BT, HV*V), tl.bfloat16, (1, 0))
-    else:
-        b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
+    elif not PRELOAD_V_EARLY:
+        if FULL_TILES and FULL_V:
+            b_v = tl.load(p_v)
+        elif FULL_TILES:
+            b_v = tl.load(p_v, mask=(o_v < V)[None, :], other=0.0)
+        else:
+            b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
     if FOLD_O_SCALE:
         # Accumulate A@v into b_o and scale the sum once, so a second [BT, BV]
         # fp32 temporary is not live alongside the inter-chunk accumulator.
@@ -190,7 +229,12 @@ def chunk_fwd_kernel_o(
         # to fix mma -> mma layout conversion
         # already solved by triton v3.2 or higher
         b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
-    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
+    if FULL_TILES and FULL_V:
+        tl.store(p_o, b_o.to(p_o.dtype.element_ty))
+    elif FULL_TILES:
+        tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=(o_v < V)[None, :])
+    else:
+        tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
 
 
 def _prune_dqkwg_configs(configs, named_args, **kwargs):
@@ -807,6 +851,14 @@ def chunk_fwd_o_ppu(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
+    # Compile-time gate (M890P only; 810E unverified): both the full-tile
+    # specialization and the early value load require non-varlen launches
+    # with T % BT == 0 (bit-exact scheduling only). Varlen/tail launches keep
+    # the original masked path; other archs keep the exact base compilation
+    # (the new constexprs fold to dead branches).
+    borrow_fwd = IS_PPU_M890
+    full_tiles = borrow_fwd and cu_seqlens is None and T % BT == 0
+
     o = torch.empty_like(v)
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * HV)
     chunk_fwd_kernel_o[grid](
@@ -828,6 +880,8 @@ def chunk_fwd_o_ppu(
         BT=BT,
         STATE_V_FIRST=state_v_first,
         FOLD_O_SCALE=IS_PPU_M890 or (IS_PPU_810E and HV <= 32 and not (HV == 24 and H < HV)),
+        FULL_TILES=full_tiles,
+        PRELOAD_V=full_tiles,
     )
     return o
 

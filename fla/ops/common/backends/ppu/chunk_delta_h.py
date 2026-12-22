@@ -153,6 +153,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     PREFETCH_V: tl.constexpr = False,
     PREFETCH_NARROW_G: tl.constexpr = False,
     PREPARE_DECAY: tl.constexpr = False,
+    FULL_TILES: tl.constexpr = False,
+    PRELOAD_U: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     NV = tl.cdiv(V, BV)
@@ -344,6 +346,16 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         and w.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
     )
 
+    # Full-tile specialization: the launcher only sets FULL_TILES for non-varlen
+    # inputs whose T is a BT multiple, so every token mask is provably all-true.
+    # K/V masks vanish only when the tiles divide the head exactly. The h0/ht
+    # state masks stay untouched.
+    FULL_K: tl.constexpr = FULL_TILES and K % BK == 0
+    FULL_V: tl.constexpr = FULL_TILES and V % BV == 0
+    # u is independent of the w@h product; issue its load before the first dot
+    # on the generic path only (the staged/carried paths already prefetch it).
+    PRELOAD_U_EARLY: tl.constexpr = PRELOAD_U and not (CARRY_V or STAGE_VALUE or STAGE_RECOMPUTE or MID_RECOMPUTE)
+
     STAGGER_STATE: tl.constexpr = (
         _ON_M890 and GROUPED_STATE and USE_AIU and PREFETCH_NARROW_G and USE_G and not USE_GK
         and BK == 128 and BV == 16 and HV > 4 and HV < 8 and w.dtype.element_ty == tl.bfloat16
@@ -393,7 +405,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_rows = h + i_t_int64 * (HV*K*V) + groups[:, None] * V + o_v[None, :]
             tl.store(p_rows, low)
         elif not LATE_STATE and not PAIR_STATE:
-            tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
+            if FULL_K and FULL_V:
+                tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty))
+            else:
+                tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
         if K > BK:
             if STATE_V_FIRST:
                 p_h2 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k2[None, :]
@@ -402,7 +417,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 p_h2 = h + i_t_int64 * HV*K*V + o_k2[:, None] * V + o_v[None, :]
                 m_h2 = m_k2[:, None] & m_v[None, :]
             if not LATE_STATE and not PAIR_STATE:
-                tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), mask=m_h2)
+                if FULL_K and FULL_V:
+                    tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty))
+                else:
+                    tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), mask=m_h2)
         if K > 2*BK:
             if STATE_V_FIRST:
                 p_h3 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k3[None, :]
@@ -410,7 +428,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             else:
                 p_h3 = h + i_t_int64 * HV*K*V + o_k3[:, None] * V + o_v[None, :]
                 m_h3 = m_k3[:, None] & m_v[None, :]
-            tl.store(p_h3, b_h3.to(p_h3.dtype.element_ty), mask=m_h3)
+            if FULL_K and FULL_V:
+                tl.store(p_h3, b_h3.to(p_h3.dtype.element_ty))
+            else:
+                tl.store(p_h3, b_h3.to(p_h3.dtype.element_ty), mask=m_h3)
         if K > 3*BK:
             if STATE_V_FIRST:
                 p_h4 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k4[None, :]
@@ -418,7 +439,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             else:
                 p_h4 = h + i_t_int64 * HV*K*V + o_k4[:, None] * V + o_v[None, :]
                 m_h4 = m_k4[:, None] & m_v[None, :]
-            tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), mask=m_h4)
+            if FULL_K and FULL_V:
+                tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty))
+            else:
+                tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), mask=m_h4)
 
         if PAIR_STATE:
             p_state = h + i_t_int64 * HV*K*V + tl.arange(0, K)[:, None] * V + o_v[None, :]
@@ -448,7 +472,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         elif USE_G:
             b_g_last = tl.load(g + (bos * HV + last_idx * HV + i_h).to(tl.int64)).to(tl.float32)
             p_g = g + (bos * HV + i_h).to(tl.int64) + o_t * HV
-            b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
+            if FULL_TILES:
+                b_g = tl.load(p_g).to(tl.float32)
+            else:
+                b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
 
         if EARLY_DECAY:
             b_decay = tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
@@ -473,6 +500,14 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
         if STAGGER_STATE:
             tl.store(p_rows + ROWS * V, high)
+        if PRELOAD_U_EARLY:
+            p_u = v + start * (HV*V) + row[:, None] * (HV*V) + o_v[None, :]
+            if FULL_TILES and FULL_V:
+                b_u_in = tl.load(p_u)
+            elif FULL_TILES:
+                b_u_in = tl.load(p_u, mask=m_v[None, :], other=0.0)
+            else:
+                b_u_in = tl.load(p_u, mask=m_t[:, None] & m_v[None, :], other=0.0)
         if STATE_V_FIRST:
             b_v = tl.dot(b_w, tl.trans(b_h1).to(DT_W))
         else:
@@ -521,21 +556,36 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             tl.store(p_state, b_state.to(p_state.dtype.element_ty))
         if CARRY_V or STAGE_RECOMPUTE or STAGE_VALUE:
             b_v = b_v_in - b_v
+        elif PRELOAD_U_EARLY:
+            b_v = b_u_in - b_v
         else:
             p_v = v + start * (HV*V) + row[:, None] * (HV*V) + o_v[None, :]
-            b_v = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v
+            if FULL_TILES and FULL_V:
+                b_v = tl.load(p_v) - b_v
+            elif FULL_TILES:
+                b_v = tl.load(p_v, mask=m_v[None, :], other=0.0) - b_v
+            else:
+                b_v = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v
 
         if SAVE_NEW_VALUE:
             p_v = v_new + start * (HV*V) + row[:, None] * (HV*V) + o_v[None, :]
             b_out = b_v.to(p_v.dtype.element_ty)
             if not DEFER_VALUE and not MID_VALUE:
-                tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
+                if FULL_TILES and FULL_V:
+                    tl.store(p_v, b_out)
+                elif FULL_TILES:
+                    tl.store(p_v, b_out, mask=m_v[None, :])
+                else:
+                    tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
 
         if USE_G:
             if EARLY_DECAY:
                 b_v = b_v * b_decay
             else:
-                b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
+                if FULL_TILES:
+                    b_v = b_v * exp2(b_g_last - b_g)[:, None]
+                else:
+                    b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
             b_g_last = exp2(b_g_last)
             if not DECAY_H1_EARLY:
                 b_h1 *= b_g_last
@@ -1259,6 +1309,11 @@ def chunk_gated_delta_rule_fwd_h_ppu(
         final_state = k.new_empty(N, HV, K, V, dtype=torch.float32) if output_final_state else None
 
     v_new = torch.empty_like(u) if save_new_value else None
+    # Compile-time gate (M890P only; 810E unverified): both the full-tile
+    # specialization and the early u/v_new load require non-varlen launches
+    # with T % BT == 0. Varlen/tail launches and other archs keep the base path.
+    borrow_fwd = IS_PPU_M890
+    full_tiles = borrow_fwd and cu_seqlens is None and T % BT == 0
     def grid(meta): return (triton.cdiv(V, meta['BV']) * N * HV,)
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
         k=k,
@@ -1281,6 +1336,8 @@ def chunk_gated_delta_rule_fwd_h_ppu(
         STATE_V_FIRST=state_v_first,
         USE_AIU=_aiu_enabled_for(k, w),
         PREFETCH_V=IS_PPU_810E and H < HV,
+        FULL_TILES=full_tiles,
+        PRELOAD_U=full_tiles,
     )
     return h, v_new, final_state
 
