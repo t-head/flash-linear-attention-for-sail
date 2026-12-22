@@ -352,7 +352,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     # share the tail bound between the token mask and the last gate index
     LOCAL_ROWS: tl.constexpr = (
         _ON_M890 and GROUPED_STATE and USE_AIU and USE_G and not USE_GK and STORE_FINAL_STATE
-        and BK == 64 and BV == 32 and HV > 20 and HV <= 32 and w.dtype.element_ty == tl.bfloat16
+        and BK == 64 and BV == 32 and HV > 20 and HV <= 32 and HV <= 2 * H and w.dtype.element_ty == tl.bfloat16
         and v.dtype.element_ty == tl.bfloat16
     )
     if LOCAL_ROWS:
