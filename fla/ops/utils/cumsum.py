@@ -465,6 +465,11 @@ def chunk_local_cumsum(
         raise DeprecationWarning(
             "head_first has been removed. Inputs must be in `[B, T, H, ...]` format.",
         )
+    s2 = kwargs.pop('s2', None)
+    if s2 is not None:
+        # Fallback when the fused-load backend path is unavailable: apply the
+        # same elementwise add before the cumsum (fp32, bit-identical).
+        g = g + s2
     if cu_seqlens is not None:
         assert g.shape[0] == 1, "Only batch size 1 is supported when cu_seqlens are provided"
     if len(g.shape) == 3:

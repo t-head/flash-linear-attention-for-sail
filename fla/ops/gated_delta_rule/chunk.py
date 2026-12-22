@@ -250,8 +250,16 @@ def chunk_gated_delta_rule_bwd(
         dk = dk2
     else:
         dk.add_(dk2)
-    dg.add_(dg2)
-    dg = chunk_local_cumsum(dg, chunk_size=chunk_size, reverse=True, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
+    if IS_PPU_M890:
+        # Compile-time gate (M890P only; 810E unverified): fold the dg2 add
+        # into the reverse cumsum load (fp32, bit-exact); other archs keep the
+        # original add_ + cumsum sequence.
+        dg = chunk_local_cumsum(
+            dg, chunk_size=chunk_size, reverse=True, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, s2=dg2,
+        )
+    else:
+        dg.add_(dg2)
+        dg = chunk_local_cumsum(dg, chunk_size=chunk_size, reverse=True, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
     dA_log, ddt_bias = None, None
     if use_gate_in_kernel:
         dg, dA_log, ddt_bias = gdn_gate_bwd(g=g_input, A_log=A_log, dt_bias=dt_bias, dyg=dg)

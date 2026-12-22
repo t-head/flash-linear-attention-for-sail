@@ -1052,5 +1052,10 @@ def chunk_bwd_dqkwg_ppu(
         dq = sum_group_heads(dq, HV // H)
         dk = sum_group_heads(dk, HV // H)
     if dg is not None:
-        dg = dg.sum(0)
+        if IS_PPU_M890 and NK_MAX == 1:
+            # Single K tile: reducing over one slice is a copy, so take the
+            # contiguous view instead of launching a sum kernel (bit-identical).
+            dg = dg[0]
+        else:
+            dg = dg.sum(0)
     return dq, dk, dw, dg
