@@ -251,6 +251,7 @@ def _wy_bwd_autotune_kwargs():
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'ADD_DK': lambda args: args['dk_in'] is not None,
 })
 @fla_cache_autotune(
     **_wy_bwd_autotune_kwargs(),
@@ -269,6 +270,7 @@ def prepare_wy_repr_bwd_kernel(
     dv,
     db,
     dg,
+    dk_in,
     cu_seqlens,
     chunk_indices,
     T,
@@ -284,6 +286,7 @@ def prepare_wy_repr_bwd_kernel(
     SWAP_GRID: tl.constexpr,
     EL: tl.constexpr,
     EF: tl.constexpr,
+    ADD_DK: tl.constexpr,
 ):
     if SWAP_GRID:
         i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
@@ -420,7 +423,16 @@ def prepare_wy_repr_bwd_kernel(
             b_db += tl.sum(b_dkb * b_k, 1)
             b_db += tl.sum(b_dkbg * b_k, 1)
 
-        tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_k)
+        b_dk_out = b_dk.to(p_dk.dtype.element_ty)
+        if ADD_DK:
+            # Reproduce torch.add_ on bf16 exactly: round the fp32 accumulator
+            # to bf16 first (the original dk2 store), then add the incoming
+            # bf16 dk in fp32 and round again. dk_in is read-only and the
+            # output is a fresh tensor, so autotune re-benchmarking is safe.
+            p_dk_in = dk_in + (bos*HV + i_h) * K + o_t[:, None] * (HV*K) + o_k[None, :]
+            b_dk_in = tl.load(p_dk_in, mask=m_k, other=0.0)
+            b_dk_out = (b_dk_out.to(tl.float32) + b_dk_in.to(tl.float32)).to(p_dk.dtype.element_ty)
+        tl.store(p_dk, b_dk_out, mask=m_k)
 
     # compute row offsets after the key loop to shorten their live range
     if SHORT_DK:
@@ -487,12 +499,16 @@ def prepare_wy_repr_bwd_ppu(
     g: torch.Tensor = None,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
+    dk_in: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, K, V, HV = *k.shape, v.shape[-1], v.shape[2]
     BT = A.shape[-1]
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    # The incoming dk is already group-summed by dqkwg; folding it before the
+    # wy group reduction would double-count it, so GQA keeps the caller-side add.
+    assert dk_in is None or H == HV, "dk_in fusion requires H == HV"
 
     dk = k.new_empty(B, T, HV, K)
     dv = torch.empty_like(v)
@@ -512,6 +528,7 @@ def prepare_wy_repr_bwd_ppu(
         dv=dv,
         db=db,
         dg=dg,
+        dk_in=dk_in,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         T=T,

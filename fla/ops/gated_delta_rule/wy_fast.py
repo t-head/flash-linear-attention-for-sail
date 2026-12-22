@@ -305,6 +305,7 @@ def prepare_wy_repr_bwd(
     g: torch.Tensor = None,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
+    dk_in: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, K, V, HV = *k.shape, v.shape[-1], v.shape[2]
     BT = A.shape[-1]
@@ -344,6 +345,10 @@ def prepare_wy_repr_bwd(
     )
     if H != HV:
         dk = dk.view(B, T, H, HV // H, K).sum(3)
+    if dk_in is not None:
+        # Fallback when the fused-store backend path is unavailable: keep the
+        # original caller-side add_ semantics on the group-reduced dk.
+        dk.add_(dk_in)
     return dk, dv, db, dg
 
 
