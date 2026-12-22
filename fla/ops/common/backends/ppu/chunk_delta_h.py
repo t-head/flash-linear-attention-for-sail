@@ -883,6 +883,12 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         GROUPED_DHU and HV <= 8 and BK == 64 and BV == 16 and dv.dtype.element_ty == tl.bfloat16
     )
     SINGLE_BLOCK_DO: tl.constexpr = _ON_M890 and K == BK and BK == 128 and BV == 16 and BT == 64 and V == 128
+    WIDE_REUSE: tl.constexpr = (
+        SINGLE_BLOCK_DO and GATED_GROUPED_STATE and USE_AIU and HV > 2 * H and HV >= 8 and HV <= 12
+        and q.dtype.element_ty == tl.bfloat16 and w.dtype.element_ty == tl.bfloat16
+        and do.dtype.element_ty == tl.bfloat16 and dh.dtype.element_ty == tl.bfloat16
+        and dv.dtype.element_ty == tl.bfloat16
+    )
     PREFETCH_G: tl.constexpr = SINGLE_BLOCK_DO and H < HV
     CARRY_DO: tl.constexpr = CARRY_BOTH or (
         _ON_M890 and HV == 2 * H and HV >= 6 and HV <= 12 and BV == 16 and BT == 64 and K == 128 and V == 128
@@ -892,7 +898,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         GROUPED_DHU and USE_AIU and HV >= 12 and BK == 32 and BV == 128 and dv.dtype.element_ty == tl.bfloat16
     )
 
-    LATE_DH: tl.constexpr = CARRY_DO and SINGLE_BLOCK_DO and HV >= 8
+    LATE_DH: tl.constexpr = WIDE_REUSE or CARRY_DO and SINGLE_BLOCK_DO and HV >= 8
     LATE_DV: tl.constexpr = _ON_M890 and GATED_GROUPED_STATE and BK == 64 and BV == 64
     # Issue the first key load between the two state stores.
     DEFER_DH2: tl.constexpr = (
