@@ -28,6 +28,31 @@ _DQKWG_BK_MIN = 64
 _M890_AIU = tl.constexpr(IS_PPU_M890 and _IS_AIU_ENABLED)
 _ON_810E = tl.constexpr(IS_PPU_810E)
 
+_FWD_O_CONFIGS = [
+    triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
+    for BK in [32, 128]
+    for BV in [128]
+    for num_warps in [4, 8]
+    for num_stages in [2, 3, 4]
+]
+if IS_PPU_M890:
+    # K=64 heads: BK=64 covers K in one loop trip (BK=32 needs two, BK=128
+    # carries a masked half tile). Only the two measured winners are listed;
+    # each extra candidate is compiled on the first call at a new key.
+    _FWD_O_CONFIGS += [
+        triton.Config({'BK': 64, 'BV': 128}, num_warps=4, num_stages=2),
+        triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=2),
+    ]
+
+
+def _prune_fwd_o_configs(configs, named_args, **kwargs):
+    """The BK=64 candidates are measured winners at the M890P K=64/V=128
+    tuning shapes only; other shapes keep the shared BK=32/128 sweep."""
+    a = {**named_args, **kwargs}
+    if a.get('K') == 64 and a.get('V') == 128:
+        return configs
+    return [c for c in configs if c.kwargs.get('BK') != 64]
+
 
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
@@ -35,14 +60,9 @@ _ON_810E = tl.constexpr(IS_PPU_810E)
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=[
-        triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for BK in [32, 128]
-        for BV in [128]
-        for num_warps in [4, 8]
-        for num_stages in [2, 3, 4]
-    ],
+    configs=_FWD_O_CONFIGS,
     key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
+    prune_configs_by={'early_config_prune': _prune_fwd_o_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])

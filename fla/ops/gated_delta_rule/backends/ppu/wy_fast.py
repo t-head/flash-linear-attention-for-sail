@@ -139,6 +139,12 @@ def recompute_w_u_fwd_kernel(
         SWAP_GRID and USE_G and HV <= 6 and HV >= 3 * H and BT == 64 and K == 128 and V == 128
         and BK == K and BV == V and k.dtype.element_ty == tl.bfloat16
     )
+    # Single-K-block / two-tile specializations, scoped to the M890P
+    # K=64/V=128 tuning shapes. The paired-column and local-row paths are
+    # K=128 paths and never take these branches; full-width BV=V configs
+    # (e.g. BV=128 at V=128) stay on the generic single-pass projection.
+    PRELOAD_K: tl.constexpr = _SWAP_GRID and K == 64 and V == 128 and K <= BK
+    TWO_TILE_V: tl.constexpr = _SWAP_GRID and K == 64 and V == 128 and BV < V and V <= 2 * BV
     # keep the chunk base in the pointer so row offsets stay local
     if LOCAL_ROWS or PAIRED_COLUMNS:
         bos += i_t * BT
@@ -193,7 +199,34 @@ def recompute_w_u_fwd_kernel(
             tl.store(base_w + o_hv, b_w.to(w.dtype.element_ty), mask=m_t[:, None])
         return
 
-    _project_values(v, u, b_A, b_b, bos, i_h, o_t, m_t, HV, V, BV)
+    # Issue the k load before the value projection so its latency overlaps
+    # the v dots; the tile is reused in the K loop below.
+    if PRELOAD_K:
+        o_k0 = tl.arange(0, BK)
+        m_k0 = m_t[:, None] & (o_k0[None, :] < K)
+        p_k0 = k + (bos*H + i_h // (HV // H)) * K + o_t[:, None] * (H*K) + o_k0[None, :]
+        b_k0 = tl.load(p_k0, mask=m_k0, other=0.0)
+
+    if TWO_TILE_V:
+        # Two-tile value projection: load both v tiles before the first dot
+        # so the second load overlaps the first dot/store. Same dots and
+        # stores as the generic loop, only the load order changes.
+        o_v0 = tl.arange(0, BV)
+        m_v0 = m_t[:, None] & (o_v0[None, :] < V)
+        p_v0 = v + (bos*HV + i_h) * V + o_t[:, None] * (HV*V) + o_v0[None, :]
+        b_v0 = tl.load(p_v0, mask=m_v0, other=0.0)
+        o_v1 = BV + tl.arange(0, BV)
+        m_v1 = m_t[:, None] & (o_v1[None, :] < V)
+        p_v1 = v + (bos*HV + i_h) * V + o_t[:, None] * (HV*V) + o_v1[None, :]
+        b_v1 = tl.load(p_v1, mask=m_v1, other=0.0)
+        p_u0 = u + (bos*HV + i_h) * V + o_t[:, None] * (HV*V) + o_v0[None, :]
+        b_u0 = tl.dot(b_A, (b_v0 * b_b[:, None]).to(b_v0.dtype), allow_tf32=False)
+        tl.store(p_u0, b_u0.to(p_u0.dtype.element_ty), mask=m_v0)
+        p_u1 = u + (bos*HV + i_h) * V + o_t[:, None] * (HV*V) + o_v1[None, :]
+        b_u1 = tl.dot(b_A, (b_v1 * b_b[:, None]).to(b_v1.dtype), allow_tf32=False)
+        tl.store(p_u1, b_u1.to(p_u1.dtype.element_ty), mask=m_v1)
+    else:
+        _project_values(v, u, b_A, b_b, bos, i_h, o_t, m_t, HV, V, BV)
 
     if USE_G and not EARLY_GATE:
         p_g = g + (bos*HV + i_h) + o_t * HV
@@ -204,7 +237,10 @@ def recompute_w_u_fwd_kernel(
         m_k = m_t[:, None] & (o_k[None, :] < K)
         p_k = k + (bos*H + i_h // (HV // H)) * K + o_t[:, None] * (H*K) + o_k[None, :]
         p_w = w + (bos*HV + i_h) * K + o_t[:, None] * (HV*K) + o_k[None, :]
-        b_k = tl.load(p_k, mask=m_k, other=0.0)
+        if PRELOAD_K:
+            b_k = b_k0
+        else:
+            b_k = tl.load(p_k, mask=m_k, other=0.0)
         b_kb = b_k * b_b[:, None]
         if USE_G:
             b_kb *= b_g[:, None]
@@ -311,6 +347,10 @@ def prepare_wy_repr_bwd_kernel(
     # Narrow the key tile only while accumulating dA.
     NARROW_DA: tl.constexpr = SHORT_DK and IS_VARLEN and HV > 12
     BK_DA: tl.constexpr = 16 if NARROW_DA else BK
+    # Single-K-block specialization, scoped to the M890P K=64/V=128 tuning
+    # shapes: both K loops read the same k/dw tiles when K fits in one BK
+    # tile and the dA loop is not narrowed to BK_DA.
+    SINGLE_K: tl.constexpr = _SWAP_GRID and K == 64 and V == 128 and K <= BK and BK_DA == BK
     if LOCAL_WY:
         bos += i_t * BT
         T -= i_t * BT
@@ -334,6 +374,19 @@ def prepare_wy_repr_bwd_kernel(
         b_bg = b_b * b_g_exp
         b_dg = tl.zeros([BT], dtype=tl.float32)
 
+    # Load the shared k/dw tiles once; the dk/dw loop below reuses them
+    # instead of re-reading the same addresses. The hoisted loads carry the
+    # dA-loop eviction hint (the backend drops these hints before lowering;
+    # they only key the compile). The multi-block path keeps the original
+    # per-iteration loads and their respective hints.
+    if SINGLE_K:
+        o_k0 = tl.arange(0, BK)
+        m_k0 = m_t[:, None] & (o_k0[None, :] < K)
+        p_k0 = k + (bos*H + i_h // (HV // H)) * K + o_t[:, None] * (H*K) + o_k0[None, :]
+        b_k0 = tl.load(p_k0, mask=m_k0, other=0.0, eviction_policy=EL)
+        p_dw0 = dw + (bos*HV + i_h) * K + o_t[:, None] * (HV*K) + o_k0[None, :]
+        b_dw0 = tl.load(p_dw0, mask=m_k0, other=0.0, eviction_policy=EL)
+
     # The backend drops eviction_policy before LLVM lowering, so these hints emit
     # no machine code. They change the compile key, which changes the config the
     # sweep settles on; that selection effect is what is measured. M890P only.
@@ -343,8 +396,12 @@ def prepare_wy_repr_bwd_kernel(
         p_k = k + (bos*H + i_h // (HV // H)) * K + o_t[:, None] * (H*K) + o_k[None, :]
         p_dw = dw + (bos*HV + i_h) * K + o_t[:, None] * (HV*K) + o_k[None, :]
         # [BT, BK_DA]
-        b_k = tl.load(p_k, mask=m_k, other=0.0, eviction_policy=EL)
-        b_dw = tl.load(p_dw, mask=m_k, other=0.0, eviction_policy=EL)
+        if SINGLE_K:
+            b_k = b_k0
+            b_dw = b_dw0
+        else:
+            b_k = tl.load(p_k, mask=m_k, other=0.0, eviction_policy=EL)
+            b_dw = tl.load(p_dw, mask=m_k, other=0.0, eviction_policy=EL)
         if USE_G:
             b_kbg = (b_k * b_bg[:, None]).to(b_dw.dtype)
         else:
@@ -395,8 +452,12 @@ def prepare_wy_repr_bwd_kernel(
         p_k = k + (bos*H + i_h // (HV // H)) * K + o_t[:, None] * (H*K) + o_k[None, :]
         p_dk = dk + (bos*HV + i_h) * K + o_t[:, None] * (HV*K) + o_k[None, :]
         p_dw = dw + (bos*HV + i_h) * K + o_t[:, None] * (HV*K) + o_k[None, :]
-        b_k = tl.load(p_k, mask=m_k, other=0.0)
-        b_dw = tl.load(p_dw, mask=m_k, other=0.0, eviction_policy="evict_first")
+        if SINGLE_K:
+            b_k = b_k0
+            b_dw = b_dw0
+        else:
+            b_k = tl.load(p_k, mask=m_k, other=0.0)
+            b_dw = tl.load(p_dw, mask=m_k, other=0.0, eviction_policy="evict_first")
 
         # dkb/dAkb share b_k as B-operand; dkbg uses b_dw (evict_first)
         b_dkb = tl.dot(b_dA, b_k)
