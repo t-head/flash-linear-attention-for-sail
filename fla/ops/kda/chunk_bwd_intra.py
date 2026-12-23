@@ -649,8 +649,12 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
             b_old_dk = tl.reshape(dk_tile, (BC, BK))
             b_old_dg = tl.reshape(dg_tile, (BC, BK))
         else:
-            # Assign four half rows to each warp for the read and write.
-            dk_offsets = tl.reshape(tl.permute(tl.reshape(off_ck, (4, 4, 2, 32)), (0, 2, 1, 3)), (8, 32, 4))
+            dk_group = tl.arange(0, 8)[:, None, None]
+            dk_lane = tl.arange(0, 32)[None, :, None]
+            dk_elem = tl.arange(0, 4)[None, None, :]
+            dk_row = i_ti.to(tl.int32) + (dk_group // 2) * 4 + dk_lane // 8
+            dk_col = i_k.to(tl.int32) * BK + (dk_group % 2) * 32 + (dk_lane % 8) * 4 + dk_elem
+            dk_offsets = dk_row * (HV * K) + dk_col
             dk_packet = tl.load(dk + dk_offsets, cache_modifier=".cg")
         if SAFE_GATE_DOT_PRECISION == 'bf16x3':
             b_dkt_diag = _v900_bf16x3_dot(tl.trans(b_dAkk), b_k * b_b[:, None] * b_gq_diag) + b_dkt_diag
