@@ -552,7 +552,12 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     b_dk += b_dkt
 
     tl.store(p_dk2, b_dk.to(p_dk2.dtype.element_ty), mask=m_ck)
-    tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_ck)
+    if V900_KDA and not V900_TAIL:
+        out_dg = tl.reshape(b_dg.to(p_dg.dtype.element_ty), (2, 8, 2, 2, 2, 8))
+        tile_dg = tl.permute(out_dg, (2, 4, 0, 3, 1, 5))
+        tl.store(dg + o_group_pair, tl.reshape(tile_dg, (16, 32, 2)))
+    else:
+        tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_ck)
 
 
 @dispatch
