@@ -649,9 +649,9 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
             b_old_dk = tl.reshape(dk_tile, (BC, BK))
             b_old_dg = tl.reshape(dg_tile, (BC, BK))
         else:
-            dk_raw = tl.load(dk + o_group_fp, cache_modifier=".cg")
-            dk_tile = tl.permute(tl.reshape(dk_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
-            b_old_dk = tl.reshape(dk_tile, (BC, BK))
+            # Assign four half rows to each warp for the read and write.
+            dk_offsets = tl.reshape(tl.permute(tl.reshape(off_ck, (4, 4, 2, 32)), (0, 2, 1, 3)), (8, 32, 4))
+            dk_packet = tl.load(dk + dk_offsets, cache_modifier=".cg")
         if SAFE_GATE_DOT_PRECISION == 'bf16x3':
             b_dkt_diag = _v900_bf16x3_dot(tl.trans(b_dAkk), b_k * b_b[:, None] * b_gq_diag) + b_dkt_diag
         else:
@@ -680,14 +680,16 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
 
     if V900_KDA:
         b_dg += (b_dk - b_dkt) * b_k + b_old_dg
-        b_dk += b_old_dk
-    else:
-        b_dg += (b_dk - b_dkt) * b_k + tl.load(p_dg, mask=m_ck, other=0.0)
-        b_dk += tl.load(p_dk, mask=m_ck, other=0.0)
-    b_dk += b_dkt
-
-    tl.store(p_dk2, b_dk.to(p_dk2.dtype.element_ty), mask=m_ck)
-    if V900_KDA:
+        if not V900_TAIL:
+            dk_blocks = tl.reshape(b_dk, (4, 4, 2, 32))
+            dk_direct = tl.reshape(tl.permute(dk_blocks, (0, 2, 1, 3)), (8, 32, 4))
+            dkt_blocks = tl.reshape(b_dkt, (4, 4, 2, 32))
+            dk_trans = tl.reshape(tl.permute(dkt_blocks, (0, 2, 1, 3)), (8, 32, 4))
+            dk_updated = (dk_direct + dk_packet) + dk_trans
+            tl.store(dk2 + dk_offsets, dk_updated.to(p_dk2.dtype.element_ty))
+        else:
+            dk_updated = (b_dk + b_old_dk) + b_dkt
+            tl.store(p_dk2, dk_updated.to(p_dk2.dtype.element_ty), mask=m_ck)
         if not V900_TAIL and i_ti + BC <= T:
             out_dg = tl.reshape(b_dg.to(p_dg.dtype.element_ty), (2, 8, 2, 2, 2, 8))
             tile_dg = tl.permute(out_dg, (2, 4, 0, 3, 1, 5))
@@ -695,6 +697,11 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         else:
             tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_ck)
     else:
+        b_dg += (b_dk - b_dkt) * b_k + tl.load(p_dg, mask=m_ck, other=0.0)
+        b_dk += tl.load(p_dk, mask=m_ck, other=0.0)
+        b_dk += b_dkt
+
+        tl.store(p_dk2, b_dk.to(p_dk2.dtype.element_ty), mask=m_ck)
         tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_ck)
 
 
