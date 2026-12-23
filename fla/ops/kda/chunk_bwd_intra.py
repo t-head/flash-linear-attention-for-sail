@@ -411,8 +411,16 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         o_row_fp = i_ti.to(tl.int32) + (group_fp // 4) * 8 + lane_fp // 16
         o_col_fp = i_k.to(tl.int32) * BK + (group_fp % 4) * 16 + lane_fp % 16
         o_group_fp = o_row_fp * (HV * K) + o_col_fp
-        b_g_raw = tl.load(g + o_group_fp)
-        b_g_tile = tl.permute(tl.reshape(b_g_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
+        # Match MMA lane bits to columns 2 and 4 followed by rows 1, 2 and 4.
+        group_pair = tl.arange(0, 16)[:, None, None]
+        lane_pair = tl.arange(0, 32)[None, :, None]
+        elem_pair = tl.arange(0, 2)[None, None, :]
+        o_row_pair = i_ti.to(tl.int32) + (group_pair & 2) * 4 + lane_pair // 4
+        o_blk_pair = (group_pair & 8) * 4 + (group_pair & 1) * 16 + (group_pair & 4) * 2
+        o_col_pair = i_k.to(tl.int32) * BK + o_blk_pair + (lane_pair % 4) * 2 + elem_pair
+        o_group_pair = o_row_pair * (HV * K) + o_col_pair
+        b_g_raw = tl.load(g + o_group_pair)
+        b_g_tile = tl.permute(tl.reshape(b_g_raw, (2, 2, 2, 2, 8, 8)), (2, 4, 0, 3, 1, 5))
         b_g = tl.reshape(b_g_tile, (BC, BK)).to(tl.float32)
     b_dq = tl.zeros([BC, BK], dtype=tl.float32)
     b_dk = tl.zeros([BC, BK], dtype=tl.float32)
