@@ -590,7 +590,10 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         p_dg = dg + off_ck
         # Both tensors use the same eight 8x16 groups. The outer axis selects the tensor.
         grad_base = tl.where(tl.arange(0, 2) == 0, dk, dg)
-        grad_pair = tl.load(grad_base[:, None, None] + o_group_fp[None, :, :])
+        if V900_TAIL:
+            grad_pair = tl.load(grad_base[:, None, None] + o_group_fp[None, :, :])
+        else:
+            grad_pair = tl.load(grad_base[:, None, None] + o_group_fp[None, :, :], cache_modifier=".cg")
         dk_raw, dg_raw = tl.split(tl.permute(grad_pair, (1, 2, 0)))
         dk_tile = tl.permute(tl.reshape(dk_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
         dg_tile = tl.permute(tl.reshape(dg_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
