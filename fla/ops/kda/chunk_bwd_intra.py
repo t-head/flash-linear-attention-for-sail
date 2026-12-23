@@ -364,10 +364,16 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     o_i = tl.arange(0, BC)
     o_c = i_ti + o_i
     o_Ai = i_i * BC + o_i
-    m_c = o_c < T
+    if V900_KDA:
+        m_c = tl.full([BC], True, tl.int1)
+    else:
+        m_c = o_c < T
     m_Ai = o_Ai < BT
     m_ck = m_c[:, None] & m_k[None, :]
-    i_te = min(i_ti + BC, T) - 1
+    if V900_KDA:
+        i_te = i_ti + BC - 1
+    else:
+        i_te = min(i_ti + BC, T) - 1
 
     # run the future-block dkt loop first while only b_dkt is live to cut peak register pressure
     b_dkt = tl.zeros([BC, BK], dtype=tl.float32)
