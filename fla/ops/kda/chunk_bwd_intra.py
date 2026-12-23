@@ -381,6 +381,8 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
             b_dAkk = tl.trans(tl.load(dAkk + o_j[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAj, other=0.0))
             b_dkt = tl.dot(b_dAkk, b_kb * b_gkn, b_dkt)
 
+    if V900_KDA:
+        b_g = tl.load(g + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0).to(tl.float32)
     b_dq = tl.zeros([BC, BK], dtype=tl.float32)
     b_dk = tl.zeros([BC, BK], dtype=tl.float32)
     b_gn = tl.load(g + i_ti * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
@@ -399,7 +401,8 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
             b_dq = tl.dot(b_dAqk, b_kg, b_dq)
             b_dk = tl.dot(b_dAkk, b_kg, b_dk)
 
-    b_g = tl.load(g + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0).to(tl.float32)
+    if not V900_KDA:
+        b_g = tl.load(g + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0).to(tl.float32)
     if i_i < NC - 1:
         b_gn_end = tl.load(g + i_te * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
         b_dkt *= exp2(b_gn_end - b_g)
@@ -427,20 +430,21 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
 
     b_kg = b_k * b_gk_diag
     b_dq += tl.dot(b_dAqk, b_kg, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
-    if V900_KDA:
-        b_old_dq = dq.load([(bos + i_ti).to(tl.int32), (i_hv * K + i_k * BK).to(tl.int32)])
     b_dk += tl.dot(b_dAkk, b_kg, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
 
-    # finish and store dq before diagonal dkt dots to keep b_dq out of the peak live set
-    if not V900_KDA:
+    # Store dq before the transposed dots. The default path can then release the accumulator.
+    if V900_KDA:
+        b_old_dq = dq.load([(bos + i_ti).to(tl.int32), (i_hv * K + i_k * BK).to(tl.int32)])
+    else:
         p_dq = dq + o_c[:, None] * (HV * K) + o_k[None, :]
     p_dq2 = dq2 + o_c[:, None] * (HV * K) + o_k[None, :]
     p_db = db + o_c * HV
 
-    b_dg = b_q * b_dq
     if V900_KDA:
+        b_dq_gate = b_dq
         b_dq += b_old_dq
     else:
+        b_dg = b_q * b_dq
         b_dq += tl.load(p_dq, mask=m_ck, other=0.0)
     tl.store(p_dq2, b_dq.to(p_dq2.dtype.element_ty), mask=m_ck)
 
@@ -461,7 +465,12 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     p_dk2 = dk2 + o_c[:, None] * (HV * K) + o_k[None, :]
     p_dg = dg + o_c[:, None] * (HV * K) + o_k[None, :]
 
-    b_dg += (b_dk - b_dkt) * b_k + tl.load(p_dg, mask=m_ck, other=0.0)
+    if V900_KDA:
+        # Preserve both FP32 contractions in the gate gradient.
+        b_dg = tl.fma(b_dk - b_dkt, b_k.to(tl.float32), tl.load(p_dg, mask=m_ck, other=0.0))
+        b_dg = tl.fma(b_q.to(tl.float32), b_dq_gate, b_dg)
+    else:
+        b_dg += (b_dk - b_dkt) * b_k + tl.load(p_dg, mask=m_ck, other=0.0)
     b_dk += tl.load(p_dk, mask=m_ck, other=0.0)
     b_dk += b_dkt
 
