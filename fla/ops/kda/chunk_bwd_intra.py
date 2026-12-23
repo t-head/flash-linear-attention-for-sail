@@ -237,6 +237,11 @@ def chunk_kda_bwd_kernel_intra(
 
 
 _V900P = IS_NVIDIA and device_torch_lib.get_device_name(0) == 'ZW-V900P'
+if _V900P:
+    try:
+        from triton.tools.tensor_descriptor import TensorDescriptor
+    except ImportError:
+        _V900P = False
 
 
 def _use_v900_kda(args):
@@ -246,6 +251,7 @@ def _use_v900_kda(args):
         and (args['BT'], args['BC'], args['BK']) == (64, 16, 64)
         and args['cu_seqlens'] is None and not args.get('USE_GRAPH', False)
         and args['q'].dtype == args['k'].dtype == torch.bfloat16
+        and args['dq'].is_contiguous() and args['dq'].data_ptr() % 16 == 0
         and args['dq2'].dtype == args['dk2'].dtype == torch.bfloat16
         and all(args[name].dtype == torch.float32 for name in ('g', 'beta', 'dAqk', 'dAkk', 'dq', 'dk', 'dg'))
         and device_torch_lib.get_device_name(args['q'].device) == 'ZW-V900P'
@@ -259,7 +265,6 @@ def _prune_safe_gate_configs(configs, nargs, **kwargs):
 
 
 @triton.heuristics({
-    'V900_KDA': _use_v900_kda,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
@@ -337,7 +342,8 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
 
     dAqk += (bos * HV + i_hv) * BT
     dAkk += (bos * HV + i_hv) * BT
-    dq += (bos * HV + i_hv) * K
+    if not V900_KDA:
+        dq += (bos * HV + i_hv) * K
     dk += (bos * HV + i_hv) * K
     dq2 += (bos * HV + i_hv) * K
     dk2 += (bos * HV + i_hv) * K
@@ -375,8 +381,6 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
             b_dAkk = tl.trans(tl.load(dAkk + o_j[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAj, other=0.0))
             b_dkt = tl.dot(b_dAkk, b_kb * b_gkn, b_dkt)
 
-    if V900_KDA:
-        b_g = tl.load(g + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0).to(tl.float32)
     b_dq = tl.zeros([BC, BK], dtype=tl.float32)
     b_dk = tl.zeros([BC, BK], dtype=tl.float32)
     b_gn = tl.load(g + i_ti * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
@@ -395,8 +399,7 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
             b_dq = tl.dot(b_dAqk, b_kg, b_dq)
             b_dk = tl.dot(b_dAkk, b_kg, b_dk)
 
-    if not V900_KDA:
-        b_g = tl.load(g + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0).to(tl.float32)
+    b_g = tl.load(g + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0).to(tl.float32)
     if i_i < NC - 1:
         b_gn_end = tl.load(g + i_te * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
         b_dkt *= exp2(b_gn_end - b_g)
@@ -424,15 +427,21 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
 
     b_kg = b_k * b_gk_diag
     b_dq += tl.dot(b_dAqk, b_kg, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
+    if V900_KDA:
+        b_old_dq = dq.load([(bos + i_ti).to(tl.int32), (i_hv * K + i_k * BK).to(tl.int32)])
     b_dk += tl.dot(b_dAkk, b_kg, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
 
     # finish and store dq before diagonal dkt dots to keep b_dq out of the peak live set
-    p_dq = dq + o_c[:, None] * (HV * K) + o_k[None, :]
+    if not V900_KDA:
+        p_dq = dq + o_c[:, None] * (HV * K) + o_k[None, :]
     p_dq2 = dq2 + o_c[:, None] * (HV * K) + o_k[None, :]
     p_db = db + o_c * HV
 
     b_dg = b_q * b_dq
-    b_dq += tl.load(p_dq, mask=m_ck, other=0.0)
+    if V900_KDA:
+        b_dq += b_old_dq
+    else:
+        b_dq += tl.load(p_dq, mask=m_ck, other=0.0)
     tl.store(p_dq2, b_dq.to(p_dq2.dtype.element_ty), mask=m_ck)
 
     b_db = tl.sum(b_dk * b_k, axis=1)
@@ -502,7 +511,7 @@ def chunk_kda_bwd_intra(
     grid = (NK * NC * NT, B * HV)
     kernel = chunk_kda_bwd_kernel_intra_safe_gate if safe_gate else chunk_kda_bwd_kernel_intra
     gate_kwargs = {'GATE_SHIFT': (-lower_bound if lower_bound is not None else 2.0) * RCP_LN2} if safe_gate else {}
-    kernel[grid](
+    kernel_args = dict(
         q=q,
         k=k,
         g=g,
@@ -529,6 +538,12 @@ def chunk_kda_bwd_intra(
         **gate_kwargs,
         USE_GRAPH=use_graph,
     )
+    if _V900P and safe_gate:
+        kernel_args['V900_KDA'] = _use_v900_kda(kernel_args)
+        if kernel_args['V900_KDA']:
+            # A row spans every head so the tile advances along the token axis.
+            kernel_args['dq'] = TensorDescriptor(dq, [B * T, HV * K], [HV * K, 1], [BC, BK])
+    kernel[grid](**kernel_args)
     db = db2.sum(0).add_(db)
 
     return dq2, dk2, db, dg
