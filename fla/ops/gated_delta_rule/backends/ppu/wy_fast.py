@@ -19,13 +19,22 @@ from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 
 RECOMPUTE_W_U_NUM_WARPS = [2, 4, 8]
 
+# M890P: heads on the fastest grid axis run the GQA-group heads sharing a k tile
+# back-to-back. The launchers read this same constant so the grid cannot drift.
+_SWAP_GRID = tl.constexpr(IS_PPU_M890)
+# Grid axes 1 and 2 are limited to 65535 blocks; axis 0 is not. Swapping puts NT on
+# axis 1, so the swap is only legal while NT fits there. Packed varlen inputs can
+# exceed it (one chunk per document), and those must keep NT on axis 0.
+_GRID_AXIS1_MAX = 65535
+
 
 def _prune_rwu_fwd_configs(configs, named_args, **kwargs):
-    """The 128-column tile was measured at H >= 64. Below that it is a candidate
-    upstream's 64x64 sweep does not have, and autotune can pick it on a reading
-    that does not hold in steady state."""
+    """The nw8/ns1 128-column tile was measured at H >= 64; below that autotune can
+    pick it on a reading that does not hold in steady state. The nw4/ns3 128-column
+    tile is measured at the GQA shapes and stays for all H."""
     if kwargs.get('H', 0) < 64:
-        return [c for c in configs if c.kwargs.get('BV', 64) <= 64]
+        return [c for c in configs
+                if c.kwargs.get('BV', 64) <= 64 or (c.num_warps, c.num_stages) != (8, 1)]
     return configs
 
 
@@ -41,6 +50,10 @@ def _rwu_fwd_autotune_kwargs():
             for num_stages in [2, 3, 4]
         ]
         configs.append(triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=1))  # H >= 64
+        # V=128 fits one full-width v pass, collapsing the two-iteration BV=64 loop into
+        # a single wide dot: less loop overhead and better lane utilization on the memory
+        # pipe. BV is the dot's N dim, so the BT contraction and numerics are unchanged.
+        configs.append(triton.Config({'BK': 64, 'BV': 128}, num_warps=4, num_stages=3))
         kwargs['prune_configs_by'] = {'early_config_prune': _prune_rwu_fwd_configs}
     elif IS_PPU_M890:
         configs = [
@@ -88,8 +101,12 @@ def recompute_w_u_fwd_kernel(
     BV: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    SWAP_GRID: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    if SWAP_GRID:
+        i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    else:
+        i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -144,18 +161,27 @@ def _prune_wy_bwd_configs(configs, named_args, **kwargs):
 
 
 def _wy_bwd_autotune_kwargs():
+    configs = [
+        triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=2),
+        triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=4),
+        triton.Config({'BK': 16, 'BV': 32}, num_warps=4, num_stages=3),
+        triton.Config({'BK': 16, 'BV': 32}, num_warps=4, num_stages=4),
+        # Large-K hardening tiles; only active when K > 192 via early_config_prune.
+        triton.Config({'BK': 64, 'BV': 32}, num_warps=4, num_stages=2),
+        triton.Config({'BK': 64, 'BV': 32}, num_warps=4, num_stages=3),
+        triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=2),
+        triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=3),
+    ]
+    if IS_PPU_M890 or IS_PPU_810E:
+        # M890P: a finer V tile trades occupancy for L2 locality and latency hiding
+        # on the GQA-shared k tile. 810E is memory-pipe bound with the grid already
+        # full, so there the win is latency hiding alone, not L2.
+        # BV != 32 repartitions the fp32 db/dA reductions: same precision, different
+        # summation order. BK < 64, so early_config_prune still drops this tile once
+        # K > 192.
+        configs.append(triton.Config({'BK': 32, 'BV': 16}, num_warps=2, num_stages=3))
     return {
-        'configs': [
-            triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=2),
-            triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=4),
-            triton.Config({'BK': 16, 'BV': 32}, num_warps=4, num_stages=3),
-            triton.Config({'BK': 16, 'BV': 32}, num_warps=4, num_stages=4),
-            # Large-K hardening tiles; only active when K > 192 via early_config_prune.
-            triton.Config({'BK': 64, 'BV': 32}, num_warps=4, num_stages=2),
-            triton.Config({'BK': 64, 'BV': 32}, num_warps=4, num_stages=3),
-            triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=2),
-            triton.Config({'BK': 128, 'BV': 32}, num_warps=8, num_stages=3),
-        ],
+        'configs': configs,
         'key': ['H', 'HV', 'K', 'V', 'BT', 'IS_VARLEN'],
         'prune_configs_by': {'early_config_prune': _prune_wy_bwd_configs},
     }
@@ -194,8 +220,14 @@ def prepare_wy_repr_bwd_kernel(
     BV: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    SWAP_GRID: tl.constexpr,
+    EL: tl.constexpr,
+    EF: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    if SWAP_GRID:
+        i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    else:
+        i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -224,14 +256,17 @@ def prepare_wy_repr_bwd_kernel(
         b_bg = b_b * b_g_exp
         b_dg = tl.zeros([BT], dtype=tl.float32)
 
+    # The backend drops eviction_policy before LLVM lowering, so these hints emit
+    # no machine code. They change the compile key, which changes the config the
+    # sweep settles on; that selection effect is what is measured. M890P only.
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = m_t[:, None] & (o_k[None, :] < K)
         p_k = k + (bos*H + i_h // (HV // H)) * K + o_t[:, None] * (H*K) + o_k[None, :]
         p_dw = dw + (bos*HV + i_h) * K + o_t[:, None] * (HV*K) + o_k[None, :]
         # [BT, BK]
-        b_k = tl.load(p_k, mask=m_k, other=0.0)
-        b_dw = tl.load(p_dw, mask=m_k, other=0.0)
+        b_k = tl.load(p_k, mask=m_k, other=0.0, eviction_policy=EL)
+        b_dw = tl.load(p_dw, mask=m_k, other=0.0, eviction_policy=EL)
         if USE_G:
             b_kbg = (b_k * b_bg[:, None]).to(b_dw.dtype)
         else:
@@ -247,9 +282,9 @@ def prepare_wy_repr_bwd_kernel(
         p_v = v + (bos*HV + i_h) * V + o_t[:, None] * (HV*V) + o_v[None, :]
         p_dv = dv + (bos*HV + i_h) * V + o_t[:, None] * (HV*V) + o_v[None, :]
         p_du = du + (bos*HV + i_h) * V + o_t[:, None] * (HV*V) + o_v[None, :]
-        b_v = tl.load(p_v, mask=m_v, other=0.0)
+        b_v = tl.load(p_v, mask=m_v, other=0.0, eviction_policy=EF)
         b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
-        b_du = tl.load(p_du, mask=m_v, other=0.0)
+        b_du = tl.load(p_du, mask=m_v, other=0.0, eviction_policy=EF)
         b_dA = tl.dot(b_du, tl.trans(b_vb), b_dA)
         b_dvb = tl.dot(b_A, b_du)
         b_dv = b_dvb * b_b[:, None]
@@ -327,7 +362,9 @@ def recompute_w_u_fwd_ppu(
 
     w = k.new_empty(B, T, HV, K)
     u = torch.empty_like(v)
-    recompute_w_u_fwd_kernel[(NT, B*HV)](
+    swap = _SWAP_GRID.value and NT <= _GRID_AXIS1_MAX
+    grid = (B*HV, NT) if swap else (NT, B*HV)
+    recompute_w_u_fwd_kernel[grid](
         k=k,
         v=v,
         beta=beta,
@@ -343,6 +380,7 @@ def recompute_w_u_fwd_ppu(
         K=K,
         V=V,
         BT=BT,
+        SWAP_GRID=swap,
     )
     return w, u
 
@@ -368,7 +406,9 @@ def prepare_wy_repr_bwd_ppu(
     dv = torch.empty_like(v)
     dg = torch.empty_like(g) if g is not None else None
     db = torch.empty_like(beta)
-    prepare_wy_repr_bwd_kernel[(NT, B * HV)](
+    swap = _SWAP_GRID.value and NT <= _GRID_AXIS1_MAX
+    grid = (B * HV, NT) if swap else (NT, B * HV)
+    prepare_wy_repr_bwd_kernel[grid](
         k=k,
         v=v,
         beta=beta,
@@ -388,6 +428,9 @@ def prepare_wy_repr_bwd_ppu(
         K=K,
         V=V,
         BT=BT,
+        SWAP_GRID=swap,
+        EL="evict_last" if IS_PPU_M890 else "",
+        EF="evict_first" if IS_PPU_M890 else "",
     )
     if H != HV:
         dk = sum_group_heads(dk, HV // H)
