@@ -477,6 +477,12 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         b_g_raw = tl.load(g + o_group_pair)
         b_g_tile = tl.permute(tl.reshape(b_g_raw, (2, 2, 2, 2, 8, 8)), (2, 4, 0, 3, 1, 5))
         b_g = tl.reshape(b_g_tile, (BC, BK)).to(tl.float32)
+        if not V900_TAIL:
+            da_index = tl.arange(0, 2 * BC)
+            da_row = da_index % BC
+            da_base = tl.where(da_index < BC, dAqk, dAkk)
+            da_offset = (i_ti + da_row) * (HV * BT)
+            history = tl.zeros([2 * BC, BK], dtype=tl.float32)
     b_dq = tl.zeros([BC, BK], dtype=tl.float32)
     b_dk = tl.zeros([BC, BK], dtype=tl.float32)
     if V900_KDA and not V900_TAIL:
@@ -501,13 +507,19 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
                 b_gk = tl.load(g + o_j[:, None] * (HV * K) + o_k[None, :], mask=m_k[None, :], other=0.0).to(tl.float32)
             b_kg = b_k * exp2(b_gn - b_gk)
             if V900_KDA:
-                b_dAqk = tl.load(dAqk + off_ij, mask=m_dAf, other=0.0)
-                b_dAkk = tl.load(dAkk + off_ij, mask=m_dAf, other=0.0)
+                if not V900_TAIL:
+                    da_ij = tl.load(da_base[:, None] + (da_offset[:, None] + o_Aj[None, :]))
+                    history = tl.dot(da_ij, b_kg, history)
+                else:
+                    b_dAqk = tl.load(dAqk + off_ij, mask=m_dAf, other=0.0)
+                    b_dAkk = tl.load(dAkk + off_ij, mask=m_dAf, other=0.0)
+                    b_dq = tl.dot(b_dAqk, b_kg, b_dq)
+                    b_dk = tl.dot(b_dAkk, b_kg, b_dk)
             else:
                 b_dAqk = tl.load(dAqk + o_c[:, None] * (HV * BT) + o_Aj[None, :], mask=m_dAf, other=0.0)
                 b_dAkk = tl.load(dAkk + o_c[:, None] * (HV * BT) + o_Aj[None, :], mask=m_dAf, other=0.0)
-            b_dq = tl.dot(b_dAqk, b_kg, b_dq)
-            b_dk = tl.dot(b_dAkk, b_kg, b_dk)
+                b_dq = tl.dot(b_dAqk, b_kg, b_dq)
+                b_dk = tl.dot(b_dAkk, b_kg, b_dk)
 
     if not V900_KDA:
         b_g = tl.load(g + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0).to(tl.float32)
@@ -517,6 +529,9 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         else:
             b_gn_end = tl.load(g + i_te * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
         b_dkt *= exp2(b_gn_end - b_g)
+    if V900_KDA:
+        if not V900_TAIL:
+            b_dq, b_dk = tl.split(tl.permute(tl.reshape(history, (2, BC, BK)), (1, 2, 0)))
     if i_i > 0:
         b_gqn = exp2(b_g - b_gn)
         b_dq *= b_gqn
