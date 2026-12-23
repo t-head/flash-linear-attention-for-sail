@@ -355,11 +355,15 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
 
     if V900_KDA and not V900_TAIL:
         g_base = g + (bos * HV + i_hv) * K
-        edge = tl.arange(0, 2)
-        edge_off = (i_ti + edge[:, None] * (BC - 1)) * (HV * K) + o_k[None, :]
-        edge_mask = ((edge[:, None] == 0) | (i_i < NC - 1)) & m_k[None, :]
+        edge = tl.arange(0, 2)[None, :, None]
+        edge_row = i_ti + edge * (BC - 1)
+        group = tl.arange(0, 4)[:, None, None]
+        edge_col = i_k * BK + (group & 1) * 32 + (group & 2) * 8 + tl.arange(0, 16)[None, None, :]
+        edge_off = edge_row * (HV * K) + edge_col
+        edge_mask = ((edge == 0) | (i_i < NC - 1)) & (edge_col < K)
         edge_raw = tl.load(g_base + edge_off, mask=edge_mask, other=0.0).to(tl.float32)
-        start_vec, end_vec = tl.split(tl.trans(edge_raw))
+        edge_pair = tl.permute(tl.reshape(edge_raw, (2, 2, 2, 16)), (1, 0, 3, 2))
+        start_vec, end_vec = tl.split(tl.reshape(edge_pair, (BK, 2)))
 
     q += (bos * H + i_h) * K
     k += (bos * H + i_h) * K
