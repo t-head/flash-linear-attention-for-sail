@@ -219,6 +219,16 @@ def test_recompute_w_u_fwd(
             (2, 2, 64, True, True),     # varlen D=64: masked 128-column tiles
             (2, 4, 64, True, False),    # varlen D=64 GVA, ungated
         ]
+    ] + [
+        # M890P head-group tiles: LOCAL_ROWS at HV <= 6 on the BK=BV=128 tile, PAIRED_COLUMNS
+        # at HV in (6, 32] on the BK=BV=64 tile. Neither exists on the other boards.
+        pytest.param(H, HV, 128, varlen, True,
+                     id=f"H{H}-HV{HV}-D128-{'varlen' if varlen else 'dense'}-use_gTrue",
+                     marks=pytest.mark.skipif(not IS_PPU_M890, reason='M890P head-group tiles'))
+        for (H, HV, varlen) in [
+            (2, 6, False), (2, 8, False), (4, 16, False),
+            (2, 6, True), (2, 8, True), (4, 16, True),
+        ]
     ],
 )
 def test_recompute_w_u_fwd_each_config(
@@ -461,6 +471,41 @@ def test_chunk_kkt_solve_correlated_keys_high_beta(
     )
 
     assert_close('A', A_ref.float(), A_tri.float(), 0.02)
+
+
+@pytest.mark.skipif(not IS_PPU_M890, reason='M890P paired diagonal inverse')
+@pytest.mark.parametrize('cu_seqlens', [None, [0, 96, 173]], ids=['dense', 'packed'])
+def test_chunk_kkt_solve_correlated_keys_high_beta_grouped(cu_seqlens, monkeypatch):
+    """`PAIR_DIAGONALS` batches two diagonal inverses, which needs BK=32 with H < HV at K=128.
+
+    The test above pins H == HV, so the paired path is never reached there.
+    """
+    from fla.ops.gated_delta_rule.backends.ppu.chunk_fwd import chunk_gated_delta_rule_fwd_kkt_solve_kernel
+
+    torch.manual_seed(42)
+    B, T, H, HV, D, BT = 1, 173, 2, 8, 128, 64
+    beta_eff = 1.9375
+    k = torch.full((B, T, H, D), D ** -0.5, dtype=torch.bfloat16, device=device)
+    v = torch.randn(B, T, HV, D, dtype=torch.bfloat16, device=device)
+    beta = torch.full((B, T, HV), beta_eff, dtype=torch.bfloat16, device=device)
+    g = torch.zeros(B, T, HV, dtype=torch.float32, device=device)
+    cu = None if cu_seqlens is None else torch.LongTensor(cu_seqlens).to(device)
+
+    A_ref = _kkt_solve_ref_fp64(k, g, beta, cu_seqlens=cu, chunk_size=BT)
+
+    tuner = chunk_gated_delta_rule_fwd_kkt_solve_kernel.fn
+    configs = [c for c in tuner.configs if c.kwargs['BK'] == 32]
+    assert configs
+    for config in configs:
+        with monkeypatch.context() as patch:
+            patch.setattr(tuner, 'configs', [config])
+            patch.setattr(tuner, 'cache', {})
+            _, _, A_tri = chunk_gated_delta_rule_fwd_intra(
+                k=k, v=v, g=g, beta=beta, cu_seqlens=cu, chunk_size=BT,
+            )
+            assert tuner.best_config is config
+
+        assert_close('A', A_ref.float(), A_tri.float(), 0.02)
 
 
 @pytest.mark.parametrize(
@@ -853,6 +898,71 @@ def test_chunk_gated_delta_rule_fwd_h_empty_sequence(K, input_scale, monkeypatch
         assert_close('h', h_ref, h, 0.005)
         assert_close('v_new', vn_ref, vn, 0.005)
         assert_close('final_state', fs_ref, fs[1:], 0.005)
+
+
+@pytest.mark.skipif(not IS_PPU_M890, reason='M890P grouped-state tiles')
+@pytest.mark.parametrize('output_final_state', [False, True], ids=['no-final-state', 'final-state'])
+@pytest.mark.parametrize('varlen', [False, True], ids=['dense', 'varlen'])
+def test_chunk_gated_delta_rule_fwd_h_grouped_state_tiles(varlen, output_final_state, monkeypatch):
+    """The grouped-state tiles need H < HV with K = V = 128 and a narrow tile.
+
+    HV=4 at V=64 never reaches them: REPLAY_NARROW / STAGE_RECOMPUTE / STAGGER_STATE ask
+    for BK=128 with BV=16, RECOMPUTE_GATE for BV=32, and all of them for HV in (4, 10].
+    """
+    from fla.ops.common.backends.ppu.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
+    from fla.ops.utils.ppu import _IS_AIU_ENABLED
+
+    if not _IS_AIU_ENABLED:
+        pytest.skip('AIU staging is disabled, so the grouped-state tiles are not selected')
+
+    torch.manual_seed(42)
+    BT, H, HV, K, V = 64, 2, 6, 128, 128
+    if varlen:
+        # an empty sequence plus two chunk-aligned ones, so the per-sequence baseline applies
+        cu_seqlens = torch.tensor([0, 0, 128, 192], dtype=torch.long, device=device)
+        T = 192
+    else:
+        cu_seqlens, T = None, 128
+    N = 1 if cu_seqlens is None else len(cu_seqlens) - 1
+    k = torch.randn(1, T, H, K, dtype=torch.bfloat16, device=device)
+    w = torch.randn(1, T, HV, K, dtype=torch.bfloat16, device=device)
+    u = torch.randn(1, T, HV, V, dtype=torch.bfloat16, device=device)
+    g = torch.randn(1, T, HV, dtype=torch.float32, device=device) * 0.1
+    h0 = torch.randn(N, HV, K, V, dtype=torch.float32, device=device)
+
+    spans = [(0, T)] if cu_seqlens is None else [
+        (int(cu_seqlens[i]), int(cu_seqlens[i + 1])) for i in range(N)
+    ]
+    refs = [
+        chunk_gated_delta_rule_fwd_h_ref(k[:, s:e], w[:, s:e], u[:, s:e], g[:, s:e], h0[i:i + 1], BT)
+        for i, (s, e) in enumerate(spans) if e > s
+    ]
+    h_ref = torch.cat([r[0] for r in refs], dim=1)
+    vn_ref = torch.cat([r[1] for r in refs], dim=1)
+    fs_ref = torch.cat([r[2] for r in refs], dim=0)
+
+    tuner = chunk_gated_delta_rule_fwd_kernel_h_blockdim64.fn
+    narrow, = [c for c in tuner.configs if c.kwargs.get('PREFETCH_NARROW_G')]
+    bv32 = next(c for c in tuner.configs if c.kwargs == {'BV': 32})
+    for config in (narrow, bv32):
+        with monkeypatch.context() as patch:
+            patch.setattr(tuner, 'configs', [config])
+            patch.setattr(tuner, 'cache', {})
+            h, vn, fs = chunk_gated_delta_rule_fwd_h(
+                k=k, w=w, u=u, g=g, initial_state=h0,
+                output_final_state=output_final_state, cu_seqlens=cu_seqlens,
+            )
+            assert tuner.best_config is config
+        assert_close('h', h_ref, h, 0.005)
+        assert_close('v_new', vn_ref, vn, 0.005)
+        if not output_final_state:
+            assert fs is None
+        elif cu_seqlens is not None:
+            # the empty sequence has no chunks, so it only copies its initial state
+            torch.testing.assert_close(fs[0], h0[0], rtol=0, atol=0)
+            assert_close('final_state', fs_ref, fs[1:], 0.005)
+        else:
+            assert_close('final_state', fs_ref, fs, 0.005)
 
 
 def _uniform_cu_seqlens(n_docs: int, doc_len: int) -> torch.Tensor:
@@ -1514,6 +1624,40 @@ def test_prepare_wy_repr_bwd_narrow_tile(use_g, varlen, monkeypatch):
         assert_close('dg', dg_ref, dg, 0.006)
     else:
         assert dg is None
+
+
+@pytest.mark.skipif(not (IS_PPU_810E or IS_PPU_M890), reason='PPU WY backward BV=16 tile at grouped head counts')
+@pytest.mark.parametrize('HV', [8, 16], ids=['HV8', 'HV16'])
+@pytest.mark.parametrize('varlen', [False, True], ids=['dense', 'varlen'])
+def test_prepare_wy_repr_bwd_narrow_tile_grouped(HV, varlen, monkeypatch):
+    """`SHORT_DK` / `NARROW_DA` only switch on above HV=6, so HV=4 never reaches them.
+
+    The BV=16 tile then accumulates dA over a BK=16 key tile once HV > 12 packs the sequence.
+    """
+    from fla.ops.gated_delta_rule.backends.ppu.wy_fast import prepare_wy_repr_bwd_kernel
+
+    torch.manual_seed(42)
+    T, H, D, BT = 192, 2, 128, 64
+    # The split is on a chunk boundary, so the dense per-chunk inverse and gradients apply to both layouts.
+    cu_seqlens = torch.tensor([0, BT, T], dtype=torch.long, device=device) if varlen else None
+    k = F.normalize(torch.randn(1, T, H, D, dtype=torch.bfloat16, device=device), p=2, dim=-1)
+    v = torch.randn(1, T, HV, D, dtype=torch.bfloat16, device=device)
+    beta = torch.rand(1, T, HV, dtype=torch.float32, device=device).sigmoid()
+    g = torch.randn(1, T, HV, dtype=torch.float32, device=device) * 0.1
+    A = chunk_kkt_solve_ref(k, g, beta, BT)
+    dw, du = torch.randn_like(v), torch.randn_like(v)
+    dk_ref, dv_ref, db_ref, dg_ref = prepare_wy_repr_bwd_ref(k, v, beta, A, dw, du, g, BT)
+
+    tuner = prepare_wy_repr_bwd_kernel.fn
+    config, = [c for c in tuner.configs if c.kwargs['BK'] == 32 and c.kwargs['BV'] == 16]
+    monkeypatch.setattr(tuner, 'configs', [config])
+    monkeypatch.setattr(tuner, 'cache', {})
+    dk, dv, db, dg = prepare_wy_repr_bwd(k=k, v=v, beta=beta, A=A, dw=dw, du=du, g=g, cu_seqlens=cu_seqlens)
+    assert tuner.best_config is config
+    assert_close('dk', dk_ref, dk, 0.006)
+    assert_close('dv', dv_ref, dv, 0.006)
+    assert_close('db', db_ref, db, 0.006)
+    assert_close('dg', dg_ref, dg, 0.006)
 
 
 @pytest.mark.parametrize('ppu', [False, True])
