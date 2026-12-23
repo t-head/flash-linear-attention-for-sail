@@ -27,7 +27,7 @@ from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_
 from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import IS_PPU_M890, autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 
 def chunk_gated_delta_rule_fwd(
@@ -230,6 +230,10 @@ def chunk_gated_delta_rule_bwd(
         state_v_first=state_v_first,
         chunk_size=chunk_size,
     )
+    # Compile-time gate (M890P only; 810E unverified): fold the dqkwg dk into
+    # the wy_bwd store (bit-exact double bf16 rounding, H == HV only). Other
+    # shapes keep the original add_ sequence.
+    fuse_dk = IS_PPU_M890 and q.shape[2] == v.shape[2]
     dk2, dv, db, dg2 = prepare_wy_repr_bwd(
         k=k,
         v=v,
@@ -240,10 +244,22 @@ def chunk_gated_delta_rule_bwd(
         du=dv,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        **({'dk_in': dk} if fuse_dk else {}),
     )
-    dk.add_(dk2)
-    dg.add_(dg2)
-    dg = chunk_local_cumsum(dg, chunk_size=chunk_size, reverse=True, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
+    if fuse_dk:
+        dk = dk2
+    else:
+        dk.add_(dk2)
+    if IS_PPU_M890:
+        # Compile-time gate (M890P only; 810E unverified): fold the dg2 add
+        # into the reverse cumsum load (fp32, bit-exact); other archs keep the
+        # original add_ + cumsum sequence.
+        dg = chunk_local_cumsum(
+            dg, chunk_size=chunk_size, reverse=True, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, s2=dg2,
+        )
+    else:
+        dg.add_(dg2)
+        dg = chunk_local_cumsum(dg, chunk_size=chunk_size, reverse=True, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
     dA_log, ddt_bias = None, None
     if use_gate_in_kernel:
         dg, dA_log, ddt_bias = gdn_gate_bwd(g=g_input, A_log=A_log, dt_bias=dt_bias, dyg=dg)

@@ -21,6 +21,7 @@ from fla.utils import IS_PPU_M890, autotune_cache_kwargs, input_guard
 @triton.heuristics({
     'HAS_SCALE': lambda args: args['scale'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'HAS_S2': lambda args: args['s2'] is not None,
 })
 @fla_cache_autotune(
     configs=[
@@ -33,6 +34,7 @@ from fla.utils import IS_PPU_M890, autotune_cache_kwargs, input_guard
 @triton.jit(do_not_specialize=['T'])
 def chunk_local_cumsum_scalar_kernel(
     s,
+    s2,
     o,
     scale,
     cu_seqlens,
@@ -44,6 +46,7 @@ def chunk_local_cumsum_scalar_kernel(
     REVERSE: tl.constexpr,
     HAS_SCALE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    HAS_S2: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
     i_bh, i_t = unflatten_program_id(B * H)
@@ -64,6 +67,11 @@ def chunk_local_cumsum_scalar_kernel(
     p_o = o + bos*H + i_h + o_t * H
     # [BT]
     b_s = tl.load(p_s, mask=m_t, other=0.0).to(tl.float32)
+    if HAS_S2:
+        # Fold an elementwise add into the cumsum load (fp32, same order as
+        # the separate add_ it replaces, so the result is bit-identical).
+        p_s2 = s2 + bos*H + i_h + o_t * H
+        b_s += tl.load(p_s2, mask=m_t, other=0.0).to(tl.float32)
     if REVERSE:
         b_o = tl.cumsum(b_s, axis=0, reverse=True)
     else:
@@ -76,6 +84,7 @@ def chunk_local_cumsum_scalar_kernel(
 @triton.heuristics({
     'HAS_SCALE': lambda args: args['scale'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'HAS_S2': lambda args: args['s2'] is not None,
     'HP': lambda args: triton.next_power_of_2(args['H']),
 })
 @fla_cache_autotune(
@@ -89,6 +98,7 @@ def chunk_local_cumsum_scalar_kernel(
 @triton.jit(do_not_specialize=['T'])
 def chunk_local_cumsum_scalar_kernel_heads(
     s,
+    s2,
     o,
     scale,
     cu_seqlens,
@@ -101,6 +111,7 @@ def chunk_local_cumsum_scalar_kernel_heads(
     REVERSE: tl.constexpr,
     HAS_SCALE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    HAS_S2: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
     # One program per chunk covers all heads, so the [BT, H] tile is a contiguous
@@ -125,6 +136,9 @@ def chunk_local_cumsum_scalar_kernel_heads(
     p_o = o + bos*H + o_t[:, None] * H + o_h[None, :]
     # [BT, HP]
     b_s = tl.load(p_s, mask=m_th, other=0.0).to(tl.float32)
+    if HAS_S2:
+        p_s2 = s2 + bos*H + o_t[:, None] * H + o_h[None, :]
+        b_s += tl.load(p_s2, mask=m_th, other=0.0).to(tl.float32)
     if REVERSE:
         b_o = tl.cumsum(b_s, axis=0, reverse=True)
     else:
@@ -143,6 +157,7 @@ def chunk_local_cumsum_scalar_ppu(
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,
     use_graph: bool = False,
+    s2: torch.Tensor | None = None,
     **kwargs,
 ) -> torch.Tensor:
     if 'head_first' in kwargs:
@@ -170,6 +185,7 @@ def chunk_local_cumsum_scalar_ppu(
         grid = (NT * B * H,)
     kernel[grid](
         s=g,
+        s2=s2,
         o=o,
         scale=scale,
         cu_seqlens=cu_seqlens,
@@ -194,6 +210,7 @@ def chunk_local_cumsum_ppu(
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,
     use_graph: bool = False,
+    s2: torch.Tensor | None = None,
     **kwargs,
 ) -> torch.Tensor:
     if 'head_first' in kwargs:
@@ -212,9 +229,11 @@ def chunk_local_cumsum_ppu(
             output_dtype=output_dtype,
             chunk_indices=chunk_indices,
             use_graph=use_graph,
+            s2=s2,
         )
     elif len(g.shape) == 4:
         # the vector kernel has no PPU delta; reuse the mainline implementation
+        assert s2 is None, "s2 fusion is only supported for scalar (B, T, H) inputs"
         return chunk_local_cumsum_vector(
             g=g,
             chunk_size=chunk_size,

@@ -87,6 +87,7 @@ class PPUGDNBackend(BaseBackend):
         g=None,
         cu_seqlens=None,
         chunk_indices=None,
+        dk_in=None,
     ) -> tuple[bool, str | None]:
         from fla.utils import IS_PPU
         if not IS_PPU:
