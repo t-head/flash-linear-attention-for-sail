@@ -242,7 +242,8 @@ _V900P = IS_NVIDIA and device_torch_lib.get_device_name(0) == 'ZW-V900P'
 def _use_v900_kda(args):
     return (
         _V900P
-        and (args['B'], args['T'], args['H'], args['HV'], args['K']) == (1, 8192, 96, 96, 128)
+        and (args['B'], args['H'], args['HV'], args['K']) == (1, 96, 96, 128)
+        and args['T'] > 0
         and (args['BT'], args['BC'], args['BK']) == (64, 16, 64)
         and args['cu_seqlens'] is None and not args.get('USE_GRAPH', False)
         and args['q'].dtype == args['k'].dtype == torch.bfloat16
@@ -260,6 +261,7 @@ def _prune_safe_gate_configs(configs, nargs, **kwargs):
 
 @triton.heuristics({
     'V900_KDA': _use_v900_kda,
+    'V900_TAIL': lambda args: _V900P and args['T'] % args['BT'] != 0 and _use_v900_kda(args),
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
@@ -304,6 +306,7 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     IS_VARLEN: tl.constexpr,
     GATE_SHIFT: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
+    V900_TAIL: tl.constexpr = False,
     V900_KDA: tl.constexpr = False,
 ):
     i_kc, i_t = unflatten_program_id(tl.cdiv(K, BK) * NC)
@@ -315,7 +318,7 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     i_b, i_hv = i_bh // HV, i_bh % HV
     if V900_KDA:
         if not IS_VARLEN and HV % 16 == 0:
-            if T % (16 * BT) == 0:
+            if i_t // 16 < T // (16 * BT):
                 group_t = i_t % 16
                 i_t = i_t // 16 * 16 + i_hv % 16
                 i_hv = i_hv // 16 * 16 + group_t
@@ -323,8 +326,13 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     i_k, i_i = i_kc // NC, i_kc % NC
 
     if V900_KDA:
-        total_tokens = 8192
-        bos, eos = 0, 8192
+        # Stagger sub-chunk order across heads without changing the reduction order.
+        i_i = i_i ^ (i_hv % NC)
+        # Keep the sequence offset wide and use chunk-relative indices below.
+        total_tokens = T.to(tl.int64)
+        bos = i_t.to(tl.int64) * BT
+        T = tl.minimum(T - bos, BT).to(tl.int32) if V900_TAIL else BT
+        i_t = 0
     else:
         total_tokens = B * T
         if IS_VARLEN:
@@ -335,10 +343,10 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
             bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         else:
             bos, eos = i_b * T, i_b * T + T
-    T = eos - bos
+        T = eos - bos
 
     i_ti = i_t * BT + i_i * BC
-    if not V900_KDA:
+    if not V900_KDA or V900_TAIL:
         if i_ti >= T:
             return
 
@@ -362,29 +370,20 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     o_i = tl.arange(0, BC)
     o_c = i_ti + o_i
     o_Ai = i_i * BC + o_i
-    if V900_KDA:
-        m_c = tl.full([BC], True, tl.int1)
-    else:
-        m_c = o_c < T
+    m_c = tl.full([BC], True, tl.int1) if V900_KDA and not V900_TAIL else o_c < T
     m_Ai = o_Ai < BT
     m_ck = m_c[:, None] & m_k[None, :]
-    if V900_KDA:
-        i_te = i_ti + BC - 1
-    else:
-        i_te = min(i_ti + BC, T) - 1
+    i_te = i_ti + BC - 1 if V900_KDA and not V900_TAIL else min(i_ti + BC, T) - 1
 
     # run the future-block dkt loop first while only b_dkt is live to cut peak register pressure
     b_dkt = tl.zeros([BC, BK], dtype=tl.float32)
-    if not V900_KDA:
+    if not V900_KDA or V900_TAIL:
         NC = min(NC, tl.cdiv(T - i_t * BT, BC))
     if i_i < NC - 1:
         b_gn_end = tl.load(g + i_te * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
         for i_j in range(i_i + 1, NC):
             o_j = i_t * BT + i_j * BC + o_i
-            if V900_KDA:
-                m_j = tl.full([BC], True, tl.int1)
-            else:
-                m_j = o_j < T
+            m_j = tl.full([BC], True, tl.int1) if V900_KDA and not V900_TAIL else o_j < T
             m_jk = m_j[:, None] & m_k[None, :]
             m_dAj = m_j[:, None] & m_Ai[None, :]
 
@@ -410,6 +409,9 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         lane_fp = tl.arange(0, 128)[None, :]
         o_row_fp = i_ti.to(tl.int32) + (group_fp // 4) * 8 + lane_fp // 16
         o_col_fp = i_k.to(tl.int32) * BK + (group_fp % 4) * 16 + lane_fp % 16
+        # Clamp padded reads to the last valid row. Stores retain their row mask.
+        if V900_TAIL:
+            o_row_fp = tl.minimum(o_row_fp, T - 1)
         o_group_fp = o_row_fp * (HV * K) + o_col_fp
         # Match MMA lane bits to columns 2 and 4 followed by rows 1, 2 and 4.
         group_pair = tl.arange(0, 16)[:, None, None]
@@ -418,6 +420,8 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         o_row_pair = i_ti.to(tl.int32) + (group_pair & 2) * 4 + lane_pair // 4
         o_blk_pair = (group_pair & 8) * 4 + (group_pair & 1) * 16 + (group_pair & 4) * 2
         o_col_pair = i_k.to(tl.int32) * BK + o_blk_pair + (lane_pair % 4) * 2 + elem_pair
+        if V900_TAIL:
+            o_row_pair = tl.minimum(o_row_pair, T - 1)
         o_group_pair = o_row_pair * (HV * K) + o_col_pair
         b_g_raw = tl.load(g + o_group_pair)
         b_g_tile = tl.permute(tl.reshape(b_g_raw, (2, 2, 2, 2, 8, 8)), (2, 4, 0, 3, 1, 5))
@@ -457,6 +461,8 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         lane_bf = tl.arange(0, 256)[None, :]
         o_row_bf = i_ti.to(tl.int32) + lane_bf // 16
         o_col_bf = i_k.to(tl.int32) * BK + group_bf * 16 + lane_bf % 16
+        if V900_TAIL:
+            o_row_bf = tl.minimum(o_row_bf, T - 1)
         o_group_bf = o_row_bf * (H * K) + o_col_bf
         qk_base = tl.where(tl.arange(0, 2) == 0, q, k)
         qk_pair = tl.load(qk_base[:, None, None] + o_group_bf[None, :, :])
@@ -482,7 +488,7 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         dq_raw = tl.load(dq + o_group_fp)
         dq_tile = tl.permute(tl.reshape(dq_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
         b_old_dq = tl.reshape(dq_tile, (BC, BK))
-    if V900_KDA and i_ti + BC <= T:
+    if V900_KDA and not V900_TAIL and i_ti + BC <= T:
         b_g_diag = b_g - b_gn
         b_gq_diag = exp2(b_g_diag)
         b_gk_diag = exp2(-b_g_diag)
