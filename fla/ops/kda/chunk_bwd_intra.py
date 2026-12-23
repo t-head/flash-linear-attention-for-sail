@@ -557,7 +557,10 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     b_dAqk = tl.where(m_i, b_dAqk, 0.0)
     b_dAkk = tl.where(m_i, b_dAkk, 0.0)
     if V900_KDA:
-        dq_raw = tl.load(dq + o_group_fp)
+        if V900_TAIL:
+            dq_raw = tl.load(dq + o_group_fp)
+        else:
+            dq_raw = tl.load(dq + o_group_fp, cache_modifier=".cg")
         dq_tile = tl.permute(tl.reshape(dq_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
         b_old_dq = tl.reshape(dq_tile, (BC, BK))
         if not V900_TAIL and i_ti + BC <= T:
