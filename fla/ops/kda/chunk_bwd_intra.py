@@ -610,6 +610,12 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         b_dk += b_dk_diag * b_gq_diag
     b_db = tl.sum(b_dk * b_k, axis=1)
     tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_c)
+    if V900_KDA:
+        if not V900_TAIL:
+            # Match the gate read to the layout of its final store.
+            dg_raw = tl.load(dg + o_group_pair, cache_modifier=".cg")
+            dg_tile = tl.permute(tl.reshape(dg_raw, (2, 2, 2, 2, 8, 8)), (2, 4, 0, 3, 1, 5))
+            b_old_dg = tl.reshape(dg_tile, (BC, BK))
     b_dk *= b_b[:, None]
 
     if V900_KDA:
@@ -618,17 +624,19 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         else:
             b_dkt_diag = tl.dot(tl.trans(b_dAqk), b_q * b_gq_diag, input_precision=SAFE_GATE_DOT_PRECISION)
         p_dg = dg + off_ck
-        # Both tensors use the same eight 8x16 groups. The outer axis selects the tensor.
-        grad_base = tl.where(tl.arange(0, 2) == 0, dk, dg)
         if V900_TAIL:
+            # Both tensors use the same eight 8x16 groups. The outer axis selects the tensor.
+            grad_base = tl.where(tl.arange(0, 2) == 0, dk, dg)
             grad_pair = tl.load(grad_base[:, None, None] + o_group_fp[None, :, :])
+            dk_raw, dg_raw = tl.split(tl.permute(grad_pair, (1, 2, 0)))
+            dk_tile = tl.permute(tl.reshape(dk_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
+            dg_tile = tl.permute(tl.reshape(dg_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
+            b_old_dk = tl.reshape(dk_tile, (BC, BK))
+            b_old_dg = tl.reshape(dg_tile, (BC, BK))
         else:
-            grad_pair = tl.load(grad_base[:, None, None] + o_group_fp[None, :, :], cache_modifier=".cg")
-        dk_raw, dg_raw = tl.split(tl.permute(grad_pair, (1, 2, 0)))
-        dk_tile = tl.permute(tl.reshape(dk_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
-        dg_tile = tl.permute(tl.reshape(dg_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
-        b_old_dk = tl.reshape(dk_tile, (BC, BK))
-        b_old_dg = tl.reshape(dg_tile, (BC, BK))
+            dk_raw = tl.load(dk + o_group_fp, cache_modifier=".cg")
+            dk_tile = tl.permute(tl.reshape(dk_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
+            b_old_dk = tl.reshape(dk_tile, (BC, BK))
         if SAFE_GATE_DOT_PRECISION == 'bf16x3':
             b_dkt_diag = _v900_bf16x3_dot(tl.trans(b_dAkk), b_k * b_b[:, None] * b_gq_diag) + b_dkt_diag
         else:
