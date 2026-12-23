@@ -424,9 +424,14 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     m_i = (o_i[:, None] >= o_i[None, :]) & m_c[:, None] & m_c[None, :]
     b_dAqk = tl.where(m_i, b_dAqk, 0.0)
     b_dAkk = tl.where(m_i, b_dAkk, 0.0)
-    b_g_diag = tl.where(m_c[:, None], b_g - b_gn, 0.0)
-    b_gq_diag = tl.where(m_c[:, None], exp2(b_g_diag), 0.0)
-    b_gk_diag = tl.where(m_c[:, None], exp2(-b_g_diag), 0.0)
+    if V900_KDA and i_ti + BC <= T:
+        b_g_diag = b_g - b_gn
+        b_gq_diag = exp2(b_g_diag)
+        b_gk_diag = exp2(-b_g_diag)
+    else:
+        b_g_diag = tl.where(m_c[:, None], b_g - b_gn, 0.0)
+        b_gq_diag = tl.where(m_c[:, None], exp2(b_g_diag), 0.0)
+        b_gk_diag = tl.where(m_c[:, None], exp2(-b_g_diag), 0.0)
 
     b_kg = b_k * b_gk_diag
     b_dq += tl.dot(b_dAqk, b_kg, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
