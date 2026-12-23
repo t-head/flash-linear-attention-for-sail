@@ -364,22 +364,14 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     o_i = tl.arange(0, BC)
     o_c = i_ti + o_i
     o_Ai = i_i * BC + o_i
-    if V900_KDA:
-        m_c = tl.full([BC], True, tl.int1)
-    else:
-        m_c = o_c < T
+    m_c = o_c < T
     m_Ai = o_Ai < BT
     m_ck = m_c[:, None] & m_k[None, :]
-    if V900_KDA:
-        i_te = i_ti + BC - 1
-    else:
-        i_te = min(i_ti + BC, T) - 1
+    i_te = min(i_ti + BC, T) - 1
 
     # run the future-block dkt loop first while only b_dkt is live to cut peak register pressure
     b_dkt = tl.zeros([BC, BK], dtype=tl.float32)
-    if V900_KDA:
-        b_gn_end = tl.full([1, BK], 0.0, tl.float32)
-    else:
+    if not V900_KDA:
         NC = min(NC, tl.cdiv(T - i_t * BT, BC))
     if i_i < NC - 1:
         b_gn_end = tl.load(g + i_te * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
@@ -405,7 +397,15 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
             b_dkt = tl.dot(b_dAkk, b_kb * b_gkn, b_dkt)
 
     if V900_KDA:
-        b_g = tl.load(g + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0).to(tl.float32)
+        # Each 128-element FP32 group covers eight rows of a single MMA column tile.
+        group_fp = tl.arange(0, 8)[:, None]
+        lane_fp = tl.arange(0, 128)[None, :]
+        o_row_fp = i_ti.to(tl.int32) + (group_fp // 4) * 8 + lane_fp // 16
+        o_col_fp = i_k.to(tl.int32) * BK + (group_fp % 4) * 16 + lane_fp % 16
+        o_group_fp = o_row_fp * (HV * K) + o_col_fp
+        b_g_raw = tl.load(g + o_group_fp)
+        b_g_tile = tl.permute(tl.reshape(b_g_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
+        b_g = tl.reshape(b_g_tile, (BC, BK)).to(tl.float32)
     b_dq = tl.zeros([BC, BK], dtype=tl.float32)
     b_dk = tl.zeros([BC, BK], dtype=tl.float32)
     b_gn = tl.load(g + i_ti * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
@@ -427,8 +427,7 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     if not V900_KDA:
         b_g = tl.load(g + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0).to(tl.float32)
     if i_i < NC - 1:
-        if not V900_KDA:
-            b_gn_end = tl.load(g + i_te * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
+        b_gn_end = tl.load(g + i_te * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
         b_dkt *= exp2(b_gn_end - b_g)
     if i_i > 0:
         b_gqn = exp2(b_g - b_gn)
@@ -436,8 +435,22 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         b_dk *= b_gqn
 
     b_b = tl.load(beta + o_c * HV, mask=m_c, other=0.0)
-    b_q = tl.load(q + o_c[:, None] * (H * K) + o_k[None, :], mask=m_ck, other=0.0)
-    b_k = tl.load(k + o_c[:, None] * (H * K) + o_k[None, :], mask=m_ck, other=0.0)
+    if V900_KDA:
+        # A BF16 group fits the full 16 by 16 tile.
+        group_bf = tl.arange(0, 4)[:, None]
+        lane_bf = tl.arange(0, 256)[None, :]
+        o_row_bf = i_ti.to(tl.int32) + lane_bf // 16
+        o_col_bf = i_k.to(tl.int32) * BK + group_bf * 16 + lane_bf % 16
+        o_group_bf = o_row_bf * (H * K) + o_col_bf
+        b_q_raw = tl.load(q + o_group_bf)
+        b_q_tile = tl.permute(tl.reshape(b_q_raw, (4, 16, 16)), (1, 0, 2))
+        b_q = tl.reshape(b_q_tile, (BC, BK))
+        b_k_raw = tl.load(k + o_group_bf)
+        b_k_tile = tl.permute(tl.reshape(b_k_raw, (4, 16, 16)), (1, 0, 2))
+        b_k = tl.reshape(b_k_tile, (BC, BK))
+    else:
+        b_q = tl.load(q + o_c[:, None] * (H * K) + o_k[None, :], mask=m_ck, other=0.0)
+        b_k = tl.load(k + o_c[:, None] * (H * K) + o_k[None, :], mask=m_ck, other=0.0)
 
     # match the forward anchor so shared query/key diagonal gate factors cancel
     b_gn = b_gn - 0.5 * (BC - 1) * GATE_SHIFT
@@ -483,13 +496,14 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     b_dkt_diag = tl.dot(tl.trans(b_dAqk), b_q * b_gq_diag, input_precision=SAFE_GATE_DOT_PRECISION)
     if V900_KDA:
         p_dg = dg + o_c[:, None] * (HV * K) + o_k[None, :]
-        slot = tl.arange(0, 2 * BC)
-        base_ptr = tl.where(slot < BC, dk, dg)
-        rows = i_ti + slot % BC
-        ptrs = base_ptr[:, None] + rows[:, None] * (HV * K) + o_k[None, :]
-        both = tl.load(ptrs)
-        unpacked = tl.permute(tl.reshape(both, (2, BC, BK)), (1, 2, 0))
-        b_old_dk, b_old_dg = tl.split(unpacked)
+        # Both tensors use the same eight 8x16 groups. The outer axis selects the tensor.
+        grad_base = tl.where(tl.arange(0, 2) == 0, dk, dg)
+        grad_pair = tl.load(grad_base[:, None, None] + o_group_fp[None, :, :])
+        dk_raw, dg_raw = tl.split(tl.permute(grad_pair, (1, 2, 0)))
+        dk_tile = tl.permute(tl.reshape(dk_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
+        dg_tile = tl.permute(tl.reshape(dg_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
+        b_old_dk = tl.reshape(dk_tile, (BC, BK))
+        b_old_dg = tl.reshape(dg_tile, (BC, BK))
     b_dkt_diag = tl.dot(
         tl.trans(b_dAkk),
         b_k * b_b[:, None] * b_gq_diag,
