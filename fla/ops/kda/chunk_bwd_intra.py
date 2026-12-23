@@ -15,7 +15,7 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2, unflatten_program_id
-from fla.utils import IS_BF16X3_SUPPORTED, IS_NPU, IS_NVIDIA, autotune_cache_kwargs, check_shared_mem
+from fla.utils import IS_BF16X3_SUPPORTED, IS_NPU, IS_NVIDIA, autotune_cache_kwargs, check_shared_mem, device_torch_lib
 
 # TF32 rounding makes safe-gate gradient error grow with context length; bf16x3 reduces it and runs faster than TF32.
 SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if IS_BF16X3_SUPPORTED else 'ieee')
@@ -236,7 +236,30 @@ def chunk_kda_bwd_kernel_intra(
     tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_ck)
 
 
+_V900P = IS_NVIDIA and device_torch_lib.get_device_name(0) == 'ZW-V900P'
+
+
+def _use_v900_kda(args):
+    return (
+        _V900P
+        and (args['B'], args['T'], args['H'], args['HV'], args['K']) == (1, 8192, 96, 96, 128)
+        and (args['BT'], args['BC'], args['BK']) == (64, 16, 64)
+        and args['cu_seqlens'] is None and not args.get('USE_GRAPH', False)
+        and args['q'].dtype == args['k'].dtype == torch.bfloat16
+        and args['dq2'].dtype == args['dk2'].dtype == torch.bfloat16
+        and all(args[name].dtype == torch.float32 for name in ('g', 'beta', 'dAqk', 'dAkk', 'dq', 'dk', 'dg'))
+        and device_torch_lib.get_device_name(args['q'].device) == 'ZW-V900P'
+    )
+
+
+def _prune_safe_gate_configs(configs, nargs, **kwargs):
+    if not kwargs.get('V900_KDA', (nargs or {}).get('V900_KDA', False)):
+        return configs
+    return [c for c in configs if c.num_warps == 2 and c.num_stages == 3 and c.maxnreg is None]
+
+
 @triton.heuristics({
+    'V900_KDA': _use_v900_kda,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
@@ -248,7 +271,8 @@ def chunk_kda_bwd_kernel_intra(
         triton.Config({}, num_warps=4, num_stages=num_stages, maxnreg=128)
         for num_stages in ([2, 3] if IS_NVIDIA else [])
     ],
-    key=['BK', 'NC', 'BT', 'HV'],
+    key=['BK', 'NC', 'BT', 'HV'] + (['V900_KDA'] if _V900P else []),
+    prune_configs_by={'early_config_prune': _prune_safe_gate_configs} if _V900P else None,
     restore_value=['dq2', 'dk2', 'dg'],
     **autotune_cache_kwargs,
 )
@@ -280,6 +304,7 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     IS_VARLEN: tl.constexpr,
     GATE_SHIFT: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
+    V900_KDA: tl.constexpr = False,
 ):
     i_kc, i_t = unflatten_program_id(tl.cdiv(K, BK) * NC)
     i_bh = tl.program_id(1).to(tl.int64)
@@ -350,6 +375,8 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
             b_dAkk = tl.trans(tl.load(dAkk + o_j[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAj, other=0.0))
             b_dkt = tl.dot(b_dAkk, b_kb * b_gkn, b_dkt)
 
+    if V900_KDA:
+        b_g = tl.load(g + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0).to(tl.float32)
     b_dq = tl.zeros([BC, BK], dtype=tl.float32)
     b_dk = tl.zeros([BC, BK], dtype=tl.float32)
     b_gn = tl.load(g + i_ti * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
@@ -368,7 +395,8 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
             b_dq = tl.dot(b_dAqk, b_kg, b_dq)
             b_dk = tl.dot(b_dAkk, b_kg, b_dk)
 
-    b_g = tl.load(g + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0).to(tl.float32)
+    if not V900_KDA:
+        b_g = tl.load(g + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0).to(tl.float32)
     if i_i < NC - 1:
         b_gn_end = tl.load(g + i_te * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
         b_dkt *= exp2(b_gn_end - b_g)
