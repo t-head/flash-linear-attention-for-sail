@@ -333,15 +333,18 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     if V900_KDA:
         i_kc, i_t = i_kc.to(tl.int32), i_t.to(tl.int32)
         i_bh = tl.program_id(1)
-    else:
-        i_bh = tl.program_id(1).to(tl.int64)
-    i_b, i_hv = i_bh // HV, i_bh % HV
-    if V900_KDA:
+        if not V900_TAIL:
+            i_b, i_hv = 0, i_bh
+        else:
+            i_b, i_hv = i_bh // HV, i_bh % HV
         if not IS_VARLEN and HV % 16 == 0:
             if i_t // 16 < T // (16 * BT):
                 group_t = i_t % 16
                 i_t = i_t // 16 * 16 + i_hv % 16
                 i_hv = i_hv // 16 * 16 + group_t
+    else:
+        i_bh = tl.program_id(1).to(tl.int64)
+        i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
     i_k, i_i = i_kc // NC, i_kc % NC
 
