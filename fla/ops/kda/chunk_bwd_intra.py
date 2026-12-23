@@ -463,6 +463,9 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     b_dk *= b_b[:, None]
 
     b_dkt_diag = tl.dot(tl.trans(b_dAqk), b_q * b_gq_diag, input_precision=SAFE_GATE_DOT_PRECISION)
+    if V900_KDA:
+        p_dk = dk + o_c[:, None] * (HV * K) + o_k[None, :]
+        b_old_dk = tl.load(p_dk, mask=m_ck, other=0.0)
     b_dkt_diag = tl.dot(
         tl.trans(b_dAkk),
         b_k * b_b[:, None] * b_gq_diag,
@@ -471,12 +474,16 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     )
     b_dkt += b_dkt_diag * b_gk_diag
 
-    p_dk = dk + o_c[:, None] * (HV * K) + o_k[None, :]
+    if not V900_KDA:
+        p_dk = dk + o_c[:, None] * (HV * K) + o_k[None, :]
     p_dk2 = dk2 + o_c[:, None] * (HV * K) + o_k[None, :]
     p_dg = dg + o_c[:, None] * (HV * K) + o_k[None, :]
 
     b_dg += (b_dk - b_dkt) * b_k + tl.load(p_dg, mask=m_ck, other=0.0)
-    b_dk += tl.load(p_dk, mask=m_ck, other=0.0)
+    if V900_KDA:
+        b_dk += b_old_dk
+    else:
+        b_dk += tl.load(p_dk, mask=m_ck, other=0.0)
     b_dk += b_dkt
 
     tl.store(p_dk2, b_dk.to(p_dk2.dtype.element_ty), mask=m_ck)
