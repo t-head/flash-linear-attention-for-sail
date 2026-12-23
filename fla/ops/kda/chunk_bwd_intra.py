@@ -239,6 +239,26 @@ def chunk_kda_bwd_kernel_intra(
 _V900P = IS_NVIDIA and device_torch_lib.get_device_name(0) == 'ZW-V900P'
 
 
+@triton.jit
+def _v900_bf16_parts(x):
+    hi = x.to(tl.bfloat16)
+    # BF16 occupies the high half of the corresponding FP32 value.
+    bits = hi.to(tl.uint16, bitcast=True).to(tl.uint32) << 16
+    lo = (x - bits.to(tl.float32, bitcast=True)).to(tl.bfloat16)
+    return hi, lo
+
+
+@triton.jit
+def _v900_bf16x3_dot(a, b):
+    a_hi, a_lo = _v900_bf16_parts(a)
+    b_hi, b_lo = _v900_bf16_parts(b)
+    cross = tl.dot(a_lo, b_hi, input_precision='ieee')
+    cross = tl.dot(a_hi, b_lo, acc=cross, input_precision='ieee')
+    # Match the BF16x3 correction before the high product.
+    cross = tl.where(cross == cross, cross, 0.0)
+    return tl.dot(a_hi, b_hi, acc=cross, input_precision='ieee')
+
+
 def _use_v900_kda(args):
     return (
         _V900P
@@ -553,8 +573,12 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
 
     b_kg = b_k * b_gk_diag
     if V900_KDA:
-        b_dq_diag = tl.dot(b_dAqk, b_kg, input_precision=SAFE_GATE_DOT_PRECISION)
-        b_dk_diag = tl.dot(b_dAkk, b_kg, input_precision=SAFE_GATE_DOT_PRECISION)
+        if SAFE_GATE_DOT_PRECISION == 'bf16x3':
+            b_dq_diag = _v900_bf16x3_dot(b_dAqk, b_kg) + 0.0
+            b_dk_diag = _v900_bf16x3_dot(b_dAkk, b_kg) + 0.0
+        else:
+            b_dq_diag = tl.dot(b_dAqk, b_kg, input_precision=SAFE_GATE_DOT_PRECISION)
+            b_dk_diag = tl.dot(b_dAkk, b_kg, input_precision=SAFE_GATE_DOT_PRECISION)
         if not V900_TAIL and i_ti + BC <= T:
             b_gq_diag = exp2(b_g_diag)
         else:
@@ -585,8 +609,11 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_c)
     b_dk *= b_b[:, None]
 
-    b_dkt_diag = tl.dot(tl.trans(b_dAqk), b_q * b_gq_diag, input_precision=SAFE_GATE_DOT_PRECISION)
     if V900_KDA:
+        if SAFE_GATE_DOT_PRECISION == 'bf16x3':
+            b_dkt_diag = _v900_bf16x3_dot(tl.trans(b_dAqk), b_q * b_gq_diag) + 0.0
+        else:
+            b_dkt_diag = tl.dot(tl.trans(b_dAqk), b_q * b_gq_diag, input_precision=SAFE_GATE_DOT_PRECISION)
         p_dg = dg + off_ck
         # Both tensors use the same eight 8x16 groups. The outer axis selects the tensor.
         grad_base = tl.where(tl.arange(0, 2) == 0, dk, dg)
@@ -599,12 +626,23 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         dg_tile = tl.permute(tl.reshape(dg_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
         b_old_dk = tl.reshape(dk_tile, (BC, BK))
         b_old_dg = tl.reshape(dg_tile, (BC, BK))
-    b_dkt_diag = tl.dot(
-        tl.trans(b_dAkk),
-        b_k * b_b[:, None] * b_gq_diag,
-        acc=b_dkt_diag,
-        input_precision=SAFE_GATE_DOT_PRECISION,
-    )
+        if SAFE_GATE_DOT_PRECISION == 'bf16x3':
+            b_dkt_diag = _v900_bf16x3_dot(tl.trans(b_dAkk), b_k * b_b[:, None] * b_gq_diag) + b_dkt_diag
+        else:
+            b_dkt_diag = tl.dot(
+                tl.trans(b_dAkk),
+                b_k * b_b[:, None] * b_gq_diag,
+                acc=b_dkt_diag,
+                input_precision=SAFE_GATE_DOT_PRECISION,
+            )
+    else:
+        b_dkt_diag = tl.dot(tl.trans(b_dAqk), b_q * b_gq_diag, input_precision=SAFE_GATE_DOT_PRECISION)
+        b_dkt_diag = tl.dot(
+            tl.trans(b_dAkk),
+            b_k * b_b[:, None] * b_gq_diag,
+            acc=b_dkt_diag,
+            input_precision=SAFE_GATE_DOT_PRECISION,
+        )
     b_dkt += b_dkt_diag * b_gk_diag
 
     if V900_KDA:
