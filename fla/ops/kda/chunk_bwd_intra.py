@@ -314,6 +314,12 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     i_kc, i_t = unflatten_program_id(tl.cdiv(K, BK) * NC)
     i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
+    if V900_KDA:
+        if not IS_VARLEN and HV % 16 == 0:
+            if T % (16 * BT) == 0:
+                group_t = i_t % 16
+                i_t = i_t // 16 * 16 + i_hv % 16
+                i_hv = i_hv // 16 * 16 + group_t
     i_h = i_hv // (HV // H)
     i_k, i_i = i_kc // NC, i_kc % NC
 
