@@ -370,6 +370,9 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     o_i = tl.arange(0, BC)
     o_c = i_ti + o_i
     o_Ai = i_i * BC + o_i
+    if V900_KDA:
+        off_ck = o_c[:, None] * (HV * K) + o_k[None, :]
+        off_ii = o_c[:, None] * (HV * BT) + o_Ai[None, :]
     m_c = tl.full([BC], True, tl.int1) if V900_KDA and not V900_TAIL else o_c < T
     m_Ai = o_Ai < BT
     m_ck = m_c[:, None] & m_k[None, :]
@@ -386,21 +389,34 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
             m_j = tl.full([BC], True, tl.int1) if V900_KDA and not V900_TAIL else o_j < T
             m_jk = m_j[:, None] & m_k[None, :]
             m_dAj = m_j[:, None] & m_Ai[None, :]
+            if V900_KDA:
+                off_jk = o_j[:, None] * (HV * K) + o_k[None, :]
+                off_ji = o_j[:, None] * (HV * BT) + o_Ai[None, :]
 
-            b_gk = tl.load(g + o_j[:, None] * (HV * K) + o_k[None, :], mask=m_jk, other=0.0).to(tl.float32)
+            if V900_KDA:
+                b_gk = tl.load(g + off_jk, mask=m_jk, other=0.0).to(tl.float32)
+            else:
+                b_gk = tl.load(g + o_j[:, None] * (HV * K) + o_k[None, :], mask=m_jk, other=0.0).to(tl.float32)
             b_gkn = tl.where(m_j[:, None], exp2(b_gk - b_gn_end), 0.0)
-            b_q = tl.load(q + o_j[:, None] * (H * K) + o_k[None, :], mask=m_jk, other=0.0)
+            if V900_KDA:
+                b_q = tl.load(q + off_jk, mask=m_jk, other=0.0)
+            else:
+                b_q = tl.load(q + o_j[:, None] * (H * K) + o_k[None, :], mask=m_jk, other=0.0)
             # load row-contiguous tiles and transpose in registers to keep dA loads coalesced
-            b_dAqk = tl.trans(tl.load(dAqk + o_j[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAj, other=0.0))
+            if V900_KDA:
+                b_dAqk = tl.trans(tl.load(dAqk + off_ji, mask=m_dAj, other=0.0))
+            else:
+                b_dAqk = tl.trans(tl.load(dAqk + o_j[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAj, other=0.0))
             b_dkt = tl.dot(b_dAqk, b_q * b_gkn, b_dkt)
 
             if V900_KDA:
                 b_beta_col = tl.load(beta + o_j[:, None] * HV, mask=m_j[:, None], other=0.0)
-                b_kb = tl.load(k + o_j[:, None] * (H * K) + o_k[None, :], mask=m_jk, other=0.0) * b_beta_col
+                b_kb = tl.load(k + off_jk, mask=m_jk, other=0.0) * b_beta_col
+                b_dAkk = tl.trans(tl.load(dAkk + off_ji, mask=m_dAj, other=0.0))
             else:
                 b_b = tl.load(beta + o_j * HV, mask=m_j, other=0.0)
                 b_kb = tl.load(k + o_j[:, None] * (H * K) + o_k[None, :], mask=m_jk, other=0.0) * b_b[:, None]
-            b_dAkk = tl.trans(tl.load(dAkk + o_j[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAj, other=0.0))
+                b_dAkk = tl.trans(tl.load(dAkk + o_j[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAj, other=0.0))
             b_dkt = tl.dot(b_dAkk, b_kb * b_gkn, b_dkt)
 
     if V900_KDA:
@@ -434,13 +450,24 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
             o_j = i_t * BT + i_j * BC + o_i
             o_Aj = i_j * BC + o_i
             m_dAf = m_c[:, None] & (o_Aj[None, :] < BT)
+            if V900_KDA:
+                off_jk = o_j[:, None] * (HV * K) + o_k[None, :]
+                off_ij = o_c[:, None] * (HV * BT) + o_Aj[None, :]
 
             # prior sub-chunks (i_j < i_i) are strictly within T since i_ti < T
-            b_k = tl.load(k + o_j[:, None] * (H * K) + o_k[None, :], mask=m_k[None, :], other=0.0)
-            b_gk = tl.load(g + o_j[:, None] * (HV * K) + o_k[None, :], mask=m_k[None, :], other=0.0).to(tl.float32)
+            if V900_KDA:
+                b_k = tl.load(k + off_jk, mask=m_k[None, :], other=0.0)
+                b_gk = tl.load(g + off_jk, mask=m_k[None, :], other=0.0).to(tl.float32)
+            else:
+                b_k = tl.load(k + o_j[:, None] * (H * K) + o_k[None, :], mask=m_k[None, :], other=0.0)
+                b_gk = tl.load(g + o_j[:, None] * (HV * K) + o_k[None, :], mask=m_k[None, :], other=0.0).to(tl.float32)
             b_kg = b_k * exp2(b_gn - b_gk)
-            b_dAqk = tl.load(dAqk + o_c[:, None] * (HV * BT) + o_Aj[None, :], mask=m_dAf, other=0.0)
-            b_dAkk = tl.load(dAkk + o_c[:, None] * (HV * BT) + o_Aj[None, :], mask=m_dAf, other=0.0)
+            if V900_KDA:
+                b_dAqk = tl.load(dAqk + off_ij, mask=m_dAf, other=0.0)
+                b_dAkk = tl.load(dAkk + off_ij, mask=m_dAf, other=0.0)
+            else:
+                b_dAqk = tl.load(dAqk + o_c[:, None] * (HV * BT) + o_Aj[None, :], mask=m_dAf, other=0.0)
+                b_dAkk = tl.load(dAkk + o_c[:, None] * (HV * BT) + o_Aj[None, :], mask=m_dAf, other=0.0)
             b_dq = tl.dot(b_dAqk, b_kg, b_dq)
             b_dk = tl.dot(b_dAkk, b_kg, b_dk)
 
@@ -478,8 +505,12 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     # match the forward anchor so shared query/key diagonal gate factors cancel
     b_gn = b_gn - 0.5 * (BC - 1) * GATE_SHIFT
     m_dAf = m_c[:, None] & m_Ai[None, :]
-    b_dAqk = tl.load(dAqk + o_c[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAf, other=0.0).to(tl.float32)
-    b_dAkk = tl.load(dAkk + o_c[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAf, other=0.0).to(tl.float32)
+    if V900_KDA:
+        b_dAqk = tl.load(dAqk + off_ii, mask=m_dAf, other=0.0).to(tl.float32)
+        b_dAkk = tl.load(dAkk + off_ii, mask=m_dAf, other=0.0).to(tl.float32)
+    else:
+        b_dAqk = tl.load(dAqk + o_c[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAf, other=0.0).to(tl.float32)
+        b_dAkk = tl.load(dAkk + o_c[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAf, other=0.0).to(tl.float32)
 
     m_i = (o_i[:, None] >= o_i[None, :]) & m_c[:, None] & m_c[None, :]
     b_dAqk = tl.where(m_i, b_dAqk, 0.0)
@@ -513,9 +544,11 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         b_dk += tl.dot(b_dAkk, b_kg, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
 
     # finish and store dq before diagonal dkt dots to keep b_dq out of the peak live set
-    if not V900_KDA:
+    if V900_KDA:
+        p_dq2 = dq2 + off_ck
+    else:
         p_dq = dq + o_c[:, None] * (HV * K) + o_k[None, :]
-    p_dq2 = dq2 + o_c[:, None] * (HV * K) + o_k[None, :]
+        p_dq2 = dq2 + o_c[:, None] * (HV * K) + o_k[None, :]
     p_db = db + o_c * HV
 
     b_dg = b_q * b_dq
@@ -533,7 +566,7 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
 
     b_dkt_diag = tl.dot(tl.trans(b_dAqk), b_q * b_gq_diag, input_precision=SAFE_GATE_DOT_PRECISION)
     if V900_KDA:
-        p_dg = dg + o_c[:, None] * (HV * K) + o_k[None, :]
+        p_dg = dg + off_ck
         # Both tensors use the same eight 8x16 groups. The outer axis selects the tensor.
         grad_base = tl.where(tl.arange(0, 2) == 0, dk, dg)
         grad_pair = tl.load(grad_base[:, None, None] + o_group_fp[None, :, :])
@@ -550,10 +583,11 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     )
     b_dkt += b_dkt_diag * b_gk_diag
 
-    if not V900_KDA:
+    if V900_KDA:
+        p_dk2 = dk2 + off_ck
+    else:
         p_dk = dk + o_c[:, None] * (HV * K) + o_k[None, :]
-    p_dk2 = dk2 + o_c[:, None] * (HV * K) + o_k[None, :]
-    if not V900_KDA:
+        p_dk2 = dk2 + o_c[:, None] * (HV * K) + o_k[None, :]
         p_dg = dg + o_c[:, None] * (HV * K) + o_k[None, :]
 
     if V900_KDA:
