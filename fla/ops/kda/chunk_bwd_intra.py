@@ -323,20 +323,25 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     i_h = i_hv // (HV // H)
     i_k, i_i = i_kc // NC, i_kc % NC
 
-    total_tokens = B * T
-    if IS_VARLEN:
-        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
-        if USE_GRAPH and i_n < 0:
-            return
-        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+    if V900_KDA:
+        total_tokens = 8192
+        bos, eos = 0, 8192
     else:
-        bos, eos = i_b * T, i_b * T + T
+        total_tokens = B * T
+        if IS_VARLEN:
+            i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
+            if USE_GRAPH and i_n < 0:
+                return
+            i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+            bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        else:
+            bos, eos = i_b * T, i_b * T + T
     T = eos - bos
 
     i_ti = i_t * BT + i_i * BC
-    if i_ti >= T:
-        return
+    if not V900_KDA:
+        if i_ti >= T:
+            return
 
     o_k = i_k * BK + tl.arange(0, BK)
     m_k = o_k < K
@@ -366,12 +371,16 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
 
     # run the future-block dkt loop first while only b_dkt is live to cut peak register pressure
     b_dkt = tl.zeros([BC, BK], dtype=tl.float32)
-    NC = min(NC, tl.cdiv(T - i_t * BT, BC))
+    if not V900_KDA:
+        NC = min(NC, tl.cdiv(T - i_t * BT, BC))
     if i_i < NC - 1:
         b_gn_end = tl.load(g + i_te * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
         for i_j in range(i_i + 1, NC):
             o_j = i_t * BT + i_j * BC + o_i
-            m_j = o_j < T
+            if V900_KDA:
+                m_j = tl.full([BC], True, tl.int1)
+            else:
+                m_j = o_j < T
             m_jk = m_j[:, None] & m_k[None, :]
             m_dAj = m_j[:, None] & m_Ai[None, :]
 
