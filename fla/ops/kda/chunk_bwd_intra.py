@@ -460,6 +460,10 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     m_i = (o_i[:, None] >= o_i[None, :]) & m_c[:, None] & m_c[None, :]
     b_dAqk = tl.where(m_i, b_dAqk, 0.0)
     b_dAkk = tl.where(m_i, b_dAkk, 0.0)
+    if V900_KDA:
+        dq_raw = tl.load(dq + o_group_fp)
+        dq_tile = tl.permute(tl.reshape(dq_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
+        b_old_dq = tl.reshape(dq_tile, (BC, BK))
     if V900_KDA and i_ti + BC <= T:
         b_g_diag = b_g - b_gn
         b_gq_diag = exp2(b_g_diag)
@@ -471,10 +475,6 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
 
     b_kg = b_k * b_gk_diag
     b_dq += tl.dot(b_dAqk, b_kg, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
-    if V900_KDA:
-        dq_raw = tl.load(dq + o_group_fp)
-        dq_tile = tl.permute(tl.reshape(dq_raw, (2, 4, 8, 16)), (0, 2, 1, 3))
-        b_old_dq = tl.reshape(dq_tile, (BC, BK))
     b_dk += tl.dot(b_dAkk, b_kg, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
 
     # finish and store dq before diagonal dkt dots to keep b_dq out of the peak live set
