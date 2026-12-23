@@ -353,6 +353,14 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     o_k = i_k * BK + tl.arange(0, BK)
     m_k = o_k < K
 
+    if V900_KDA and not V900_TAIL:
+        g_base = g + (bos * HV + i_hv) * K
+        edge = tl.arange(0, 2)
+        edge_off = (i_ti + edge[:, None] * (BC - 1)) * (HV * K) + o_k[None, :]
+        edge_mask = ((edge[:, None] == 0) | (i_i < NC - 1)) & m_k[None, :]
+        edge_raw = tl.load(g_base + edge_off, mask=edge_mask, other=0.0).to(tl.float32)
+        start_vec, end_vec = tl.split(tl.trans(edge_raw))
+
     q += (bos * H + i_h) * K
     k += (bos * H + i_h) * K
     g += (bos * HV + i_hv) * K
@@ -383,7 +391,10 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     if not V900_KDA or V900_TAIL:
         NC = min(NC, tl.cdiv(T - i_t * BT, BC))
     if i_i < NC - 1:
-        b_gn_end = tl.load(g + i_te * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
+        if V900_KDA and not V900_TAIL:
+            b_gn_end = end_vec[None, :]
+        else:
+            b_gn_end = tl.load(g + i_te * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
         for i_j in range(i_i + 1, NC):
             o_j = i_t * BT + i_j * BC + o_i
             m_j = tl.full([BC], True, tl.int1) if V900_KDA and not V900_TAIL else o_j < T
@@ -444,7 +455,10 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         b_g = tl.reshape(b_g_tile, (BC, BK)).to(tl.float32)
     b_dq = tl.zeros([BC, BK], dtype=tl.float32)
     b_dk = tl.zeros([BC, BK], dtype=tl.float32)
-    b_gn = tl.load(g + i_ti * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
+    if V900_KDA and not V900_TAIL:
+        b_gn = start_vec[None, :]
+    else:
+        b_gn = tl.load(g + i_ti * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
     if i_i > 0:
         for i_j in range(0, i_i):
             o_j = i_t * BT + i_j * BC + o_i
@@ -474,7 +488,10 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     if not V900_KDA:
         b_g = tl.load(g + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0).to(tl.float32)
     if i_i < NC - 1:
-        b_gn_end = tl.load(g + i_te * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
+        if V900_KDA and not V900_TAIL:
+            b_gn_end = end_vec[None, :]
+        else:
+            b_gn_end = tl.load(g + i_te * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
         b_dkt *= exp2(b_gn_end - b_g)
     if i_i > 0:
         b_gqn = exp2(b_g - b_gn)
