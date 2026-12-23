@@ -391,8 +391,12 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
             b_dAqk = tl.trans(tl.load(dAqk + o_j[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAj, other=0.0))
             b_dkt = tl.dot(b_dAqk, b_q * b_gkn, b_dkt)
 
-            b_b = tl.load(beta + o_j * HV, mask=m_j, other=0.0)
-            b_kb = tl.load(k + o_j[:, None] * (H * K) + o_k[None, :], mask=m_jk, other=0.0) * b_b[:, None]
+            if V900_KDA:
+                b_beta_col = tl.load(beta + o_j[:, None] * HV, mask=m_j[:, None], other=0.0)
+                b_kb = tl.load(k + o_j[:, None] * (H * K) + o_k[None, :], mask=m_jk, other=0.0) * b_beta_col
+            else:
+                b_b = tl.load(beta + o_j * HV, mask=m_j, other=0.0)
+                b_kb = tl.load(k + o_j[:, None] * (H * K) + o_k[None, :], mask=m_jk, other=0.0) * b_b[:, None]
             b_dAkk = tl.trans(tl.load(dAkk + o_j[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAj, other=0.0))
             b_dkt = tl.dot(b_dAkk, b_kb * b_gkn, b_dkt)
 
