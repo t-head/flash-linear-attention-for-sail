@@ -442,10 +442,11 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
         o_row_bf = i_ti.to(tl.int32) + lane_bf // 16
         o_col_bf = i_k.to(tl.int32) * BK + group_bf * 16 + lane_bf % 16
         o_group_bf = o_row_bf * (H * K) + o_col_bf
-        b_q_raw = tl.load(q + o_group_bf)
+        qk_base = tl.where(tl.arange(0, 2) == 0, q, k)
+        qk_pair = tl.load(qk_base[:, None, None] + o_group_bf[None, :, :])
+        b_q_raw, b_k_raw = tl.split(tl.permute(qk_pair, (1, 2, 0)))
         b_q_tile = tl.permute(tl.reshape(b_q_raw, (4, 16, 16)), (1, 0, 2))
         b_q = tl.reshape(b_q_tile, (BC, BK))
-        b_k_raw = tl.load(k + o_group_bf)
         b_k_tile = tl.permute(tl.reshape(b_k_raw, (4, 16, 16)), (1, 0, 2))
         b_k = tl.reshape(b_k_tile, (BC, BK))
     else:
