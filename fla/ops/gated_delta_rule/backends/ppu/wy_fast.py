@@ -18,7 +18,7 @@ from fla.ops.utils.ppu import _IS_AIU_ENABLED, sum_group_heads
 from fla.utils import IS_PPU_810E, IS_PPU_M890, autotune_cache_kwargs
 
 RECOMPUTE_W_U_NUM_WARPS = [2, 4, 8]
-_AIU_WY = tl.constexpr(IS_PPU_810E and _IS_AIU_ENABLED)
+_AIU_WY = tl.constexpr((IS_PPU_810E or IS_PPU_M890) and _IS_AIU_ENABLED)
 _ON_810E = tl.constexpr(IS_PPU_810E)
 _VALUE_FIRST = tl.constexpr(IS_PPU_M890 or IS_PPU_810E)
 
@@ -131,7 +131,7 @@ def recompute_w_u_fwd_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
     PAIRED_COLUMNS: tl.constexpr = (
-        SWAP_GRID and H < HV and HV > 6 and HV <= 32 and USE_G and K == 128 and V == 128 and BT == 64
+        SWAP_GRID and HV > 6 and HV <= 32 and USE_G and K == 128 and V == 128 and BT == 64
         and BK == 64 and BV == BK and A.dtype.element_ty == tl.bfloat16
         and k.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
     )
