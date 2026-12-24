@@ -104,6 +104,16 @@ without judging on it. The e2e total keeps its own regression check
 either way. No gain is required: a run that leaves the kernels where they
 were is a pass.
 
+Each arm autotunes on its own, so an untouched kernel can land on different
+configs in the two arms and read as a regression the noise rule cannot see --
+every sweep of one job shares that job's draw. When a point is blocked, it is
+therefore measured again in fresh processes with both arms forced onto the
+configs the opt arm actually ran, and the verdict is re-judged on that evidence
+under the same tolerances (``--no-gate-confirm`` turns the pass off). The swap
+only happens when both arms ended up on identical configs and the kernels
+behind them are the same code with the same candidates in both arms, so a PR
+that narrowed a candidate list keeps its verdict.
+
 ``--min-speedup`` adds a gain bar on top (the best kernel at kernel level, the
 judged phase at phase level), and ``--gate-gain-phase`` picks the phases that
 bar covers. The CI gate does not set one. Exit codes: 0 pass, 2 regression, 3
@@ -848,6 +858,7 @@ def cmd_bench(args):
     units = parse_kernels(args.kernels)
     kernel_mode = units != ["all"]
     gdr_fn, fla_file = setup_fla()
+    pin_state = install_pins(args.pin_json) if args.pin_json else None
     if args.repo and not os.path.abspath(fla_file).startswith(os.path.abspath(args.repo) + os.sep):
         print(f"[warn] fla resolved outside --repo: {fla_file}", flush=True)
     meta = dict(tag=args.tag or args.arm, arm=args.arm, repo=args.repo,
@@ -959,7 +970,16 @@ def cmd_bench(args):
                                 compile_s=sum(samples) if samples else None, compile_count=len(samples) or None)
             print(f"[cold] {args.arm} {meta['cold']}", flush=True)
     winners = autotune_winners()
-    _dump_json(args.out, dict(meta=meta, results=results, autotune=winners))
+    if pin_state is not None:
+        meta["pins"] = dict(source=os.path.abspath(args.pin_json),
+                            applied=pin_state["applied"], skipped=pin_state["skipped"],
+                            tags=pin_state["tags"])
+        meta["kernels"] = {name: sorted((_kernel_identity(t) for t in tuners), key=repr)
+                           for name, tuners in _autotuners().items()}
+        print(f"[pins] applied {len(pin_state['applied'])} config(s), "
+              f"{len(pin_state['skipped'])} skipped", flush=True)
+    _dump_json(args.out, dict(meta=meta, results=results, autotune=winners,
+                              autotune_cfg=autotune_pin_map()))
     print(f"[autotune] recorded {len(winners)} kernel winner(s)", flush=True)
     print("[done] wrote", args.out, flush=True)
     return 0
@@ -1194,13 +1214,17 @@ def _run_logged(cmd, arm, log_path, cwd=None, env=None):
 
 
 def run_worker(args, arm, repo, tag, cache, out_json, shapes_s, seqlens_s,
-               log_path=None):
+               log_path=None, pin_json=None):
     worker = [args.python, "-u", os.path.abspath(__file__), "--mode", "bench",
               "--arm", arm, "--repo", repo, "--tag", tag, "--out", out_json,
               "--shapes", shapes_s, "--seq-lens", seqlens_s,
               "--kernels", args.kernels,
               "--warmup", str(args.warmup), "--repeats", str(args.repeats),
               "--profile-iters", str(args.profile_iters)]
+    if pin_json:
+        # The path has to be visible to the worker, which in docker mode means
+        # the same absolute path inside the container.
+        worker += ["--pin-json", pin_json]
     # The worker parses its own command line and defaults to measuring the CP
     # units, so a campaign-level --no-cp has to travel with the command.
     if not args.cp:
@@ -1217,6 +1241,191 @@ def run_worker(args, arm, repo, tag, cache, out_json, shapes_s, seqlens_s,
     env["CUDA_VISIBLE_DEVICES"] = args.device
     env.pop("FLA_CI_ENV", None)
     return _run_logged(worker, arm, log_path, cwd=repo, env=env)
+
+
+def flagged_points(gate):
+    """(H, HV, T) of every point the verdict blocks on."""
+    kg = gate.get("kernel_gain") or {}
+    pts = set()
+    for r in list(kg.get("regressions") or []) + list(gate.get("failing") or []):
+        pts.add((int(r["H"]), int(r.get("HV", r["H"])), int(r["T"])))
+    return sorted(pts)
+
+
+def flagged_kernels(gate, pt):
+    """Labels of the kernels this point is blocked on; empty for a phase cell."""
+    kg = gate.get("kernel_gain") or {}
+    return {r.get("kernel") for r in (kg.get("regressions") or [])
+            if (int(r["H"]), int(r.get("HV", r["H"])), int(r["T"])) == pt}
+
+
+def opt_pin_map(out_dir):
+    """Every config the opt arm ran in the main sweeps, by kernel and autotune key."""
+    pins = {}
+    for fp in sorted(glob.glob(os.path.join(out_dir, "grid_opt_*.json")), key=_sweep_key):
+        try:
+            d = _read_json(fp)
+        except (OSError, ValueError):
+            continue
+        for name, m in (d.get("autotune_cfg") or {}).items():
+            pins.setdefault(name, {}).update(m)
+    return pins
+
+
+def _confirm_entry(out_dir, H, HV, T, sweeps, drop, labels):
+    """One point's pinned re-measurement, or (None, why it cannot be used).
+
+    The evidence is only usable when both arms ended up on exactly the same
+    configs for the kernels this point is judged on, those kernels are the same
+    code with the same candidates in both arms, and the kernel the point was
+    blocked on is one of them. Anything else and the re-measurement would be
+    comparing two different things, which is the mistake the pass exists to
+    remove. A PR that narrowed a candidate list therefore keeps its verdict: the
+    draw is part of what it changed.
+    """
+    rows = {}
+    for arm in ("base", "opt"):
+        rows[arm] = []
+        for s in range(sweeps):
+            fp = os.path.join(out_dir, f"confirm_{arm}_{H}x{HV}_T{T}_s{s}.json")
+            try:
+                d = _read_json(fp)
+            except (OSError, ValueError) as e:
+                return None, f"{arm} sweep s{s} is not readable ({e})"
+            meta = d.get("meta") or {}
+            hits = [r for r in (d.get("results") or []) if pt_key(r) == (H, HV, T)]
+            if len(hits) != 1:
+                return None, f"{arm} sweep s{s} has no record for the point"
+            bad = hits[0].get("error") or hits[0].get("cp_error")
+            if bad:
+                return None, f"{arm} sweep s{s} failed ({bad})"
+            if not meta.get("pins"):
+                return None, f"{arm} sweep s{s} ran without --pin-json"
+            rows[arm].append((meta, hits[0]))
+    for s in range(sweeps):
+        mb, mo = rows["base"][s][0], rows["opt"][s][0]
+        applied_b = mb["pins"].get("applied") or {}
+        applied_o = mo["pins"].get("applied") or {}
+        if not applied_b or applied_b != applied_o:
+            return None, (f"sweep s{s}: the arms did not end up on the same configs "
+                          f"(base {len(applied_b)}, opt {len(applied_o)})")
+        names = sorted({tag.split("|", 1)[0] for tag in applied_b})
+        # A blocked kernel has to be one of the pinned ones, and only the kernels
+        # this point is actually judged on have to be the same code in both arms:
+        # a phase cell is the sum of every kernel, so for that one it is all of
+        # them, while a kernel cell is that kernel's own time.
+        mine = [n for n in names if short(n) in labels] if labels else names
+        if labels and {short(n) for n in mine} != labels:
+            return None, (f"sweep s{s}: the blocked kernel(s) {sorted(labels)} are not "
+                          f"among the pinned ones {sorted(names)}")
+        for arm, m in (("base", mb), ("opt", mo)):
+            loose = sorted(t for t, v in (m["pins"].get("tags") or {}).items()
+                           if v != "pinned" and t.split("|", 1)[0] in mine)
+            if loose:
+                return None, (f"sweep s{s}: {arm} ran {', '.join(loose)} on its own "
+                              f"draw, so the arms were not on matched configs")
+        for name in mine:
+            kb = (mb.get("kernels") or {}).get(name)
+            ko = (mo.get("kernels") or {}).get(name)
+            if kb is None or ko is None or None in kb or None in ko:
+                return None, (f"sweep s{s}: no usable code identity was recorded for "
+                              f"{name} in the {'base' if kb is None or None in kb else 'opt'} "
+                              f"arm, so the two arms cannot be shown to run the same kernel")
+            if kb != ko:
+                return None, (f"sweep s{s}: {name} is not the same code in both arms "
+                              f"(source, file or candidate list differs), so a "
+                              f"different draw cannot be blamed on the board")
+    kept = {arm: [r for _, r in rows[arm][drop:]] for arm in rows}
+    if min(len(kept["base"]), len(kept["opt"])) < 2:
+        return None, "fewer than 2 usable sweeps after the warm-up drop"
+    return dict(H=H, HV=HV, T=T, base=kept["base"], opt=kept["opt"],
+                pinned=sorted({tag.split("|", 1)[0] for tag in rows["opt"][0][0]["pins"]["applied"]}),
+                configs=dict(rows["opt"][0][0]["pins"]["applied"])), None
+
+
+def confirm_flagged(args, arms, shapes, log, round_s, t_all, cold_s=0.0):
+    """Re-measure the blocked points with both arms pinned to the same configs.
+
+    Each arm autotunes on its own, so an untouched kernel can run at different
+    num_stages in the two arms and read as a regression; the gate's own noise
+    rule cannot see it, because every sweep of one job shares that job's draw.
+    This pass measures the blocked points again in fresh processes, with both
+    arms forced onto the configs the opt arm actually ran, and lets run_gate
+    judge that evidence under the same tolerances. It never widens a tolerance
+    and never invents a new rule: it only replaces the evidence for the points
+    that were blocked.
+    """
+    try:
+        gate = _read_json(os.path.join(args.out_dir, "gate.json"))
+    except (OSError, ValueError):
+        return None
+    pts = flagged_points(gate)
+    if not pts:
+        return None
+    pins = opt_pin_map(args.out_dir)
+    before = dict(regressions=(gate.get("kernel_gain") or {}).get("regressions") or [],
+                  failing=gate.get("failing") or [])
+    if not pins:
+        log("confirm: the opt arm recorded no autotune winners, nothing to pin")
+        return dict(points=[], notes=["no autotune winners were recorded, so no "
+                                      "config-matched re-measurement was possible"],
+                    before=before)
+    if args.sweeps <= 0:
+        log("confirm: legacy per-shape sweeps carry no paired rounds to re-measure")
+        return dict(points=[], notes=["the campaign measured one shape per file, so a "
+                                      "point has no paired sweeps to re-measure"],
+                    before=before)
+    budget = pod_budget_left(args.pod_timeout, args.pod_start, t_all, time.time())
+    # The first sweep of each arm here pays for its own autotune, so the pass
+    # costs a cold round plus the warm ones, scaled down to the points it covers.
+    need = (cold_s + round_s * max(0, args.sweeps - 1)) * len(pts) / max(1, len(shapes))
+    if budget is not None and (round_s > 0 or cold_s > 0) and budget < need + PUBLISH_MARGIN_S:
+        log(f"confirm: {len(pts)} blocked point(s), {budget / 60:.0f} min of budget left "
+            f"and the pass needs about {need / 60:.0f} min; verdict stands as measured")
+        return dict(points=[], notes=[f"{len(pts)} blocked point(s) were not re-measured: "
+                                      f"the pod had {budget / 60:.0f} min left and the pass "
+                                      f"needs about {need / 60:.0f} min"],
+                    before=before)
+    pin_path = os.path.join(args.out_dir, "confirm_pins.json")
+    _dump_json(pin_path, pins)
+    drop = min(max(args.drop_sweeps, 0), max(0, args.sweeps - 2))
+    caches = {arm: make_cache(args, f"tc_{arm}_confirm_") for arm, _, _ in arms}
+    progress = os.path.join(args.out_dir, "campaign.log")
+    points, notes = [], []
+    try:
+        for (H, HV, T) in pts:
+            spec = shapes_to_spec([(H, HV)])
+            ok = True
+            for s in range(args.sweeps):
+                for arm, repo, tag in arms:
+                    out_json = os.path.join(args.out_dir,
+                                            f"confirm_{arm}_{H}x{HV}_T{T}_s{s}.json")
+                    rc = run_worker(args, arm, repo, tag, caches[arm], out_json, spec,
+                                    str(T), log_path=progress, pin_json=pin_path)
+                    log(f"[confirm {arm} {H}x{HV} T={T} s{s}] rc={rc}")
+                    if rc != 0:
+                        ok = False
+                        break
+                if not ok:
+                    break
+            if not ok:
+                notes.append(f"{pt_str(H, HV, T)}: a re-measurement worker failed, so the "
+                             f"verdict stands as measured")
+                continue
+            entry, why = _confirm_entry(args.out_dir, H, HV, T, args.sweeps, drop,
+                                        flagged_kernels(gate, (H, HV, T)))
+            if entry is None:
+                notes.append(f"{pt_str(H, HV, T)}: {why}")
+                continue
+            points.append(entry)
+    finally:
+        for cache in caches.values():
+            cleanup_cache(args, cache)
+    payload = dict(points=points, notes=notes, before=before)
+    _dump_json(os.path.join(args.out_dir, "confirm.json"), payload)
+    log(f"confirm: {len(points)} point(s) re-measured with matched configs, "
+        f"{len(notes)} left as measured")
+    return payload
 
 
 def cmd_all(args):
@@ -1239,6 +1448,10 @@ def cmd_all(args):
             fh.write(line + "\n")
 
     archive_stale_run(args.out_dir, log)
+    # A re-measurement from an earlier campaign in this directory would be read as
+    # this run's evidence, so it never survives into a new one.
+    for fp in glob.glob(os.path.join(args.out_dir, "confirm*.json")):
+        os.remove(fp)
 
     arms = []
     cleanup = None
@@ -1276,6 +1489,7 @@ def cmd_all(args):
                 jobs.append((f"grid_{arm}_{name_h}", arm, repo, tag,
                              shapes_to_spec([(H, HV)])))
     warm_s = {}
+    cold_s = 0.0
     for name, arm, repo, tag, shape_spec in jobs:
         out_json = os.path.join(args.out_dir, name + ".json")
         ts = time.monotonic()
@@ -1283,6 +1497,8 @@ def cmd_all(args):
                         shape_spec, args.seq_lens, log_path=progress)
         elapsed = time.monotonic() - ts
         log(f"[{name}] rc={rc} elapsed={elapsed:.0f}s")
+        if name == f"grid_{arm}_s0":
+            cold_s += elapsed
         if args.sweeps > 1 and name != f"grid_{arm}_s0":
             warm_s[arm] = max(warm_s.get(arm, 0), elapsed)
         if rc != 0:
@@ -1300,6 +1516,10 @@ def cmd_all(args):
     # retries reuse each arm's cache, so budget its slowest warm sweep
     round_s = sum(warm_s.values()) if warm_s else (t_campaign if args.sweeps > 0 else 0.0)
     rc = run_aggregate(args)
+    if args.gate and getattr(args, "gate_confirm", True) and rc == 2:
+        confirm = confirm_flagged(args, arms, shapes, log, round_s, t_all, cold_s)
+        if confirm and confirm.get("points"):
+            rc = run_aggregate(args)
     # An unstable point is one the board could not resolve inside its own sweep
     # scatter, so what it needs is another sweep rather than a red check the
     # author has to argue with. A round re-measures the whole grid (a subset
@@ -1435,8 +1655,190 @@ def autotune_winners():
             tuner = obj if isinstance(obj, Autotuner) else getattr(obj, "fn", None)
             if not isinstance(tuner, Autotuner) or not tuner.cache:
                 continue
-            out[tuner.fn.__name__] = {repr(k): str(v) for k, v in tuner.cache.items()}
+            fn = _tuner_fn(tuner)
+            if fn is None:
+                continue
+            out[fn.__name__] = {repr(k): str(v) for k, v in tuner.cache.items()}
     return out
+
+
+def _tuner_fn(tuner):
+    """The named function an autotuner wraps, through any heuristics in between.
+
+    A kernel can be autotuned on the outside of its heuristics, so what sits
+    under the tuner is not always the JITFunction that carries the name.
+    """
+    fn = tuner.fn
+    for _ in range(4):
+        if getattr(fn, "__name__", None):
+            return fn
+        fn = getattr(fn, "fn", None)
+        if fn is None:
+            break
+    return None
+
+
+def _autotuners():
+    """Every autotuned kernel fla has imported, by the wrapped function's name."""
+    from triton.runtime.autotuner import Autotuner
+    out = {}
+    for name, mod in list(sys.modules.items()):
+        if not name.startswith("fla.") or mod is None:
+            continue
+        for obj in vars(mod).values():
+            # @triton.heuristics wraps the autotuner, which wraps the JITFunction
+            tuner = obj if isinstance(obj, Autotuner) else getattr(obj, "fn", None)
+            if not isinstance(tuner, Autotuner):
+                continue
+            fn = _tuner_fn(tuner)
+            if fn is None:
+                continue
+            tuners = out.setdefault(fn.__name__, [])
+            if not any(t is tuner for t in tuners):
+                tuners.append(tuner)
+    return out
+
+
+def _plain(v):
+    """A config value that survives a JSON round trip, or its repr when it cannot."""
+    return v if isinstance(v, (bool, int, float, str, type(None))) else repr(v)
+
+
+def _cfg_fields(cfg):
+    """The parts of a triton.Config another process needs to rebuild it."""
+    return dict(kwargs={k: _plain(v) for k, v in dict(cfg.kwargs).items()},
+                num_warps=cfg.num_warps, num_stages=cfg.num_stages,
+                num_ctas=getattr(cfg, "num_ctas", 1),
+                maxnreg=getattr(cfg, "maxnreg", None),
+                hooks=bool(getattr(cfg, "pre_hook", None) or getattr(cfg, "post_hook", None)))
+
+
+def autotune_pin_map():
+    """The winners again, structured: {kernel: {key repr: config fields}}."""
+    out = {}
+    for name, tuners in _autotuners().items():
+        for tuner in tuners:
+            for key, cfg in (tuner.cache or {}).items():
+                out.setdefault(name, {})[repr(key)] = _cfg_fields(cfg)
+    return out
+
+
+def _candidates(tuner):
+    rows = []
+    for cfg in tuner.configs:
+        f = _cfg_fields(cfg)
+        rows.append([sorted(f["kwargs"].items()), f["num_warps"], f["num_stages"],
+                     f["num_ctas"], f["maxnreg"]])
+    return sorted(rows, key=repr)
+
+
+def _kernel_identity(tuner):
+    """What has to match before two arms' runs of one kernel count as the same code.
+
+    The kernel's own source, the file it lives in, and the candidate list it was
+    allowed to choose from. The file is in here because a device helper the kernel
+    calls can change without the kernel's own text changing, and a candidate list
+    that differs means the draw itself is part of the change. None when the kernel
+    cannot be named, which no comparison may read as "the same in both arms".
+    """
+    import hashlib
+    import inspect
+    fn = _tuner_fn(tuner)
+    if fn is None:
+        return None
+    try:
+        src = inspect.getsource(fn)
+    except (OSError, TypeError):
+        src = ""
+    try:
+        path = inspect.getsourcefile(fn) or ""
+    except TypeError:
+        path = ""
+    blob = None
+    if path and os.path.exists(path):
+        with open(path, "rb") as fh:
+            blob = hashlib.sha256(fh.read()).hexdigest()
+    return dict(src=hashlib.sha256(src.encode()).hexdigest() if src else None,
+                file=blob, file_name=os.path.basename(path) if path else None,
+                candidates=_candidates(tuner))
+
+
+def _pinned_config(tuner, want, triton):
+    """The tuner's own candidate when it has the wanted one, else a rebuilt Config."""
+    for cfg in tuner.configs:
+        f = _cfg_fields(cfg)
+        if all(f[k] == want[k] for k in ("kwargs", "num_warps", "num_stages",
+                                         "num_ctas", "maxnreg")):
+            return cfg
+    return triton.Config(kwargs=dict(want["kwargs"]), num_warps=want["num_warps"],
+                         num_stages=want["num_stages"], num_ctas=want["num_ctas"],
+                         maxnreg=want["maxnreg"])
+
+
+def install_pins(path):
+    """Force the recorded winners onto this process' autotuners.
+
+    Each arm draws its own configs, so the same untouched kernel can run at
+    different num_stages in the two arms and read as a regression. Pinning makes
+    both arms run the configs the opt arm actually used. The first launch of a key
+    still runs the tuner's own draw -- that launch is a warm-up, and it is what
+    puts the key into the cache -- and every launch after it reads the recorded
+    config. Nothing is pinned that this arm never launches, so a kernel only one
+    arm has is left alone, and a key the pin file does not name stays on its own
+    draw and is reported as unpinned so a half-matched run cannot pass for a
+    matched one.
+
+    The wrapper sits on the Autotuner class rather than on the tuners that are
+    imported by now: the backends a blocked point is usually blocked on are
+    imported on first use, inside the measurement, so a per-instance wrap would
+    miss exactly those.
+    """
+    import triton
+    from triton.runtime.autotuner import Autotuner
+    pins = _read_json(path)
+    state = dict(applied={}, skipped=[], seen={}, tags={})
+
+    def force(tuner, wanted, name):
+        for key in list(tuner.cache):
+            tag = f"{name}|{repr(key)}"
+            # Two tuners can wrap functions of the same name, so what was already
+            # decided is remembered per tuner rather than per tag.
+            if state["seen"].get(f"{id(tuner)}|{tag}"):
+                continue
+            state["seen"][f"{id(tuner)}|{tag}"] = True
+            want = wanted.get(repr(key))
+            if want is None:
+                state["tags"][tag] = "unpinned"
+                continue
+            if want.get("hooks"):
+                state["tags"][tag] = "skipped: the recorded config carries a hook"
+                state["skipped"].append(f"{tag}: the recorded config carries a hook")
+                continue
+            try:
+                cfg = _pinned_config(tuner, want, triton)
+            except Exception as e:  # noqa: BLE001 - an unusable pin is a report line
+                state["tags"][tag] = f"skipped: {type(e).__name__}: {e}"
+                state["skipped"].append(f"{tag}: {type(e).__name__}: {e}")
+                continue
+            tuner.cache[key] = cfg
+            state["applied"][tag] = _cfg_fields(cfg)
+            state["tags"][tag] = "pinned"
+        state["seen"][f"#{id(tuner)}"] = len(tuner.cache)
+
+    if not getattr(Autotuner, "_fla_pinned", False):
+        orig = Autotuner.run
+
+        def run(self, *a, **kw):
+            out = orig(self, *a, **kw)
+            fn = _tuner_fn(self)
+            wanted = pins.get(fn.__name__) if fn is not None else None
+            if wanted and state["seen"].get(f"#{id(self)}") != len(self.cache):
+                force(self, wanted, fn.__name__)
+            return out
+
+        Autotuner.run = run
+        Autotuner._fla_pinned = True
+    return state
 
 
 def _read_json(path):
@@ -2444,6 +2846,55 @@ def _speedup_lines(cells):
     return lines
 
 
+# Fields only the cold sweep writes. The gate reads them before it drops the
+# warm-up sweeps, so a re-measured record that never ran as a cold sweep is not
+# missing evidence the verdict is built on.
+COLD_ONLY_FIELDS = frozenset(("compile_s", "compile_count"))
+
+
+def _apply_confirm(out_dir, sb, so):
+    """Swap the config-matched re-measurement in for the points it covers.
+
+    Returns (points used, notes, what the first verdict was blocked on). A point
+    is only replaced when the re-measurement answers the same question: the same
+    number of judged sweeps, records carrying at least the fields the sweeps they
+    replace carried, and a point both arms measured in every sweep.
+    """
+    path = os.path.join(out_dir, "confirm.json")
+    if not os.path.exists(path):
+        return [], [], None
+    try:
+        d = _read_json(path)
+    except (OSError, ValueError):
+        return [], ["confirm.json is not readable; the verdict stands as measured"], None
+    used, notes = [], list(d.get("notes") or [])
+    for e in d.get("points") or []:
+        pt = (int(e["H"]), int(e.get("HV", e["H"])), int(e["T"]))
+        b, o = e.get("base") or [], e.get("opt") or []
+        tag = pt_str(*pt)
+        if len(b) != len(sb) or len(o) != len(so):
+            notes.append(f"{tag}: the re-measurement holds {len(b)}/{len(o)} sweep(s) "
+                         f"against the {len(sb)}/{len(so)} judged here, so it is not used")
+            continue
+        if not all(pt in s for s in sb + so):
+            notes.append(f"{tag}: not measured in every judged sweep, so the "
+                         f"re-measurement is not used")
+            continue
+        need = set()
+        for s in sb + so:
+            need |= set(s[pt])
+        need -= COLD_ONLY_FIELDS
+        if any(not need <= set(r) for r in b + o):
+            notes.append(f"{tag}: a re-measured record is missing a field the judged "
+                         f"sweeps carry, so it is not used")
+            continue
+        for i in range(len(sb)):
+            sb[i][pt] = b[i]
+            so[i][pt] = o[i]
+        used.append(dict(H=pt[0], HV=pt[1], T=pt[2], pinned=e.get("pinned") or []))
+    return used, notes, d.get("before")
+
+
 def run_gate(args):
     """Judge PR regressions. 0 = pass, 2 = regression, 3 = infra/config."""
     sb, mb, rid_b = load_sweeps(args.out_dir, "grid_base")
@@ -2464,6 +2915,7 @@ def run_gate(args):
     sb, so = sb[drop:], so[drop:]
     rid_b, rid_o = rid_b[drop:], rid_o[drop:]
     n = min(len(sb), len(so))
+    confirm_used, confirm_notes, confirm_before = _apply_confirm(args.out_dir, sb, so)
     # Sweeps beyond what was asked for mean a re-measure round ran. The reader
     # has to see that: "used=4" of a 3-sweep plan is not the same campaign that
     # started, and an unstable point named after a re-measure is far worse news
@@ -2822,6 +3274,9 @@ def run_gate(args):
                    opt=dict(tag=mo0.get("tag"), commit=mo0.get("commit"),
                             fla_file=mo0.get("fla_file"), dirty=mo0.get("dirty"),
                             torch=mo0.get("torch"), device=mo0.get("device")))
+    if confirm_used or confirm_notes or confirm_before:
+        payload["confirm"] = dict(points=confirm_used, notes=confirm_notes,
+                                  before=confirm_before)
     _dump_json(os.path.join(args.out_dir, "gate.json"), payload)
 
     # Name the board in the headline: a PR carries one comment per board and the
@@ -2894,6 +3349,27 @@ def run_gate(args):
     if noise:
         lines += ["", f"## Noise ({len(noise)}) - breach inside the point's own sweep "
                   "scatter, reported but not blocking"] + [f"- {p}" for p in noise]
+    if confirm_used or confirm_notes or confirm_before:
+        lines += ["", "## Config-matched re-measurement", "",
+                  "A blocked point was measured again in fresh processes with both "
+                  "arms forced onto the configs the PR arm actually ran, then judged "
+                  "under the same tolerances. A point is replaced only when both arms "
+                  "ended up on the same configs, the pinned kernels are the same code "
+                  "with the same candidates in both arms, and the re-measurement "
+                  "answers the same question; anything else stays as measured."]
+        for u in confirm_used:
+            lines.append(f"- replaced {pt_str(u['H'], u['HV'], u['T'])} "
+                         f"(pinned: {', '.join(u['pinned']) or 'nothing'})")
+        for r in (confirm_before or {}).get("regressions") or []:
+            lines.append(f"- first pass blocked on kernel {r.get('kernel')} "
+                         f"{r.get('phase')} "
+                         f"{pt_str(r['H'], r.get('HV', r['H']), r['T'])} "
+                         f"+{r.get('delta_ms', 0.0):.3f} ms")
+        for c in (confirm_before or {}).get("failing") or []:
+            lines.append(f"- first pass blocked on {c.get('phase')} "
+                         f"{pt_str(c['H'], c.get('HV', c['H']), c['T'])} "
+                         f"{c.get('speedup', 0.0):.3f}x")
+        lines += [f"- {n_}" for n_ in confirm_notes]
     if regressions:
         lines += ["", f"## Regressions ({len(regressions)}) - opt slower than base",
                   "",
@@ -3060,6 +3536,9 @@ def build_parser():
     ap.add_argument("--gate-retry", type=int, default=1,
                     help="gate: extra sweeps to measure when the verdict is an "
                          "unreadable (unstable) point (0 = report it as it is)")
+    ap.add_argument("--no-gate-confirm", dest="gate_confirm", action="store_false",
+                    help="gate: do not re-measure a blocked point with both arms on "
+                         "matched autotune configs (default: re-measure it)")
     ap.add_argument("--pod-timeout", type=float, default=0.0,
                     help="minutes this campaign may spend, so a re-measure can "
                          "refuse to overrun it (0 = unknown, no guard)")
@@ -3132,6 +3611,9 @@ def build_parser():
     ap.add_argument("--repo", default="")
     ap.add_argument("--tag", default="")
     ap.add_argument("--out", default="")
+    ap.add_argument("--pin-json", default="",
+                    help="bench worker: force the recorded autotune winners onto "
+                         "this process' tuners (written by the gate's confirm pass)")
     return ap
 
 
