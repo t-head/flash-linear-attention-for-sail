@@ -110,9 +110,9 @@ every sweep of one job shares that job's draw. When a point is blocked, it is
 therefore measured again in fresh processes with both arms forced onto the
 configs the opt arm actually ran, and the verdict is re-judged on that evidence
 under the same tolerances (``--no-gate-confirm`` turns the pass off). The swap
-only happens when both arms ended up on identical configs and the kernels
-behind them are the same code with the same candidates in both arms, so a PR
-that narrowed a candidate list keeps its verdict.
+only happens when both arms ended up on identical configs and every autotuned
+kernel behind a blocked cell is the same code with the same candidates in both
+arms, so a PR that narrowed a candidate list keeps its verdict.
 
 ``--min-speedup`` adds a gain bar on top (the best kernel at kernel level, the
 judged phase at phase level), and ``--gate-gain-phase`` picks the phases that
@@ -283,6 +283,17 @@ def profile_rows(rec, phase):
 
 
 CP_KERNEL_PHASES = ("fwd", "bwd", "cp_fwd", "cp_bwd")
+
+# A gate phase names a container, a profile names launch phases: the kernels a
+# blocked cell sums are the ones the launch phases behind it timed.
+PHASE_LAUNCHES = {
+    "fwd": ("fwd",),
+    "bwd": ("bwd",),
+    "total": ("fwd", "bwd"),
+    "cp_fwd": ("cp_fwd",),
+    "cp_bwd": ("cp_bwd",),
+    "cp_total": ("cp_fwd", "cp_bwd"),
+}
 
 
 def cp_api():
@@ -1259,6 +1270,12 @@ def flagged_kernels(gate, pt):
             if (int(r["H"]), int(r.get("HV", r["H"])), int(r["T"])) == pt}
 
 
+def flagged_phases(gate, pt):
+    """Gate phases this point is blocked on; empty when only kernel cells block."""
+    return {r.get("phase") for r in (gate.get("failing") or [])
+            if (int(r["H"]), int(r.get("HV", r["H"])), int(r["T"])) == pt}
+
+
 def opt_pin_map(out_dir):
     """Every config the opt arm ran in the main sweeps, by kernel and autotune key."""
     pins = {}
@@ -1272,13 +1289,68 @@ def opt_pin_map(out_dir):
     return pins
 
 
-def _confirm_entry(out_dir, H, HV, T, sweeps, drop, labels):
+def _fla_symbols(rec):
+    """(phase, symbol) of every fla kernel a record's profiles timed."""
+    out = []
+    for phase in CP_KERNEL_PHASES:
+        for sym in profile_rows(rec, phase):
+            if is_fla_kernel(sym):
+                out.append((phase, sym))
+    return out
+
+
+def _fla_labels(rec):
+    """The judged (phase, label) rows of a record."""
+    return {(phase, short(sym)) for phase, sym in _fla_symbols(rec)}
+
+
+def _part_ok(v):
+    """One hash triple plus the helpers it pulls in, every part established."""
+    if not isinstance(v, dict):
+        return False
+    if any(not isinstance(v.get(k), str) or not v[k] for k in ("src", "file", "file_name")):
+        return False
+    deps = v.get("deps")
+    return isinstance(deps, dict) and all(_part_ok(d) for d in deps.values())
+
+
+def _identity_ok(v):
+    """Whether a recorded identity list established all of itself.
+
+    An identity that left any part unread is not an identity: it would let a
+    kernel whose code differs between the arms pass for the same code.
+    """
+    if not isinstance(v, list) or not v:
+        return False
+    for part in v:
+        if not _part_ok(part) or not isinstance(part.get("wrap"), dict):
+            return False
+        for w in part["wrap"].values():
+            # A constant a heuristic passes through is recorded as its repr.
+            if not isinstance(w, str) and not _part_ok(w):
+                return False
+        if not isinstance(part.get("candidates"), list):
+            return False
+    return True
+
+
+def _pinned_behind(symbols, names, what, s):
+    """(symbols, None) when every one of them is pinned, else (None, why)."""
+    unpinned = sorted(set(symbols) - set(names))
+    if unpinned:
+        return None, (f"sweep s{s}: {', '.join(unpinned)} run behind {what} and are not "
+                      f"among the pinned kernels, so their code was not compared")
+    return set(symbols), None
+
+
+def _confirm_entry(out_dir, H, HV, T, sweeps, drop, labels, phases=()):
     """One point's pinned re-measurement, or (None, why it cannot be used).
 
     The evidence is only usable when both arms ended up on exactly the same
-    configs for the kernels this point is judged on, those kernels are the same
-    code with the same candidates in both arms, and the kernel the point was
-    blocked on is one of them. Anything else and the re-measurement would be
+    configs for every kernel they launched, and when the kernels this point is
+    judged on are the same code with the same candidates in both arms: every
+    autotuned symbol behind a blocked kernel label, and every autotuned symbol a
+    blocked phase cell timed. Anything else and the re-measurement would be
     comparing two different things, which is the mistake the pass exists to
     remove. A PR that narrowed a candidate list therefore keeps its verdict: the
     draw is part of what it changed.
@@ -1310,31 +1382,71 @@ def _confirm_entry(out_dir, H, HV, T, sweeps, drop, labels):
             return None, (f"sweep s{s}: the arms did not end up on the same configs "
                           f"(base {len(applied_b)}, opt {len(applied_o)})")
         names = sorted({tag.split("|", 1)[0] for tag in applied_b})
-        # A blocked kernel has to be one of the pinned ones, and only the kernels
-        # this point is actually judged on have to be the same code in both arms:
-        # a phase cell is the sum of every kernel, so for that one it is all of
-        # them, while a kernel cell is that kernel's own time.
-        mine = [n for n in names if short(n) in labels] if labels else names
-        if labels and {short(n) for n in mine} != labels:
-            return None, (f"sweep s{s}: the blocked kernel(s) {sorted(labels)} are not "
-                          f"among the pinned ones {sorted(names)}")
+        # Every key either arm launched has to sit on its pin, not only the ones
+        # behind the blocked label: a kernel left on its own draw still puts its
+        # own time into the phase and total cells of the same record.
         for arm, m in (("base", mb), ("opt", mo)):
             loose = sorted(t for t, v in (m["pins"].get("tags") or {}).items()
-                           if v != "pinned" and t.split("|", 1)[0] in mine)
+                           if v != "pinned")
             if loose:
                 return None, (f"sweep s{s}: {arm} ran {', '.join(loose)} on its own "
                               f"draw, so the arms were not on matched configs")
-        for name in mine:
+        # A label can be the sum of several symbols, so a pinned label says
+        # nothing about a symbol behind it that no pin covers; and a kernel the
+        # PR did change is not what a re-measurement may call a draw. A blocked
+        # phase cell sums every kernel it launched, so the same holds for each of
+        # them: a cell is only withdrawn on code both arms share. Only autotuned
+        # kernels are compared -- a kernel with no autotuner has no draw, so its
+        # time is the same in both passes and pinning cannot hide anything in it.
+        for arm, m in (("base", mb), ("opt", mo)):
+            if not m.get("kernels"):
+                return None, (f"sweep s{s}: no usable code identity was recorded for any "
+                              f"kernel in the {arm} arm, so the two arms cannot be shown "
+                              f"to run the same kernel")
+        known = set(mb["kernels"]) | set(mo["kernels"])
+        mine = set(names)
+        if labels or phases:
+            mine = set()
+            if labels:
+                if not labels <= {short(n) for n in names}:
+                    return None, (f"sweep s{s}: the blocked kernel(s) {sorted(labels)} are not "
+                                  f"among the pinned ones {sorted(names)}")
+                behind = {sym for arm in ("base", "opt")
+                          for _, sym in _fla_symbols(rows[arm][s][1])
+                          if short(sym) in labels and sym in known}
+                if not behind:
+                    return None, (f"sweep s{s}: neither arm timed an autotuned kernel behind "
+                                  f"the blocked {sorted(labels)}, so there is no draw to compare")
+                part, why = _pinned_behind(behind, names, "a blocked label", s)
+                if part is None:
+                    return None, why
+                mine |= part
+            for ph in sorted(phases):
+                launches = PHASE_LAUNCHES.get(ph)
+                if launches is None:
+                    return None, (f"sweep s{s}: the blocked phase {ph} names no kernels "
+                                  f"this pass knows how to compare")
+                contrib = {sym for arm in ("base", "opt")
+                           for p, sym in _fla_symbols(rows[arm][s][1])
+                           if p in launches and sym in known}
+                if not contrib:
+                    return None, (f"sweep s{s}: neither arm timed an autotuned kernel in the "
+                                  f"blocked phase {ph}, so its draw cannot be compared")
+                part, why = _pinned_behind(contrib, names, f"the blocked phase {ph}", s)
+                if part is None:
+                    return None, why
+                mine |= part
+        for name in sorted(mine):
             kb = (mb.get("kernels") or {}).get(name)
             ko = (mo.get("kernels") or {}).get(name)
-            if kb is None or ko is None or None in kb or None in ko:
+            if not _identity_ok(kb) or not _identity_ok(ko):
                 return None, (f"sweep s{s}: no usable code identity was recorded for "
-                              f"{name} in the {'base' if kb is None or None in kb else 'opt'} "
+                              f"{name} in the {'base' if not _identity_ok(kb) else 'opt'} "
                               f"arm, so the two arms cannot be shown to run the same kernel")
             if kb != ko:
                 return None, (f"sweep s{s}: {name} is not the same code in both arms "
-                              f"(source, file or candidate list differs), so a "
-                              f"different draw cannot be blamed on the board")
+                              f"(source, file, helpers, hooks or candidate list differs), "
+                              f"so a different draw cannot be blamed on the board")
     kept = {arm: [r for _, r in rows[arm][drop:]] for arm in rows}
     if min(len(kept["base"]), len(kept["opt"])) < 2:
         return None, "fewer than 2 usable sweeps after the warm-up drop"
@@ -1365,27 +1477,39 @@ def confirm_flagged(args, arms, shapes, log, round_s, t_all, cold_s=0.0):
     pins = opt_pin_map(args.out_dir)
     before = dict(regressions=(gate.get("kernel_gain") or {}).get("regressions") or [],
                   failing=gate.get("failing") or [])
+
+    def finish(payload):
+        # Every outcome is written, not only the accepted ones: a refusal that
+        # never reaches the report cannot be told apart from a pass that never ran.
+        _dump_json(os.path.join(args.out_dir, "confirm.json"), payload)
+        return payload
+
     if not pins:
         log("confirm: the opt arm recorded no autotune winners, nothing to pin")
-        return dict(points=[], notes=["no autotune winners were recorded, so no "
-                                      "config-matched re-measurement was possible"],
-                    before=before)
+        return finish(dict(points=[], notes=["no autotune winners were recorded, so no "
+                                             "config-matched re-measurement was possible"],
+                           before=before))
     if args.sweeps <= 0:
         log("confirm: legacy per-shape sweeps carry no paired rounds to re-measure")
-        return dict(points=[], notes=["the campaign measured one shape per file, so a "
-                                      "point has no paired sweeps to re-measure"],
-                    before=before)
-    budget = pod_budget_left(args.pod_timeout, args.pod_start, t_all, time.time())
+        return finish(dict(points=[], notes=["the campaign measured one shape per file, so a "
+                                             "point has no paired sweeps to re-measure"],
+                           before=before))
     # The first sweep of each arm here pays for its own autotune, so the pass
     # costs a cold round plus the warm ones, scaled down to the points it covers.
-    need = (cold_s + round_s * max(0, args.sweeps - 1)) * len(pts) / max(1, len(shapes))
+    # A worker for one point still boots its own interpreter, CUDA context and
+    # cache, which a share of a full-grid round does not contain.
+    per_pt = ((cold_s + round_s * max(0, args.sweeps - 1)) / max(1, len(shapes))
+              + CONFIRM_WORKER_STARTUP_S * 2 * args.sweeps)
+    need = per_pt * len(pts)
+    budget = pod_budget_left(args.pod_timeout, args.pod_start, t_all, time.time())
     if budget is not None and (round_s > 0 or cold_s > 0) and budget < need + PUBLISH_MARGIN_S:
         log(f"confirm: {len(pts)} blocked point(s), {budget / 60:.0f} min of budget left "
             f"and the pass needs about {need / 60:.0f} min; verdict stands as measured")
-        return dict(points=[], notes=[f"{len(pts)} blocked point(s) were not re-measured: "
-                                      f"the pod had {budget / 60:.0f} min left and the pass "
-                                      f"needs about {need / 60:.0f} min"],
-                    before=before)
+        return finish(dict(points=[], notes=[f"{len(pts)} blocked point(s) were not "
+                                             f"re-measured: the pod had {budget / 60:.0f} "
+                                             f"min left and the pass needs about "
+                                             f"{need / 60:.0f} min"],
+                           before=before))
     pin_path = os.path.join(args.out_dir, "confirm_pins.json")
     _dump_json(pin_path, pins)
     drop = min(max(args.drop_sweeps, 0), max(0, args.sweeps - 2))
@@ -1394,6 +1518,15 @@ def confirm_flagged(args, arms, shapes, log, round_s, t_all, cold_s=0.0):
     points, notes = [], []
     try:
         for (H, HV, T) in pts:
+            # Earlier points cost more than the estimate said, so the budget is
+            # read again per point rather than once for the whole pass.
+            budget = pod_budget_left(args.pod_timeout, args.pod_start, t_all, time.time())
+            if (budget is not None and (round_s > 0 or cold_s > 0)
+                    and budget < per_pt + PUBLISH_MARGIN_S):
+                notes.append(f"{pt_str(H, HV, T)}: not re-measured, the pod had "
+                             f"{budget / 60:.0f} min left and one point needs about "
+                             f"{per_pt / 60:.0f} min")
+                continue
             spec = shapes_to_spec([(H, HV)])
             ok = True
             for s in range(args.sweeps):
@@ -1413,7 +1546,8 @@ def confirm_flagged(args, arms, shapes, log, round_s, t_all, cold_s=0.0):
                              f"verdict stands as measured")
                 continue
             entry, why = _confirm_entry(args.out_dir, H, HV, T, args.sweeps, drop,
-                                        flagged_kernels(gate, (H, HV, T)))
+                                        flagged_kernels(gate, (H, HV, T)),
+                                        flagged_phases(gate, (H, HV, T)))
             if entry is None:
                 notes.append(f"{pt_str(H, HV, T)}: {why}")
                 continue
@@ -1421,8 +1555,7 @@ def confirm_flagged(args, arms, shapes, log, round_s, t_all, cold_s=0.0):
     finally:
         for cache in caches.values():
             cleanup_cache(args, cache)
-    payload = dict(points=points, notes=notes, before=before)
-    _dump_json(os.path.join(args.out_dir, "confirm.json"), payload)
+    payload = finish(dict(points=points, notes=notes, before=before))
     log(f"confirm: {len(points)} point(s) re-measured with matched configs, "
         f"{len(notes)} left as measured")
     return payload
@@ -1518,7 +1651,10 @@ def cmd_all(args):
     rc = run_aggregate(args)
     if args.gate and getattr(args, "gate_confirm", True) and rc == 2:
         confirm = confirm_flagged(args, arms, shapes, log, round_s, t_all, cold_s)
-        if confirm and confirm.get("points"):
+        # Re-aggregate whenever the pass ran, not only when it accepted points:
+        # a refusal that never reaches gate.json is indistinguishable from a
+        # pass that never happened.
+        if confirm is not None:
             rc = run_aggregate(args)
     # An unstable point is one the board could not resolve inside its own sweep
     # scatter, so what it needs is another sweep rather than a red check the
@@ -1710,6 +1846,7 @@ def _cfg_fields(cfg):
                 num_warps=cfg.num_warps, num_stages=cfg.num_stages,
                 num_ctas=getattr(cfg, "num_ctas", 1),
                 maxnreg=getattr(cfg, "maxnreg", None),
+                ir_override=_plain(getattr(cfg, "ir_override", None)),
                 hooks=bool(getattr(cfg, "pre_hook", None) or getattr(cfg, "post_hook", None)))
 
 
@@ -1732,47 +1869,172 @@ def _candidates(tuner):
     return sorted(rows, key=repr)
 
 
+def _py_fn(obj):
+    """The Python function behind a tuner, through JIT and heuristics wrappers.
+
+    What a kernel compiles is the text of a Python function; the JITFunction
+    that carries its name is a wrapper whose own source cannot be read.
+    """
+    import inspect
+    for _ in range(4):
+        if inspect.isfunction(obj):
+            return obj
+        obj = getattr(obj, "fn", None)
+        if obj is None:
+            return None
+    return None
+
+
+def _src_id(py):
+    """Source and file hashes of a Python function, or None when unreadable."""
+    import hashlib
+    import inspect
+    try:
+        src = inspect.getsource(py)
+        path = inspect.getsourcefile(py)
+    except (OSError, TypeError):
+        return None
+    if not src or not path or not os.path.exists(path):
+        return None
+    with open(path, "rb") as fh:
+        return dict(src=hashlib.sha256(src.encode()).hexdigest(),
+                    file=hashlib.sha256(fh.read()).hexdigest(),
+                    file_name=os.path.basename(path))
+
+
+def _fla_callee(py, name):
+    """The fla function a name in a kernel body resolves to, when it is one."""
+    val = (getattr(py, "__globals__", None) or {}).get(name)
+    if val is None:
+        return None
+    callee = _py_fn(val)
+    if callee is None:
+        return None
+    mod = getattr(callee, "__module__", "") or ""
+    return callee if mod == "fla" or mod.startswith("fla.") else None
+
+
+def _names(src):
+    """Every name a source text binds, parsed or not."""
+    import ast
+    import io
+    import tokenize
+    try:
+        return [n.id for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Name)]
+    except (SyntaxError, ValueError):
+        # The source of a lambda inside a dict literal is a fragment rather than
+        # a module, and the names in it still have to count.
+        return [t.string for t in tokenize.generate_tokens(io.StringIO(src).readline)
+                if t.type == tokenize.NAME]
+
+
+def _device_deps(py, seen, depth=0):
+    """Identities of the fla helpers a kernel's body names, transitively.
+
+    A device helper lives in another file, so a PR can change what a kernel
+    compiles without touching the kernel's own text. Everything the body names
+    that resolves to a function defined in fla is followed, and None comes back
+    as soon as one of them cannot be read: an identity that cannot be
+    established is not an identity.
+    """
+    import inspect
+    import textwrap
+    if depth > 5:
+        return None
+    try:
+        names = _names(textwrap.dedent(inspect.getsource(py)))
+    except (OSError, TypeError):
+        return None
+    out = {}
+    for name in names:
+        val = (getattr(py, "__globals__", None) or {}).get(name)
+        if val is None or id(val) in seen:
+            continue
+        callee = _fla_callee(py, name)
+        if callee is None or id(callee) in seen:
+            continue
+        seen.update((id(val), id(callee)))
+        sid = _src_id(callee)
+        sub = _device_deps(callee, seen, depth + 1) if sid else None
+        if sid is None or sub is None:
+            return None
+        out[name] = dict(sid, deps=sub)
+    return out
+
+
+def _prune_ids(obj, depth=0):
+    """Identities of the hooks and heuristics wrapped around a kernel.
+
+    A heuristic decides the constexprs a kernel is compiled with and a prune
+    hook decides which candidates it may draw from, so either changes what the
+    kernel runs without touching its own text -- and either can be imported
+    from another file, which the kernel's own file hash does not cover.
+    """
+    if depth > 4:
+        return None
+    out = {}
+    for attr in ("prune_configs_by", "early_config_prune", "values"):
+        v = getattr(obj, attr, None)
+        if v is None:
+            continue
+        items = v.items() if isinstance(v, dict) else [(attr, v)]
+        for label, fn in items:
+            if not callable(fn):
+                out[f"{attr}.{label}"] = repr(fn)
+                continue
+            py = _py_fn(fn)
+            sid = _src_id(py) if py is not None else None
+            sub = _device_deps(py, {id(py)}) if sid else None
+            if sid is None or sub is None:
+                return None
+            out[f"{attr}.{label}"] = dict(sid, deps=sub)
+    nxt = getattr(obj, "fn", None)
+    if nxt is not None and nxt is not obj:
+        sub = _prune_ids(nxt, depth + 1)
+        if sub is None:
+            return None
+        out.update({f"fn.{k}": v for k, v in sub.items()})
+    return out
+
+
 def _kernel_identity(tuner):
     """What has to match before two arms' runs of one kernel count as the same code.
 
-    The kernel's own source, the file it lives in, and the candidate list it was
-    allowed to choose from. The file is in here because a device helper the kernel
-    calls can change without the kernel's own text changing, and a candidate list
-    that differs means the draw itself is part of the change. None when the kernel
-    cannot be named, which no comparison may read as "the same in both arms".
+    The kernel's own source and file, the fla helpers its body calls, the hooks
+    and heuristics wrapped around it, and its candidate list. Everything a PR
+    can change about what this kernel compiles or chooses from belongs in here,
+    because a comparison that misses one of them reads a code difference as a
+    draw. None whenever any part cannot be read, which no comparison may read as
+    "the same in both arms".
     """
-    import hashlib
-    import inspect
     fn = _tuner_fn(tuner)
-    if fn is None:
+    py = _py_fn(fn) if fn is not None else None
+    if py is None:
         return None
-    try:
-        src = inspect.getsource(fn)
-    except (OSError, TypeError):
-        src = ""
-    try:
-        path = inspect.getsourcefile(fn) or ""
-    except TypeError:
-        path = ""
-    blob = None
-    if path and os.path.exists(path):
-        with open(path, "rb") as fh:
-            blob = hashlib.sha256(fh.read()).hexdigest()
-    return dict(src=hashlib.sha256(src.encode()).hexdigest() if src else None,
-                file=blob, file_name=os.path.basename(path) if path else None,
-                candidates=_candidates(tuner))
+    own = _src_id(py)
+    if own is None:
+        return None
+    deps = _device_deps(py, {id(py)})
+    wrap = _prune_ids(tuner)
+    if deps is None or wrap is None:
+        return None
+    return dict(own, deps=deps, wrap=wrap, candidates=_candidates(tuner))
+
+
+PIN_FIELDS = ("kwargs", "num_warps", "num_stages", "num_ctas", "maxnreg", "ir_override")
 
 
 def _pinned_config(tuner, want, triton):
     """The tuner's own candidate when it has the wanted one, else a rebuilt Config."""
     for cfg in tuner.configs:
         f = _cfg_fields(cfg)
-        if all(f[k] == want[k] for k in ("kwargs", "num_warps", "num_stages",
-                                         "num_ctas", "maxnreg")):
+        if all(f.get(k) == want.get(k) for k in PIN_FIELDS):
             return cfg
+    # ir_override only exists on newer triton, so it is passed when it is set.
+    extra = dict(ir_override=want["ir_override"]) if want.get("ir_override") is not None else {}
     return triton.Config(kwargs=dict(want["kwargs"]), num_warps=want["num_warps"],
                          num_stages=want["num_stages"], num_ctas=want["num_ctas"],
-                         maxnreg=want["maxnreg"])
+                         maxnreg=want["maxnreg"], **extra)
 
 
 def install_pins(path):
@@ -1788,42 +2050,61 @@ def install_pins(path):
     draw and is reported as unpinned so a half-matched run cannot pass for a
     matched one.
 
-    The wrapper sits on the Autotuner class rather than on the tuners that are
+    Pins are installed on the Autotuner class rather than on the tuners that are
     imported by now: the backends a blocked point is usually blocked on are
     imported on first use, inside the measurement, so a per-instance wrap would
     miss exactly those.
+
+    Every launch is checked rather than only the one that first filled the cache:
+    a tuner that reloads a config of its own between launches would otherwise run
+    its own pick while the record still claims a matched one.
     """
     import triton
     from triton.runtime.autotuner import Autotuner
     pins = _read_json(path)
     state = dict(applied={}, skipped=[], seen={}, tags={})
+    held = {}
+
+    def note(msg):
+        # Every launch runs through here, so a report line is written once
+        # rather than once per launch.
+        if msg not in state["skipped"]:
+            state["skipped"].append(msg)
 
     def force(tuner, wanted, name):
         for key in list(tuner.cache):
             tag = f"{name}|{repr(key)}"
-            # Two tuners can wrap functions of the same name, so what was already
-            # decided is remembered per tuner rather than per tag.
-            if state["seen"].get(f"{id(tuner)}|{tag}"):
-                continue
-            state["seen"][f"{id(tuner)}|{tag}"] = True
             want = wanted.get(repr(key))
             if want is None:
                 state["tags"][tag] = "unpinned"
                 continue
+            violated = False
+            # Two tuners can wrap functions of the same name, so what was already
+            # decided is remembered per tuner rather than per tag.
+            ident = f"{id(tuner)}|{tag}"
+            if state["seen"].get(ident):
+                cur = tuner.cache[key]
+                if cur is held.get(ident) or all(_cfg_fields(cur).get(k) == want.get(k)
+                                                 for k in PIN_FIELDS):
+                    continue
+                violated = True
+                note(f"{tag}: the tuner's cache no longer holds the pinned config")
+            state["seen"][ident] = True
             if want.get("hooks"):
                 state["tags"][tag] = "skipped: the recorded config carries a hook"
-                state["skipped"].append(f"{tag}: the recorded config carries a hook")
+                note(f"{tag}: the recorded config carries a hook")
                 continue
             try:
                 cfg = _pinned_config(tuner, want, triton)
             except Exception as e:  # noqa: BLE001 - an unusable pin is a report line
                 state["tags"][tag] = f"skipped: {type(e).__name__}: {e}"
-                state["skipped"].append(f"{tag}: {type(e).__name__}: {e}")
+                note(f"{tag}: {type(e).__name__}: {e}")
                 continue
             tuner.cache[key] = cfg
+            held[ident] = cfg
             state["applied"][tag] = _cfg_fields(cfg)
-            state["tags"][tag] = "pinned"
-        state["seen"][f"#{id(tuner)}"] = len(tuner.cache)
+            state["tags"][tag] = ("violated: the tuner's cache no longer held the pinned "
+                                  "config" if violated else "pinned")
 
     if not getattr(Autotuner, "_fla_pinned", False):
         orig = Autotuner.run
@@ -1832,7 +2113,7 @@ def install_pins(path):
             out = orig(self, *a, **kw)
             fn = _tuner_fn(self)
             wanted = pins.get(fn.__name__) if fn is not None else None
-            if wanted and state["seen"].get(f"#{id(self)}") != len(self.cache):
+            if wanted:
                 force(self, wanted, fn.__name__)
             return out
 
@@ -2717,6 +2998,10 @@ def _meta_ident(m):
 # honest red, so a re-measure leaves this much of the budget for the report.
 PUBLISH_MARGIN_S = 600
 
+# What one confirm worker pays before its first kernel: interpreter, CUDA
+# context, the fla import and its own Triton cache.
+CONFIRM_WORKER_STARTUP_S = 120
+
 
 def pod_budget_left(pod_timeout_min, pod_start, t_process, now):
     """Seconds of pod budget left, or None when the campaign does not know it.
@@ -2858,7 +3143,8 @@ def _apply_confirm(out_dir, sb, so):
     Returns (points used, notes, what the first verdict was blocked on). A point
     is only replaced when the re-measurement answers the same question: the same
     number of judged sweeps, records carrying at least the fields the sweeps they
-    replace carried, and a point both arms measured in every sweep.
+    replace carried, records timing every kernel those sweeps timed, and a point
+    both arms measured in every sweep.
     """
     path = os.path.join(out_dir, "confirm.json")
     if not os.path.exists(path):
@@ -2888,6 +3174,16 @@ def _apply_confirm(out_dir, sb, so):
             notes.append(f"{tag}: a re-measured record is missing a field the judged "
                          f"sweeps carry, so it is not used")
             continue
+        # A record that carries the right fields can still have timed nothing:
+        # an empty profile would drop the blocked kernel's row altogether and
+        # leave the verdict to judge a smaller set of kernels than it blocked on.
+        labels = set()
+        for s in sb + so:
+            labels |= _fla_labels(s[pt])
+        if any(not labels <= _fla_labels(r) for r in b + o):
+            notes.append(f"{tag}: a re-measured record does not time every kernel the "
+                         f"judged sweeps timed, so it is not used")
+            continue
         for i in range(len(sb)):
             sb[i][pt] = b[i]
             so[i][pt] = o[i]
@@ -2915,7 +3211,12 @@ def run_gate(args):
     sb, so = sb[drop:], so[drop:]
     rid_b, rid_o = rid_b[drop:], rid_o[drop:]
     n = min(len(sb), len(so))
-    confirm_used, confirm_notes, confirm_before = _apply_confirm(args.out_dir, sb, so)
+    if getattr(args, "gate_confirm", True):
+        confirm_used, confirm_notes, confirm_before = _apply_confirm(args.out_dir, sb, so)
+    else:
+        # --no-gate-confirm has to mean the measured verdict, including when an
+        # earlier run left a re-measurement behind in this directory.
+        confirm_used, confirm_notes, confirm_before = [], [], None
     # Sweeps beyond what was asked for mean a re-measure round ran. The reader
     # has to see that: "used=4" of a 3-sweep plan is not the same campaign that
     # started, and an unstable point named after a re-measure is far worse news
@@ -3354,9 +3655,10 @@ def run_gate(args):
                   "A blocked point was measured again in fresh processes with both "
                   "arms forced onto the configs the PR arm actually ran, then judged "
                   "under the same tolerances. A point is replaced only when both arms "
-                  "ended up on the same configs, the pinned kernels are the same code "
-                  "with the same candidates in both arms, and the re-measurement "
-                  "answers the same question; anything else stays as measured."]
+                  "ended up on the same configs, every kernel behind a blocked cell is "
+                  "the same code with the same candidates in both arms, and the "
+                  "re-measurement answers the same question; anything else stays as "
+                  "measured."]
         for u in confirm_used:
             lines.append(f"- replaced {pt_str(u['H'], u['HV'], u['T'])} "
                          f"(pinned: {', '.join(u['pinned']) or 'nothing'})")

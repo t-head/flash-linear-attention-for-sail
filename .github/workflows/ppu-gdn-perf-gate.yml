@@ -754,8 +754,12 @@ jobs:
             echo "[ci] gate exit=$rc (0 pass / 2 regression / 3 infra)"
 
             # Publish before exiting: the pod is reclaimed right after this step.
+            # The confirm evidence travels with the verdict: a point whose
+            # evidence was swapped has to be auditable from the artifacts alone,
+            # including the pins both arms ran and the records that were refused.
             for f in "$OUT/gate.json" "$OUT/gate.md" "$OUT/tables.md" \
-                     "$OUT/campaign.log" "$OUT"/grid_*.json; do
+                     "$OUT/campaign.log" "$OUT"/grid_*.json \
+                     "$OUT"/confirm*.json; do
               [ -f "$f" ] && cp -f "$f" "$NAS_OUT/"
             done
             echo "[ci] published to $NAS_OUT:"

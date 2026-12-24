@@ -147,6 +147,28 @@ def test_confirm_for_a_point_no_sweep_measured_is_not_used(tmp_path):
     assert "not measured in every judged sweep" in notes[0]
 
 
+def test_confirm_record_that_times_fewer_kernels_is_not_used(tmp_path):
+    # The fields are all there; the timings behind them are not. An empty
+    # profile would drop the blocked kernel's row and leave the verdict judging
+    # a smaller set of kernels than it blocked on.
+    _write_grids(tmp_path, 1.5)
+    _write_confirm(tmp_path, 1.0, 1.0)
+    payload = json.loads((tmp_path / "confirm.json").read_text())
+    for row in payload["points"][0]["opt"]:
+        row["profile"]["bwd"] = {}
+    (tmp_path / "confirm.json").write_text(json.dumps(payload))
+    assert gate.run_gate(_args(tmp_path)) == 2
+    notes = json.loads((tmp_path / "gate.json").read_text())["confirm"]["notes"]
+    assert "does not time every kernel" in notes[0]
+
+
+def test_no_gate_confirm_keeps_the_measured_verdict(tmp_path):
+    _write_grids(tmp_path, 1.5)
+    _write_confirm(tmp_path, 1.0, 1.0)
+    assert gate.run_gate(_args(tmp_path, "--no-gate-confirm")) == 2
+    assert "confirm" not in json.loads((tmp_path / "gate.json").read_text())
+
+
 # ------------------------------------------------------------ the evidence side
 
 
@@ -158,8 +180,9 @@ def _worker(path, arm, sweep, rec, applied=None, tags=None, kernels=None):
         json.dumps(dict(meta=meta, results=[rec])))
 
 
-def _identity(src="abc"):
-    return [dict(src=src, file="f", file_name="chunk.py", candidates=[])]
+def _identity(src="abc", deps=None, wrap=None):
+    part = dict(src=src, file="f", file_name="chunk.py", deps=deps or {})
+    return [dict(part, wrap=wrap or {}, candidates=[])]
 
 
 def _applied(cfg=None):
@@ -231,6 +254,154 @@ def test_blocked_kernel_that_was_not_pinned_is_refused(tmp_path):
     assert entry is None and "not among the pinned ones" in why
 
 
+def test_a_key_outside_the_blocked_label_left_on_its_own_draw_is_refused(tmp_path):
+    # The phase and total cells of the same record sum every kernel, so a kernel
+    # nobody blocked on still has to sit on its pin.
+    tags = _tags()
+    tags[f"{FWD_K}|('j',)"] = "unpinned"
+    entry, why = _entry(tmp_path, applied=_applied(), tags=tags,
+                        kernels={BWD_K: _identity()})
+    assert entry is None and "on its own draw" in why
+
+
+def test_a_symbol_behind_the_blocked_label_that_was_not_pinned_is_refused(tmp_path):
+    # A label can be the sum of several symbols, so a pinned label says nothing
+    # about a symbol behind it that no pin covers.
+    dqkwg = "chunk_bwd_kernel_dqkwg"
+    applied = {f"{dqkwg}|('k',)": _applied()[f"{BWD_K}|('k',)"]}
+    row = _row(1.0)
+    row["profile"]["bwd"][dqkwg] = {"ms": 0.4, "count": 1}
+    row["profile"]["bwd"]["chunk_bwd_kernel_dw"] = {"ms": 0.2, "count": 1}
+    for arm in ("base", "opt"):
+        _worker(tmp_path, arm, 0, row, applied=applied, tags={f"{dqkwg}|('k',)": "pinned"},
+                kernels={dqkwg: _identity(), "chunk_bwd_kernel_dw": _identity()})
+    entry, why = gate._confirm_entry(tmp_path, PT[0], PT[1], PT[2], 1, 0, {"bwd_dqkwg"})
+    assert entry is None and "chunk_bwd_kernel_dw" in why
+
+
+def test_an_identity_that_left_a_part_unread_is_refused(tmp_path):
+    part = dict(src="abc", file="f", file_name="chunk.py", deps=None)
+    entry, why = _entry(tmp_path, applied=_applied(), tags=_tags(),
+                        kernels={BWD_K: [dict(part, wrap={}, candidates=[])]})
+    assert entry is None and "no usable code identity was recorded" in why
+
+
+def test_a_blocked_label_nothing_was_timed_behind_is_refused(tmp_path):
+    row = _row(1.0)
+    row["profile"]["bwd"] = {}
+    for arm in ("base", "opt"):
+        _worker(tmp_path, arm, 0, row, applied=_applied(), tags=_tags(),
+                kernels={BWD_K: _identity()})
+    entry, why = gate._confirm_entry(tmp_path, PT[0], PT[1], PT[2], 1, 0, {BWD_SHORT})
+    assert entry is None and "neither arm timed" in why
+
+
+def test_a_point_with_no_named_cell_compares_every_pinned_kernel(tmp_path):
+    # Nothing says which cell blocked, so the pass falls back to comparing every
+    # kernel it pinned rather than to comparing nothing.
+    for arm, src in (("base", "base"), ("opt", "opt")):
+        _worker(tmp_path, arm, 0, _row(1.0), applied=_applied(), tags=_tags(),
+                kernels={BWD_K: _identity(src)})
+    entry, why = gate._confirm_entry(tmp_path, PT[0], PT[1], PT[2], 1, 0, set())
+    assert entry is None and "not the same code in both arms" in why
+
+
+def test_a_kernel_the_pr_changed_outside_the_blocked_label_is_not_refused(tmp_path):
+    # The blocked cell is one kernel's own time; what another kernel compiles is
+    # not part of the question that cell asks.
+    applied = _applied()
+    applied[f"{FWD_K}|('j',)"] = _applied()[f"{BWD_K}|('k',)"]
+    tags = {f"{BWD_K}|('k',)": "pinned", f"{FWD_K}|('j',)": "pinned"}
+    for sweep in range(2):
+        for arm, src in (("base", "base"), ("opt", "opt")):
+            _worker(tmp_path, arm, sweep, _row(1.0), applied=applied, tags=tags,
+                    kernels={BWD_K: _identity("same"), FWD_K: _identity(src)})
+    entry, why = gate._confirm_entry(tmp_path, PT[0], PT[1], PT[2], 2, 0, {BWD_SHORT})
+    assert why is None and entry is not None
+
+
+def test_a_blocked_phase_compares_every_kernel_it_timed(tmp_path):
+    # A phase cell sums every kernel it launched, so a kernel the PR changed is
+    # part of what the cell measures even though nothing named it.
+    for arm, src in (("base", "base"), ("opt", "opt")):
+        _worker(tmp_path, arm, 0, _row(1.0), applied=_applied(), tags=_tags(),
+                kernels={BWD_K: _identity(src)})
+    entry, why = gate._confirm_entry(tmp_path, PT[0], PT[1], PT[2], 1, 0, set(), {"bwd"})
+    assert entry is None and "not the same code in both arms" in why
+
+
+def test_a_kernel_the_pr_changed_in_another_phase_is_not_refused(tmp_path):
+    # The blocked cell is the bwd phase; what the fwd phase compiles is not part
+    # of the question that cell asks.
+    applied = _applied()
+    applied[f"{FWD_K}|('j',)"] = _applied()[f"{BWD_K}|('k',)"]
+    tags = {f"{BWD_K}|('k',)": "pinned", f"{FWD_K}|('j',)": "pinned"}
+    for sweep in range(2):
+        for arm, src in (("base", "base"), ("opt", "opt")):
+            _worker(tmp_path, arm, sweep, _row(1.0), applied=applied, tags=tags,
+                    kernels={BWD_K: _identity("same"), FWD_K: _identity(src)})
+    entry, why = gate._confirm_entry(tmp_path, PT[0], PT[1], PT[2], 2, 0, set(), {"bwd"})
+    assert why is None and entry is not None
+
+
+def test_a_total_cell_compares_both_launch_phases(tmp_path):
+    applied = _applied()
+    applied[f"{FWD_K}|('j',)"] = _applied()[f"{BWD_K}|('k',)"]
+    tags = {f"{BWD_K}|('k',)": "pinned", f"{FWD_K}|('j',)": "pinned"}
+    for arm, src in (("base", "base"), ("opt", "opt")):
+        _worker(tmp_path, arm, 0, _row(1.0), applied=applied, tags=tags,
+                kernels={BWD_K: _identity("same"), FWD_K: _identity(src)})
+    entry, why = gate._confirm_entry(tmp_path, PT[0], PT[1], PT[2], 1, 0, set(), {"total"})
+    assert entry is None and "not the same code in both arms" in why
+
+
+def test_a_kernel_in_a_blocked_phase_that_was_not_pinned_is_refused(tmp_path):
+    row = _row(1.0)
+    row["profile"]["bwd"]["chunk_bwd_kernel_dw"] = {"ms": 0.2, "count": 1}
+    for arm in ("base", "opt"):
+        _worker(tmp_path, arm, 0, row, applied=_applied(), tags=_tags(),
+                kernels={BWD_K: _identity(), "chunk_bwd_kernel_dw": _identity()})
+    entry, why = gate._confirm_entry(tmp_path, PT[0], PT[1], PT[2], 1, 0, set(), {"bwd"})
+    assert entry is None and "chunk_bwd_kernel_dw" in why
+
+
+def test_a_kernel_without_an_autotuner_behind_a_blocked_cell_is_not_compared(tmp_path):
+    # No autotuner means no draw: its time is the same in both passes, so a
+    # matched-config re-measurement has nothing to account for in it.
+    row = _row(1.0)
+    row["profile"]["bwd"]["chunk_bwd_kernel_dw"] = {"ms": 0.2, "count": 1}
+    for sweep in range(2):
+        for arm in ("base", "opt"):
+            _worker(tmp_path, arm, sweep, row, applied=_applied(), tags=_tags(),
+                    kernels={BWD_K: _identity()})
+    entry, why = gate._confirm_entry(tmp_path, PT[0], PT[1], PT[2], 2, 0, set(), {"bwd"})
+    assert why is None and entry is not None
+
+
+def test_a_blocked_phase_nothing_was_timed_in_is_refused(tmp_path):
+    for arm in ("base", "opt"):
+        _worker(tmp_path, arm, 0, _row(1.0), applied=_applied(), tags=_tags(),
+                kernels={BWD_K: _identity()})
+    entry, why = gate._confirm_entry(tmp_path, PT[0], PT[1], PT[2], 1, 0, set(), {"cp_bwd"})
+    assert entry is None and "neither arm timed an autotuned kernel in the blocked " \
+                             "phase cp_bwd" in why
+
+
+def test_a_blocked_phase_with_no_kernels_to_compare_is_refused(tmp_path):
+    for arm in ("base", "opt"):
+        _worker(tmp_path, arm, 0, _row(1.0), applied=_applied(), tags=_tags(),
+                kernels={BWD_K: _identity()})
+    entry, why = gate._confirm_entry(tmp_path, PT[0], PT[1], PT[2], 1, 0, set(), {"latency"})
+    assert entry is None and "names no kernels" in why
+
+
+def test_flagged_phases_reads_only_this_point():
+    gate_json = dict(failing=[dict(H=PT[0], HV=PT[1], T=PT[2], phase="bwd"),
+                              dict(H=PT[0], HV=PT[1], T=PT[2], phase="total"),
+                              dict(H=PT[0], HV=PT[1], T=4096, phase="fwd")])
+    assert gate.flagged_phases(gate_json, PT) == {"bwd", "total"}
+
+
 def test_one_usable_sweep_is_refused(tmp_path):
     entry, why = _entry(tmp_path, sweeps=2, drop=1, applied=_applied(), tags=_tags(),
                         kernels={BWD_K: _identity()})
@@ -274,12 +445,49 @@ def test_pin_map_merges_every_opt_sweep(tmp_path):
                                                   "('j',)": dict(num_stages=2)}}
 
 
+# ------------------------------------------------------- the pass as a whole
+
+
+def _blocked_gate(path):
+    (path / "gate.json").write_text(json.dumps(dict(
+        kernel_gain=dict(regressions=[dict(kernel=BWD_SHORT, H=PT[0], HV=PT[1], T=PT[2])]))))
+
+
+def _stub_workers(monkeypatch, rc=0):
+    monkeypatch.setattr(gate, "opt_pin_map", lambda out: {BWD_K: _applied()})
+    monkeypatch.setattr(gate, "make_cache", lambda args, prefix: "cache")
+    monkeypatch.setattr(gate, "cleanup_cache", lambda args, cache: None)
+    monkeypatch.setattr(gate, "run_worker", lambda *a, **kw: rc)
+
+
+def test_a_refused_point_is_still_written_to_confirm_json(tmp_path, monkeypatch):
+    # A refusal that never reaches the report cannot be told apart from a pass
+    # that never ran.
+    _blocked_gate(tmp_path)
+    _stub_workers(monkeypatch)
+    args = _args(tmp_path)
+    payload = gate.confirm_flagged(args, [("opt", "repo", "opt"), ("base", "repo", "base")],
+                                   [(PT[0], PT[1])], lambda msg: None, 10.0, 0.0)
+    assert payload["points"] == [] and payload["notes"]
+    assert json.loads((tmp_path / "confirm.json").read_text())["notes"] == payload["notes"]
+
+
+def test_a_pass_without_the_budget_for_it_still_reports_why(tmp_path, monkeypatch):
+    _blocked_gate(tmp_path)
+    _stub_workers(monkeypatch)
+    args = _args(tmp_path, "--pod-timeout", "1")
+    payload = gate.confirm_flagged(args, [("opt", "repo", "opt"), ("base", "repo", "base")],
+                                   [(PT[0], PT[1])], lambda msg: None, 10.0, 0.0)
+    assert payload["points"] == [] and "were not re-measured" in payload["notes"][0]
+    assert json.loads((tmp_path / "confirm.json").read_text())["notes"] == payload["notes"]
+
+
 # ------------------------------------------------------------- the pinning side
 
 
 class _Cfg:
     def __init__(self, kwargs, num_warps=4, num_stages=2, num_ctas=1, maxnreg=None,
-                 pre_hook=None, post_hook=None):
+                 pre_hook=None, post_hook=None, ir_override=None):
         self.kwargs = kwargs
         self.num_warps = num_warps
         self.num_stages = num_stages
@@ -287,6 +495,7 @@ class _Cfg:
         self.maxnreg = maxnreg
         self.pre_hook = pre_hook
         self.post_hook = post_hook
+        self.ir_override = ir_override
 
 
 class _Tuner:
@@ -305,13 +514,13 @@ class _Tuner:
         return "out"
 
 
-def _fake_triton(monkeypatch):
+def _fake_triton(monkeypatch, base=_Tuner):
     """A triton whose Autotuner is a fresh subclass, as a new process would have."""
     module = types.ModuleType("triton")
     module.Config = lambda **kw: _Cfg(kw["kwargs"], num_warps=kw["num_warps"],
                                       num_stages=kw["num_stages"], num_ctas=kw["num_ctas"],
                                       maxnreg=kw["maxnreg"])
-    Autotuner = type("Autotuner", (_Tuner,), {})
+    Autotuner = type("Autotuner", (base,), {})
     runtime = types.ModuleType("triton.runtime")
     autotuner_mod = types.ModuleType("triton.runtime.autotuner")
     autotuner_mod.Autotuner = Autotuner
@@ -378,6 +587,40 @@ def test_a_key_the_pins_do_not_name_stays_on_its_own_draw(tmp_path, monkeypatch)
     assert state["tags"][f"{BWD_K}|('k',)"] == "unpinned"
 
 
+class _ReloadingTuner(_Tuner):
+    """A tuner that reloads a config of its own between launches."""
+
+    def run(self, *args, **kwargs):
+        self.cache[("k",)] = self.configs[0]
+        return super().run(*args, **kwargs)
+
+
+def test_a_cache_that_reloads_its_own_config_is_recorded_as_violated(tmp_path, monkeypatch):
+    own, wanted = _Cfg({"BLOCK_SIZE": 64}, num_stages=2), _Cfg({"BLOCK_SIZE": 64}, num_stages=4)
+    Autotuner = _fake_triton(monkeypatch, _ReloadingTuner)
+    tuner = Autotuner(BWD_K, [own])
+    state = gate.install_pins(_pins_file(tmp_path, {BWD_K: {"('k',)": gate._cfg_fields(wanted)}}))
+    tuner.run()
+    assert state["tags"][f"{BWD_K}|('k',)"] == "pinned"
+    tuner.run()
+    assert state["tags"][f"{BWD_K}|('k',)"].startswith("violated")
+    assert gate._cfg_fields(tuner.used[1]) == gate._cfg_fields(own)
+    # The report line is written once, not once per launch.
+    assert len(state["skipped"]) == 1
+
+
+def test_a_config_that_differs_only_in_ir_override_is_not_the_pinned_one(tmp_path, monkeypatch):
+    own = _Cfg({"BLOCK_SIZE": 64}, ir_override="own")
+    wanted = _Cfg({"BLOCK_SIZE": 64}, ir_override="pinned")
+    Autotuner = _fake_triton(monkeypatch, _ReloadingTuner)
+    tuner = Autotuner(BWD_K, [own])
+    state = gate.install_pins(_pins_file(tmp_path, {BWD_K: {"('k',)": gate._cfg_fields(wanted)}}))
+    tuner.run()
+    assert state["tags"][f"{BWD_K}|('k',)"] == "pinned"
+    tuner.run()
+    assert state["tags"][f"{BWD_K}|('k',)"].startswith("violated")
+
+
 def test_a_recorded_config_with_a_hook_is_not_pinned(tmp_path, monkeypatch):
     own = _Cfg({"BLOCK_SIZE": 64})
     Autotuner = _fake_triton(monkeypatch)
@@ -409,6 +652,17 @@ def test_pinned_config_rebuilds_what_the_tuner_does_not_offer(field):
                                  num_stages=kw["num_stages"], num_ctas=kw["num_ctas"],
                                  maxnreg=kw["maxnreg"])))
     assert cfg is not tuner.configs[0] and getattr(cfg, field) == 7
+
+
+def test_pinned_config_rebuild_carries_an_ir_override():
+    tuner = _Tuner(BWD_K, [_Cfg({"BLOCK_SIZE": 64})])
+    want = gate._cfg_fields(_Cfg({"BLOCK_SIZE": 64}))
+    want["ir_override"] = "ttgir"
+    cfg = gate._pinned_config(tuner, want, types.SimpleNamespace(
+        Config=lambda **kw: _Cfg(kw["kwargs"], num_warps=kw["num_warps"],
+                                 num_stages=kw["num_stages"], num_ctas=kw["num_ctas"],
+                                 maxnreg=kw["maxnreg"], ir_override=kw.get("ir_override"))))
+    assert cfg is not tuner.configs[0] and cfg.ir_override == "ttgir"
 
 
 def test_candidates_are_compared_as_data_not_as_objects():
@@ -451,3 +705,106 @@ def test_a_kernel_autotuned_outside_its_heuristics_is_still_named(monkeypatch):
     assert gate._tuner_fn(tuner) is kernel
     assert gate._tuner_fn(unnamed) is None
     assert gate._autotuners() == {"kernel": [tuner]}
+
+
+# ----------------------------------------------------------- the identity side
+
+
+def _jit(py):
+    """A JIT-style wrapper: it carries the name, and its own source is not readable."""
+    return types.SimpleNamespace(__name__=py.__name__, fn=py)
+
+
+def _helper():
+    return 1
+
+
+_helper.__module__ = "fla.fake"
+
+
+def _kernel_alone():
+    return 1
+
+
+def _kernel_calling_a_helper():
+    return _helper()
+
+
+def _unreadable(name):
+    ns = {}
+    exec(f"def {name}():\n    return 1\n", ns)  # noqa: S102 - a function with no source
+    ns[name].__module__ = "fla.fake"
+    return ns[name]
+
+
+def test_identity_reads_the_python_function_behind_a_jit_wrapper():
+    ident = gate._kernel_identity(_FakeAutotuner(_jit(_kernel_alone), []))
+    assert ident is not None
+    assert ident["src"] and ident["file"] and ident["file_name"].endswith(".py")
+    assert ident["deps"] == {} and ident["wrap"] == {} and ident["candidates"] == []
+
+
+def test_identity_follows_the_fla_helper_a_kernel_calls():
+    ident = gate._kernel_identity(_FakeAutotuner(_jit(_kernel_calling_a_helper), []))
+    assert ident is not None and ident["deps"]["_helper"]["src"]
+    assert ident["deps"]["_helper"]["file_name"].endswith(".py")
+
+
+def test_two_trees_of_the_same_code_share_one_identity():
+    first = gate._kernel_identity(_FakeAutotuner(_jit(_kernel_calling_a_helper), []))
+    second = gate._kernel_identity(_FakeAutotuner(_jit(_kernel_calling_a_helper), []))
+    assert first == second
+
+
+def test_a_helper_that_cannot_be_read_leaves_no_identity(monkeypatch):
+    monkeypatch.setitem(_kernel_calling_a_helper.__globals__, "_helper",
+                        _unreadable("hidden_helper"))
+    assert gate._kernel_identity(_FakeAutotuner(_jit(_kernel_calling_a_helper), [])) is None
+
+
+def test_a_kernel_whose_own_source_cannot_be_read_leaves_no_identity():
+    assert gate._kernel_identity(_FakeAutotuner(_jit(_unreadable("hidden_kernel")), [])) is None
+
+
+def test_identity_follows_the_hook_that_filters_the_candidates():
+    tuner = _FakeAutotuner(_jit(_kernel_alone), [])
+    tuner.prune_configs_by = {"early_config_prune": _helper}
+    ident = gate._kernel_identity(tuner)
+    assert ident is not None and ident["wrap"]["prune_configs_by.early_config_prune"]["src"]
+
+
+def test_a_hook_that_cannot_be_read_leaves_no_identity():
+    tuner = _FakeAutotuner(_jit(_kernel_alone), [])
+    tuner.prune_configs_by = {"early_config_prune": _unreadable("hidden_hook")}
+    assert gate._kernel_identity(tuner) is None
+
+
+def test_identity_follows_the_heuristics_wrapped_around_a_kernel():
+    # A heuristic decides the constexprs the kernel is compiled with, so it is
+    # part of what the kernel runs even when the kernel's own text never changed.
+    heur = _FakeHeuristics(_jit(_kernel_alone))
+    heur.values = {"BLOCK_SIZE": _helper}
+    ident = gate._kernel_identity(_FakeAutotuner(heur, []))
+    assert ident is not None and ident["wrap"]["fn.values.BLOCK_SIZE"]["src"]
+
+
+def test_a_heuristic_that_cannot_be_read_leaves_no_identity():
+    heur = _FakeHeuristics(_jit(_kernel_alone))
+    heur.values = {"BLOCK_SIZE": _unreadable("hidden_value")}
+    assert gate._kernel_identity(_FakeAutotuner(heur, [])) is None
+
+
+def _values_with_a_lambda():
+    return {
+        "USE_WINDOW": lambda args: _helper(args),
+    }
+
+
+def test_a_heuristic_written_as_a_dict_literal_lambda_is_still_followed():
+    # inspect.getsource of such a lambda is a fragment rather than a module, so
+    # the names in it have to be read without parsing it as one.
+    heur = _FakeHeuristics(_jit(_kernel_alone))
+    heur.values = _values_with_a_lambda()
+    ident = gate._kernel_identity(_FakeAutotuner(heur, []))
+    assert ident is not None
+    assert ident["wrap"]["fn.values.USE_WINDOW"]["deps"]["_helper"]["src"]
