@@ -664,6 +664,67 @@ def chunk_fwd_o_ref(
     return o
 
 
+def chunk_fwd_o_varlen_ref(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    h: torch.Tensor,
+    g: torch.Tensor | None,
+    scale: float,
+    cu_seqlens: torch.Tensor,
+    chunk_size: int = 64,
+) -> torch.Tensor:
+    """Torch baseline for `chunk_fwd_kernel_o` under `cu_seqlens`.
+
+    Same per-chunk math as `chunk_fwd_o_ref`, walked over the flat
+    (sequence, intra-sequence chunk) list the kernel reads from `chunk_indices`,
+    with `h` indexed by that global chunk position. A ragged tail is sliced to
+    its valid token count instead of padded.
+    """
+    _, T, H, K = q.shape
+    HV = v.shape[2]
+    V = v.shape[3]
+    BT = chunk_size
+    assert cu_seqlens[-1].item() == T
+
+    if HV != H:
+        q_hv = q.repeat_interleave(HV // H, dim=2)
+        k_hv = k.repeat_interleave(HV // H, dim=2)
+    else:
+        q_hv, k_hv = q, k
+
+    o = torch.empty_like(v)
+    bounds = cu_seqlens.tolist()
+    i_tg = 0
+    for i_n in range(len(bounds) - 1):
+        bos, eos = bounds[i_n], bounds[i_n + 1]
+        for i_t in range(triton.cdiv(eos - bos, BT)):
+            s, e = bos + i_t * BT, min(bos + (i_t + 1) * BT, eos)
+            q_c = q_hv[:, s:e].float()
+            k_c = k_hv[:, s:e].float()
+            v_c = v[:, s:e].float()
+            h_c = h[:, i_tg].float()
+            m = torch.tril(torch.ones(e - s, e - s, device=v.device))
+
+            o_inter = torch.einsum('bthk,bhkv->bthv', q_c, h_c)
+            if g is not None:
+                o_inter = o_inter * torch.exp2(g[:, s:e].float())[:, :, :, None]
+
+            scores = torch.matmul(q_c.permute(0, 2, 1, 3), k_c.permute(0, 2, 1, 3).transpose(-1, -2))
+            if g is not None:
+                g_ch = g[:, s:e].float().permute(0, 2, 1)
+                gdiff = g_ch[:, :, :, None] - g_ch[:, :, None, :]
+                scores = scores * torch.exp2(gdiff.masked_fill(~m.bool(), 0.0))
+            scores = scores * m
+
+            o_intra = torch.matmul(scores, v_c.permute(0, 2, 1, 3))
+            o_c = (o_inter.permute(0, 2, 1, 3) + o_intra) * scale
+            o[:, s:e] = o_c.permute(0, 2, 1, 3).to(v.dtype)
+            i_tg += 1
+
+    return o
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HV', 'D', 'use_g', 'dtype'),
     [
@@ -674,6 +735,17 @@ def chunk_fwd_o_ref(
             (2, 128, 2, 4, 64, True, torch.bfloat16),
             (1, 256, 4, 4, 32, True, torch.float16),
             (2, 128, 2, 2, 64, False, torch.bfloat16),
+            # D=128 is the head width the 8K training shapes use and no param above reaches it; HV spans the
+            # grouped head counts and outside, and fp16 covers the non-bf16 path.
+            (1, 256, 2, 2, 128, True, torch.bfloat16),
+            (1, 256, 2, 4, 128, True, torch.bfloat16),
+            (1, 256, 2, 6, 128, True, torch.bfloat16),
+            (1, 256, 8, 8, 128, True, torch.bfloat16),
+            (1, 256, 16, 16, 128, True, torch.bfloat16),
+            (1, 256, 8, 32, 128, True, torch.bfloat16),
+            (1, 256, 16, 48, 128, True, torch.bfloat16),
+            (1, 256, 2, 2, 128, False, torch.bfloat16),
+            (1, 256, 8, 8, 128, True, torch.float16),
         ]
     ],
 )
@@ -691,6 +763,46 @@ def test_chunk_fwd_o(B: int, T: int, H: int, HV: int, D: int, use_g: bool, dtype
 
     ref = chunk_fwd_o_ref(q, k, v, h, g, scale, BT)
     tri = chunk_fwd_o(q=q, k=k, v=v, h=h, g=g, scale=scale, chunk_size=BT)
+
+    assert_close('o', ref, tri, 0.005)
+
+
+@pytest.mark.parametrize(
+    ('cu_seqlens', 'H', 'HV', 'D', 'use_g', 'dtype'),
+    [
+        pytest.param(cu, H, HV, D, use_g, dtype,
+                     id=f"cu{'-'.join(map(str, cu))}-H{H}-HV{HV}-D{D}-use_g{use_g}-{dtype}")
+        for (cu, H, HV, D, use_g, dtype) in [
+            # Ragged tails, a sequence shorter than one chunk and a four-sequence case exercise the
+            # chunk_indices walk; fp16 and use_g=False keep the dtype and gate paths that stay off bf16.
+            ([0, 256], 2, 2, 128, True, torch.bfloat16),
+            ([0, 128, 500], 2, 6, 128, True, torch.bfloat16),
+            ([0, 300, 512], 8, 8, 128, True, torch.bfloat16),
+            ([0, 64, 448], 8, 32, 128, True, torch.bfloat16),
+            ([0, 7, 320], 16, 48, 128, True, torch.bfloat16),
+            ([0, 200], 2, 2, 128, False, torch.bfloat16),
+            ([0, 200], 8, 8, 128, True, torch.float16),
+            ([0, 1, 65, 130, 448], 4, 16, 128, True, torch.bfloat16),
+        ]
+    ],
+)
+def test_chunk_fwd_o_varlen(cu_seqlens: list[int], H: int, HV: int, D: int, use_g: bool, dtype: torch.dtype):
+    from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
+
+    torch.manual_seed(42)
+    BT = 64
+    T = cu_seqlens[-1]
+    scale = D ** -0.5
+    cu = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+    q = torch.randn(1, T, H, D, dtype=dtype, device=device)
+    k = torch.randn(1, T, H, D, dtype=dtype, device=device)
+    v = torch.randn(1, T, HV, D, dtype=dtype, device=device)
+    h = torch.randn(1, len(prepare_chunk_indices(cu, BT)), HV, D, D, dtype=dtype, device=device)
+    g = chunk_local_cumsum(-torch.rand(1, T, HV, dtype=torch.float32, device=device),
+                           chunk_size=BT, cu_seqlens=cu) if use_g else None
+
+    ref = chunk_fwd_o_varlen_ref(q, k, v, h, g, scale, cu, BT)
+    tri = chunk_fwd_o(q=q, k=k, v=v, h=h, g=g, scale=scale, cu_seqlens=cu, chunk_size=BT)
 
     assert_close('o', ref, tri, 0.005)
 
