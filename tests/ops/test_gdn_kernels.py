@@ -683,7 +683,6 @@ def chunk_fwd_o_varlen_ref(
     """
     _, T, H, K = q.shape
     HV = v.shape[2]
-    V = v.shape[3]
     BT = chunk_size
     assert cu_seqlens[-1].item() == T
 
