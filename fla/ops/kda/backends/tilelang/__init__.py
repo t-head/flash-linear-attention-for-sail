@@ -14,6 +14,34 @@ import torch
 from fla.backends import TileLangBackend, register
 
 
+def _ppu_prefers_triton_dqkg(
+    q: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.LongTensor | None,
+    use_graph: bool,
+) -> bool:
+    """Whether the Triton dqkg kernel is the faster path for this call on PPU.
+
+    Measured on ZW-M890P at T=8192, B=1, bf16, K=V=128: the TileLang kernel costs about five
+    times the Triton one. Short sequences keep TileLang, whose dA stays closer to the
+    reference there.
+    """
+    from fla.utils import IS_PPU
+    if not IS_PPU or use_graph or cu_seqlens is not None:
+        return False
+    B, T, H, K = q.shape
+    HV, V = v.shape[2], v.shape[3]
+    return (
+        B == 1
+        and H == HV
+        and (K, V) == (128, 128)
+        and T >= 1024
+        and T % 64 == 0
+        and q.dtype == torch.bfloat16
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
 @register('kda')
 class KDATileLangBackend(TileLangBackend):
 
@@ -38,9 +66,8 @@ class KDATileLangBackend(TileLangBackend):
         chunk_offsets: torch.LongTensor | None = None,
         use_graph: bool = False,
     ) -> tuple[bool, str | None]:
-        from fla.utils import IS_PPU
-        if IS_PPU:
-            return False, "TileLang backend is slower than Triton on PPU; fall back to Triton"
+        if _ppu_prefers_triton_dqkg(q, v, cu_seqlens, use_graph):
+            return False, "TileLang backend is slower than Triton on PPU for this shape; fall back to Triton"
         if v.shape[2] != k.shape[2]:
             return False, (
                 "TileLang backend does not support GQA (v has more heads than k); "
