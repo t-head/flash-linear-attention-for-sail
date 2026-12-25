@@ -13,7 +13,26 @@ from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
-from fla.utils import autotune_cache_kwargs, check_shared_mem
+from fla.utils import IS_PPU_M890, autotune_cache_kwargs, check_shared_mem
+
+
+def _m890_wy_fwd(k, v, gk, cu_seqlens, chunk_indices, use_graph, BT):
+    """Whether the M890P adjacent-head order applies to this call.
+
+    The remap flattens both grid axes into one running index, so it needs a single sequence
+    whose length tiles into whole chunks, no varlen or graph launch, and value heads that
+    tile the flat index exactly. Every block still does the same work; only the block-to-tile
+    assignment changes.
+    """
+    if not IS_PPU_M890 or cu_seqlens is not None or chunk_indices is not None or use_graph:
+        return False
+    B, T, H, K = k.shape
+    HV, V = v.shape[2], v.shape[3]
+    return (
+        B == 1 and T > 0 and T % BT == 0
+        and H == HV and (K, V) == (128, 128)
+        and not torch.cuda.is_current_stream_capturing()
+    )
 
 
 @triton.heuristics({
@@ -27,7 +46,7 @@ from fla.utils import autotune_cache_kwargs, check_shared_mem
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN'],
+    key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN'] + (['M890_FW'] if IS_PPU_M890 else []),
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -56,8 +75,15 @@ def recompute_w_u_fwd_kda_kernel(
     STORE_KG: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
+    M890_FW: tl.constexpr = False,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    if M890_FW:
+        # blocks dispatch program_id(0)-fastest, so the plain order co-schedules the time
+        # chunks of one head, whose w/u/qg/kg rows are far apart; remapping the flat index
+        # co-schedules the heads of one time chunk instead
+        flat = i_bh * (T // BT) + i_t
+        i_t, i_bh = flat // HV, flat % HV
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -316,6 +342,7 @@ def recompute_w_u_fwd(
         BK=BK,
         BV=BV,
         USE_GRAPH=use_graph,
+        M890_FW=_m890_wy_fwd(k, v, gk, cu_seqlens, chunk_indices, use_graph, BT),
     )
     return w, u, qg, kg
 
