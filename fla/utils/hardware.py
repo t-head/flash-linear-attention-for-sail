@@ -18,7 +18,7 @@ from functools import cache
 import torch
 import triton
 
-from fla.utils.env import check_pytorch_version
+from fla.utils.env import TRITON_ABOVE_3_6_0, check_pytorch_version
 
 logger = logging.getLogger(__name__)
 
@@ -110,14 +110,17 @@ IS_NVIDIA_BLACKWELL = (IS_NVIDIA and torch.cuda.get_device_capability()[0] in (1
 # PPU (ZW-series) identification. The parts report through the CUDA backend and their
 # capability tuples collide with real NVIDIA ones ((8, 0) = A100), so match the model name.
 IS_PPU = (IS_NVIDIA and 'ZW' in torch.cuda.get_device_name(0))
-# The two PPU boards differ in what the AIU can stage: the ZW810E (PPU0010) copies only
-# 8/16-bit elements, the ZW-M890P also copies wider ones. Their capabilities separate them
-# ((8, 0) vs (8, 9)); both tests keep IS_PPU so a real NVIDIA card never matches.
+# The ZW810E and ZW-M890P differ in what the AIU can stage: the ZW810E (PPU0010) copies
+# only 8/16-bit elements, the ZW-M890P also copies wider ones. Their capabilities separate
+# them ((8, 0) vs (8, 9)); both tests keep IS_PPU so a real NVIDIA card never matches.
 IS_PPU_810E = (IS_PPU and torch.cuda.get_device_capability() == (8, 0))
 IS_PPU_M890 = (IS_PPU and torch.cuda.get_device_capability() == (8, 9))
+IS_PPU_V900P = (IS_PPU and torch.cuda.get_device_name(0) in ('ZW-V900P', 'ZW-M890P'))
 
 # Nvidia Ampere or newer, haven't check AMD and intel yet.
 IS_TF32_SUPPORTED = (IS_NVIDIA and torch.cuda.get_device_capability(0)[0] >= 8)
+# pre-Ampere CUDA lacks BF16 MMA for Triton's bf16x3 lowering; Triton-Ascend only accepts ieee/hf32
+IS_BF16X3_SUPPORTED = TRITON_ABOVE_3_6_0 and (IS_TF32_SUPPORTED or IS_AMD or IS_INTEL)
 IS_GATHER_SUPPORTED = hasattr(triton.language, 'gather')
 # AMD architectures whose Triton backend lowers `tl.make_tensor_descriptor` onto real
 # hardware tensor-descriptor loads/stores. gfx1250 is the first one; gfx942/gfx950 are not.
