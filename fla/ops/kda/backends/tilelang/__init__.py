@@ -38,6 +38,9 @@ class KDATileLangBackend(TileLangBackend):
         chunk_offsets: torch.LongTensor | None = None,
         use_graph: bool = False,
     ) -> tuple[bool, str | None]:
+        from fla.utils import IS_PPU
+        if IS_PPU:
+            return False, "TileLang backend is slower than Triton on PPU; fall back to Triton"
         if v.shape[2] != k.shape[2]:
             return False, (
                 "TileLang backend does not support GQA (v has more heads than k); "
