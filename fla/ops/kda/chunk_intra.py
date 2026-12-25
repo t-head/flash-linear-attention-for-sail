@@ -967,7 +967,9 @@ def _use_v900_kda_bwd_intra(
     dq2_dtype = dq.dtype if output_dtype is None or output_dtype == dq.dtype else output_dtype
     dk2_dtype = dk.dtype if output_dtype is None or output_dtype == dk.dtype else output_dtype
     return (
-        (B, H, HV, K) == (1, 96, 96, 128)
+        B == 1 and K == 128
+        and H == HV
+        and H in (48, 96)
         and T > 0
         and (BT, BC, BK) == (64, 16, 64)
         and q.dtype == k.dtype == torch.bfloat16

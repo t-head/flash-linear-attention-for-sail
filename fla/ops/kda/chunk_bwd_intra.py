@@ -262,7 +262,8 @@ def _v900_bf16x3_dot(a, b):
 def _use_v900_kda(args):
     return (
         _V900P
-        and (args['B'], args['H'], args['HV'], args['K']) == (1, 96, 96, 128)
+        and args['B'] == 1 and args['K'] == 128
+        and args['H'] == args['HV'] and args['H'] in (48, 96)
         and args['T'] > 0
         and (args['BT'], args['BC'], args['BK']) == (64, 16, 64)
         and args['cu_seqlens'] is None and not args.get('USE_GRAPH', False)
