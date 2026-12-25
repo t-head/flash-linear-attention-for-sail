@@ -81,13 +81,13 @@ def recompute_w_u_fwd_ref(
         w[t] = sum_s A[t, s] * (k[s] * beta[s] [* exp2(g[s])])
 
     where `s` indexes the position within the chunk. For GVA (HV > H), each key
-    head is shared by `HV // H` value heads.
+    head is shared by `HV // H` value heads. A tail shorter than BT keeps the
+    columns it owns.
     """
     B, T, H, K = k.shape
     HV = v.shape[2]
     V = v.shape[3]
     BT = A.shape[-1]
-    assert T % BT == 0, "the reference only supports T divisible by BT"
 
     if HV != H:
         k_hv = k.repeat_interleave(HV // H, dim=2)
@@ -101,20 +101,21 @@ def recompute_w_u_fwd_ref(
     g_f = torch.exp2(g.float()) if g is not None else None
 
     for it in range(0, T, BT):
-        s, e = it, it + BT
-        # [B, BT, HV, BT] -> [B, HV, BT, BT]
-        A_c = A[:, s:e].permute(0, 2, 1, 3).float()
+        s, e = it, min(it + BT, T)
+        n = e - s
+        # [B, n, HV, n] -> [B, HV, n, n]
+        A_c = A[:, s:e, :, :n].permute(0, 2, 1, 3).float()
 
         v_c = v[:, s:e].float() * beta_f[:, s:e, :, None]
-        v_c = v_c.permute(0, 2, 1, 3)  # [B, HV, BT, V]
-        u_c = torch.matmul(A_c, v_c)  # [B, HV, BT, V]
+        v_c = v_c.permute(0, 2, 1, 3)  # [B, HV, n, V]
+        u_c = torch.matmul(A_c, v_c)  # [B, HV, n, V]
         u[:, s:e] = u_c.permute(0, 2, 1, 3).to(v.dtype)
 
         k_c = k_hv[:, s:e].float() * beta_f[:, s:e, :, None]
         if g_f is not None:
             k_c = k_c * g_f[:, s:e, :, None]
-        k_c = k_c.permute(0, 2, 1, 3)  # [B, HV, BT, K]
-        w_c = torch.matmul(A_c, k_c)  # [B, HV, BT, K]
+        k_c = k_c.permute(0, 2, 1, 3)  # [B, HV, n, K]
+        w_c = torch.matmul(A_c, k_c)  # [B, HV, n, K]
         w[:, s:e] = w_c.permute(0, 2, 1, 3).to(k.dtype)
 
     return w, u
@@ -151,23 +152,26 @@ def prepare_wy_repr_bwd_varlen_ref(
     g: torch.Tensor | None,
     cu_seqlens: torch.LongTensor,
     chunk_size: int = 64,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Per-sequence torch baseline for varlen `prepare_wy_repr_bwd`."""
     assert k.shape[0] == 1
     dk = k.new_zeros(k.shape)
     dv = torch.zeros_like(v)
     db = torch.zeros_like(beta)
+    dg = None if g is None else torch.zeros_like(g)
     for i in range(len(cu_seqlens) - 1):
         s, e = cu_seqlens[i].item(), cu_seqlens[i + 1].item()
         g_seq = g[:, s:e] if g is not None else None
-        dk_seq, dv_seq, db_seq, _ = prepare_wy_repr_bwd_ref(
+        dk_seq, dv_seq, db_seq, dg_seq = prepare_wy_repr_bwd_ref(
             k[:, s:e], v[:, s:e], beta[:, s:e], A[:, s:e],
             dw[:, s:e], du[:, s:e], g_seq, chunk_size,
         )
         dk[:, s:e] = dk_seq
         dv[:, s:e] = dv_seq
         db[:, s:e] = db_seq
-    return dk, dv, db
+        if dg is not None:
+            dg[:, s:e] = dg_seq
+    return dk, dv, db, dg
 
 
 @pytest.mark.parametrize(
@@ -220,11 +224,14 @@ def test_recompute_w_u_fwd(
             (2, 4, 64, True, False),    # varlen D=64 GVA, ungated
         ]
     ] + [
-        # M890P head-group tiles: LOCAL_ROWS at HV <= 6 on the BK=BV=128 tile, PAIRED_COLUMNS
-        # at HV in (6, 32] on the BK=BV=64 tile. Neither exists on the other boards.
+        # Grouped BF16 D=128 shapes reach the head-group tiles on both PPU boards: M890P's
+        # LOCAL_ROWS at HV <= 6 on the BK=BV=128 tile and PAIRED_COLUMNS at HV in (6, 32] on
+        # the BK=BV=64 tile; 810E's AIU inverse load on the BK=BV=64 tile (when AIU staging
+        # is on) and EARLY_GATE on the BV=128 tile.
         pytest.param(H, HV, 128, varlen, True,
                      id=f"H{H}-HV{HV}-D128-{'varlen' if varlen else 'dense'}-use_gTrue",
-                     marks=pytest.mark.skipif(not IS_PPU_M890, reason='M890P head-group tiles'))
+                     marks=pytest.mark.skipif(not (IS_PPU_M890 or IS_PPU_810E),
+                                              reason='PPU head-group tiles'))
         for (H, HV, varlen) in [
             (2, 6, False), (2, 8, False), (4, 16, False),
             (2, 6, True), (2, 8, True), (4, 16, True),
@@ -296,11 +303,12 @@ def chunk_kkt_solve_ref(
         L[i, j] = beta[i] * <k[i], k[j]> * exp2(g[i] - g[j])   (i > j)
         L[i, j] = 0                                              (i <= j)
         A = (I + L)^{-1}
+
+    A tail shorter than `chunk_size` is inverted over the rows it owns.
     """
     B, T, H, K = k.shape
     HV = beta.shape[2]
     BT = chunk_size
-    assert T % BT == 0
 
     if HV != H:
         k_hv = k.repeat_interleave(HV // H, dim=2)
@@ -309,28 +317,30 @@ def chunk_kkt_solve_ref(
 
     A_out = torch.zeros(B, T, HV, BT, dtype=k.dtype, device=k.device)
     m = torch.tril(torch.ones(BT, BT, device=k.device), diagonal=-1)
-    I = torch.eye(BT, device=k.device, dtype=torch.float32)
 
     for it in range(0, T, BT):
-        s, e = it, it + BT
-        k_c = k_hv[:, s:e].float().permute(0, 2, 1, 3)  # [B, HV, BT, K]
-        kkt = torch.matmul(k_c, k_c.transpose(-1, -2))  # [B, HV, BT, BT]
+        s, e = it, min(it + BT, T)
+        n = e - s
+        m_c = m[:n, :n]
+        I = torch.eye(n, device=k.device, dtype=torch.float32)
+        k_c = k_hv[:, s:e].float().permute(0, 2, 1, 3)  # [B, HV, n, K]
+        kkt = torch.matmul(k_c, k_c.transpose(-1, -2))  # [B, HV, n, n]
 
         if g is not None:
-            g_c = g[:, s:e].float().permute(0, 2, 1)  # [B, HV, BT]
-            gdiff = g_c[:, :, :, None] - g_c[:, :, None, :]  # [B, HV, BT, BT]
+            g_c = g[:, s:e].float().permute(0, 2, 1)  # [B, HV, n]
+            gdiff = g_c[:, :, :, None] - g_c[:, :, None, :]  # [B, HV, n, n]
             # strictly mask the upper-triangular part to 0 *before* exp2, so that
             # exp2 never sees a large positive value (which would overflow to inf
             # and turn into NaN after the zero mask is applied).
-            gate = torch.exp2(gdiff.masked_fill(~m.bool(), 0.0)) if use_exp2 \
-                else torch.exp(gdiff.masked_fill(~m.bool(), 0.0))
+            gate = torch.exp2(gdiff.masked_fill(~m_c.bool(), 0.0)) if use_exp2 \
+                else torch.exp(gdiff.masked_fill(~m_c.bool(), 0.0))
         else:
             gate = 1.0
 
-        beta_c = beta[:, s:e].float().permute(0, 2, 1)  # [B, HV, BT]
-        L = kkt * gate * beta_c[:, :, :, None] * m
-        A_c = torch.linalg.inv(I + L)  # [B, HV, BT, BT]
-        A_out[:, s:e] = A_c.permute(0, 2, 1, 3).to(k.dtype)
+        beta_c = beta[:, s:e].float().permute(0, 2, 1)  # [B, HV, n]
+        L = kkt * gate * beta_c[:, :, :, None] * m_c
+        A_c = torch.linalg.inv(I + L)  # [B, HV, n, n]
+        A_out[:, s:e, :, :n] = A_c.permute(0, 2, 1, 3).to(k.dtype)
 
     return A_out
 
@@ -1627,9 +1637,10 @@ def test_prepare_wy_repr_bwd_narrow_tile(use_g, varlen, monkeypatch):
 
 
 @pytest.mark.skipif(not (IS_PPU_810E or IS_PPU_M890), reason='PPU WY backward BV=16 tile at grouped head counts')
-@pytest.mark.parametrize('HV', [8, 16], ids=['HV8', 'HV16'])
-@pytest.mark.parametrize('varlen', [False, True], ids=['dense', 'varlen'])
-def test_prepare_wy_repr_bwd_narrow_tile_grouped(HV, varlen, monkeypatch):
+@pytest.mark.parametrize('HV', [8, 16, 32], ids=['HV8', 'HV16', 'HV32'])
+@pytest.mark.parametrize('cu_seqlens', [None, [0, 64, 192], [0, 96, 173]],
+                         ids=['dense', 'packed', 'packed-tail'])
+def test_prepare_wy_repr_bwd_narrow_tile_grouped(HV, cu_seqlens, monkeypatch):
     """`SHORT_DK` / `NARROW_DA` only switch on above HV=6, so HV=4 never reaches them.
 
     The BV=16 tile then accumulates dA over a BK=16 key tile once HV > 12 packs the sequence.
@@ -1637,22 +1648,32 @@ def test_prepare_wy_repr_bwd_narrow_tile_grouped(HV, varlen, monkeypatch):
     from fla.ops.gated_delta_rule.backends.ppu.wy_fast import prepare_wy_repr_bwd_kernel
 
     torch.manual_seed(42)
-    T, H, D, BT = 192, 2, 128, 64
-    # The split is on a chunk boundary, so the dense per-chunk inverse and gradients apply to both layouts.
-    cu_seqlens = torch.tensor([0, BT, T], dtype=torch.long, device=device) if varlen else None
+    H, D, BT = 2, 128, 64
+    T = 192 if cu_seqlens is None else cu_seqlens[-1]
+    cu = None if cu_seqlens is None else torch.tensor(cu_seqlens, dtype=torch.long, device=device)
     k = F.normalize(torch.randn(1, T, H, D, dtype=torch.bfloat16, device=device), p=2, dim=-1)
     v = torch.randn(1, T, HV, D, dtype=torch.bfloat16, device=device)
     beta = torch.rand(1, T, HV, dtype=torch.float32, device=device).sigmoid()
     g = torch.randn(1, T, HV, dtype=torch.float32, device=device) * 0.1
-    A = chunk_kkt_solve_ref(k, g, beta, BT)
     dw, du = torch.randn_like(v), torch.randn_like(v)
-    dk_ref, dv_ref, db_ref, dg_ref = prepare_wy_repr_bwd_ref(k, v, beta, A, dw, du, g, BT)
+
+    if cu is None:
+        A = chunk_kkt_solve_ref(k, g, beta, BT)
+        dk_ref, dv_ref, db_ref, dg_ref = prepare_wy_repr_bwd_ref(k, v, beta, A, dw, du, g, BT)
+    else:
+        # the kernel chunks each sequence from its own start, so a boundary off the chunk
+        # grid moves every later chunk; build the inverse and the gradients per sequence
+        A = torch.zeros(1, T, HV, BT, dtype=k.dtype, device=device)
+        for s, e in zip(cu_seqlens[:-1], cu_seqlens[1:]):
+            A[:, s:e] = chunk_kkt_solve_ref(k[:, s:e], g[:, s:e], beta[:, s:e], BT)
+        dk_ref, dv_ref, db_ref, dg_ref = prepare_wy_repr_bwd_varlen_ref(
+            k, v, beta, A, dw, du, g, cu, BT)
 
     tuner = prepare_wy_repr_bwd_kernel.fn
     config, = [c for c in tuner.configs if c.kwargs['BK'] == 32 and c.kwargs['BV'] == 16]
     monkeypatch.setattr(tuner, 'configs', [config])
     monkeypatch.setattr(tuner, 'cache', {})
-    dk, dv, db, dg = prepare_wy_repr_bwd(k=k, v=v, beta=beta, A=A, dw=dw, du=du, g=g, cu_seqlens=cu_seqlens)
+    dk, dv, db, dg = prepare_wy_repr_bwd(k=k, v=v, beta=beta, A=A, dw=dw, du=du, g=g, cu_seqlens=cu)
     assert tuner.best_config is config
     assert_close('dk', dk_ref, dk, 0.006)
     assert_close('dv', dv_ref, dv, 0.006)
@@ -1839,7 +1860,7 @@ def test_prepare_wy_repr_bwd_varlen(
     dw = torch.randn(1, T, HV, D, dtype=dtype, device=device)
     du = torch.randn(1, T, HV, D, dtype=dtype, device=device)
 
-    dk_ref, dv_ref, db_ref = prepare_wy_repr_bwd_varlen_ref(
+    dk_ref, dv_ref, db_ref, _ = prepare_wy_repr_bwd_varlen_ref(
         k, v, beta, A, dw, du, None, cu_seqlens, BT,
     )
     dk_tri, dv_tri, db_tri, dg_tri = prepare_wy_repr_bwd(
