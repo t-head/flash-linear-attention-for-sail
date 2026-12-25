@@ -140,12 +140,20 @@ def recompute_w_u_fwd_kda_kernel(
 
         p_gk = gk + o_t[:, None] * (HV*K) + o_k[None, :]
         b_gk = tl.load(p_gk, mask=m_tk, other=0.0).to(tl.float32)
-        b_kb *= exp2(b_gk)
+        if M890_FW:
+            # the same gate exponentials scale both the w operand and qg, so evaluate them once
+            b_gk_exp = exp2(b_gk)
+            b_kb *= b_gk_exp
+        else:
+            b_kb *= exp2(b_gk)
         if STORE_QG:
             p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
             p_qg = qg + o_t[:, None] * (HV*K) + o_k[None, :]
             b_q = tl.load(p_q, mask=m_tk, other=0.0)
-            b_qg = b_q * exp2(b_gk)
+            if M890_FW:
+                b_qg = b_q * b_gk_exp
+            else:
+                b_qg = b_q * exp2(b_gk)
             tl.store(p_qg, b_qg.to(p_qg.dtype.element_ty), mask=m_tk)
         if STORE_KG:
             last_idx = min(i_t * BT + BT, T) - 1
