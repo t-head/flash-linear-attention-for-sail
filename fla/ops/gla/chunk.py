@@ -18,6 +18,7 @@ from fla.ops.utils.cumsum import chunk_local_cumsum
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.utils import (
     IS_NVIDIA_HOPPER,
+    IS_PPU_M890,
     TRITON_ABOVE_3_6_0,
     TRITON_ABOVE_3_8_0,
     autotune_cache_kwargs,
@@ -27,6 +28,25 @@ from fla.utils import (
 
 BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
+
+
+def _m890_fwd_o_head_major(q, v, cu_seqlens, chunk_indices, use_graph, BT):
+    """Whether the M890P adjacent-head order applies to this output call.
+
+    The remap flattens both grid axes into one running index, so it needs a single sequence
+    whose length tiles into whole chunks and no varlen or graph launch. It only pays with
+    enough value heads to fill a co-scheduled window. Every block still does the same work;
+    only the block-to-tile assignment changes.
+    """
+    if not IS_PPU_M890 or cu_seqlens is not None or chunk_indices is not None or use_graph:
+        return False
+    B, T, H, K = q.shape
+    HV, V = v.shape[2], v.shape[3]
+    return (
+        B == 1 and T > 0 and T % BT == 0
+        and H == HV and HV >= 16 and (K, V) == (128, 128)
+        and not torch.cuda.is_current_stream_capturing()
+    )
 
 
 def _prune_gla_bwd_configs(configs, nargs, **kwargs):
@@ -356,7 +376,7 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_merge(
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'],
+    key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'] + (['M890_HEAD_MAJOR'] if IS_PPU_M890 else []),
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -381,9 +401,20 @@ def chunk_gla_fwd_kernel_o(
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
+    M890_HEAD_MAJOR: tl.constexpr = False,
 ):
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
+    if M890_HEAD_MAJOR:
+        # blocks dispatch program_id(0)-fastest, so the plain order co-schedules the V tiles
+        # and time chunks of one head, whose q/g/h rows are far apart; remapping the flat
+        # index co-schedules the heads of one (V tile, chunk) instead
+        nv = tl.cdiv(V, BV)
+        nbh = tl.num_programs(1).to(tl.int64)
+        flat = i_bh * tl.num_programs(0).to(tl.int64) + tl.program_id(0).to(tl.int64)
+        i_bh = flat % nbh
+        pid = flat // nbh
+        i_v, i_t = pid % nv, pid // nv
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -1028,6 +1059,7 @@ def chunk_gla_fwd_o_gk(
         BT=BT,
         STATE_V_FIRST=state_v_first,
         USE_GRAPH=use_graph,
+        M890_HEAD_MAJOR=_m890_fwd_o_head_major(q, v, cu_seqlens, chunk_indices, use_graph, BT),
     )
     return o
 
