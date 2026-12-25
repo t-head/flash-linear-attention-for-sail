@@ -13,7 +13,13 @@ from fla.backends import dispatch
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.ops.utils.op import unflatten_program_id
-from fla.utils import autotune_cache_kwargs, check_shared_mem, input_guard
+from fla.utils import (
+    IS_PPU_V900P,
+    autotune_cache_kwargs,
+    check_shared_mem,
+    device_torch_lib,
+    input_guard,
+)
 
 BS_LIST = [32, 64] if check_shared_mem() else [16, 32]
 
@@ -73,6 +79,42 @@ def chunk_local_cumsum_scalar_kernel(
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t)
 
 
+# The scan lowers to a different floating-point association for every panel width, so this width
+# is pinned rather than autotuned: it is what the general path autotunes to on the training
+# shapes, so the fast path keeps its numbers.
+_ALIGNED_SCAN_BS = 32
+_ALIGNED_SCAN_WARPS = 1
+
+
+def _aligned_vector_scan(
+    g: torch.Tensor,
+    chunk_size: int,
+    cu_seqlens: torch.Tensor | None,
+    use_graph: bool,
+) -> bool:
+    """Whether the chunk-local vector cumsum can run on the mask-free, local-offset scan path.
+
+    The path drops the row and column masks, so it only covers dense inputs whose T divides into
+    whole chunks and whose S into whole panels. It scans a transposed tile, which at a given panel
+    width produces the same prefix sums as the general path.
+    """
+    if not IS_PPU_V900P or cu_seqlens is not None or use_graph:
+        return False
+    _, T, H, S = g.shape
+    if T <= 0 or T % chunk_size != 0 or S % _ALIGNED_SCAN_BS != 0:
+        return False
+    # in-chunk offsets must stay inside int32
+    if chunk_size * H * S >= 2**31:
+        return False
+    return not device_torch_lib.is_current_stream_capturing()
+
+
+def _prune_aligned_vector_scan(configs, named_args, **kwargs):
+    if not kwargs.get('ALIGNED_SCAN', (named_args or {}).get('ALIGNED_SCAN', False)):
+        return configs
+    return [triton.Config({'BS': _ALIGNED_SCAN_BS}, num_warps=_ALIGNED_SCAN_WARPS)]
+
+
 @triton.heuristics({
     'HAS_SCALE': lambda args: args['scale'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
@@ -83,7 +125,8 @@ def chunk_local_cumsum_scalar_kernel(
         for BS in BS_LIST
         for num_warps in [2, 4, 8]
     ],
-    key=['B', 'H', 'S', 'BT', 'IS_VARLEN', 'REVERSE'],
+    key=['B', 'H', 'S', 'BT', 'IS_VARLEN', 'REVERSE', 'ALIGNED_SCAN'],
+    prune_configs_by={'early_config_prune': _prune_aligned_vector_scan},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -103,7 +146,30 @@ def chunk_local_cumsum_vector_kernel(
     HAS_SCALE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
+    ALIGNED_SCAN: tl.constexpr = False,
 ):
+    if ALIGNED_SCAN:
+        # Whole chunks and whole feature panels, so no masking is needed. The tile is transposed
+        # so the scan runs along its last axis, which at a given panel width produces the same
+        # prefix sums as the general path and is cheaper here. The 64-bit part of the address is
+        # the chunk base only; every in-chunk offset stays 32-bit.
+        tbase = tl.arange(0, BT) * (H * S)
+        panel = tl.program_id(0)
+        i_t = panel // (H * (S // BS))
+        panel = panel - i_t * (H * (S // BS))
+        base = i_t.to(tl.int64) * (BT * H * S)
+        cols = panel * BS + tl.arange(0, BS)
+        off = cols[:, None] + tbase[None, :]
+        b_s = tl.load(s + base + off).to(tl.float32)
+        if REVERSE:
+            b_o = tl.cumsum(b_s, axis=1, reverse=True)
+        else:
+            b_o = tl.cumsum(b_s, axis=1)
+        if HAS_SCALE:
+            b_o *= scale
+        tl.store(o + base + off, b_o.to(o.dtype.element_ty))
+        return
+
     i_s, i_t = unflatten_program_id(tl.cdiv(S, BS))
     i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
@@ -321,7 +387,16 @@ def chunk_local_cumsum_vector(
     else:
         o = torch.empty_like(g, dtype=output_dtype or g.dtype)
 
+    aligned_scan = _aligned_vector_scan(
+        g=g,
+        chunk_size=BT,
+        cu_seqlens=cu_seqlens,
+        use_graph=use_graph,
+    )
+
     def grid(meta):
+        if aligned_scan:
+            return (triton.cdiv(meta['S'], meta['BS']) * NT * B * H,)
         return (triton.cdiv(meta['S'], meta['BS']) * NT, B * H)
 
     # keep cumulative normalizer in fp32
@@ -340,6 +415,7 @@ def chunk_local_cumsum_vector(
         BT=BT,
         REVERSE=reverse,
         USE_GRAPH=use_graph,
+        ALIGNED_SCAN=aligned_scan,
     )
     return o
 
