@@ -22,6 +22,7 @@ from fla.utils import (
     IS_GATHER_SUPPORTED,
     IS_NPU,
     IS_NVIDIA,
+    IS_PPU_V900P,
     IS_TF32_SUPPORTED,
     TRITON_ABOVE_3_6_0,
     autotune_cache_kwargs,
@@ -50,7 +51,9 @@ SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if TRITON_ABOVE_3_6_0 and not IS
         for BK in [32, 64]
         for num_warps in [1, 2, 4]
     ],
-    key=["H", "HV", "K", "BT", "BC", "NC"],
+    # The head-major order changes the program's memory walk, so it has to take part in the
+    # autotune cache key.
+    key=["H", "HV", "K", "BT", "BC", "NC"] + (['HEAD_MAJOR'] if IS_PPU_V900P else []),
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -76,6 +79,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     IS_VARLEN: tl.constexpr,
     USE_SAFE_GATE: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
+    HEAD_MAJOR: tl.constexpr = False,
 ):
     """
     Fused kernel: compute inter-subchunk Akk + solve_tril in one pass.
@@ -89,7 +93,10 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     5. Computes merged Akk_inv
     6. Writes Akk_inv to Akk
     """
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    if HEAD_MAJOR:
+        i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    else:
+        i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
 
@@ -876,6 +883,12 @@ def chunk_kda_fwd_intra(
     # Separate fp32 buffer for diagonal 16x16 blocks (for precision in solve_tril)
     Akkd = torch.empty(B, T, HV, BC, device=k.device, dtype=torch.float32)
 
+    # Sweeping the head index fastest keeps the concurrently resident blocks inside one
+    # contiguous token range of q/k/g instead of one head's whole column, so their loads
+    # and stores walk memory in address order. That only pays off once there are enough
+    # heads to fill the machine; at TP=2 head counts the chunk-major order measures faster.
+    head_major = IS_PPU_V900P and cu_seqlens is None and HV >= 64
+
     if safe_gate:
         grid = (NT, NC, B * HV)
         BK = triton.next_power_of_2(K)
@@ -916,7 +929,7 @@ def chunk_kda_fwd_intra(
         )
 
     # Step 2: Fused inter + solve_tril (works for both fixed-len and varlen)
-    grid = (NT, B * HV)
+    grid = (B * HV, NT) if head_major else (NT, B * HV)
     chunk_kda_fwd_kernel_inter_solve_fused[grid](
         q=q,
         k=k,
@@ -937,6 +950,7 @@ def chunk_kda_fwd_intra(
         NC=NC,
         USE_SAFE_GATE=safe_gate,
         USE_GRAPH=use_graph,
+        HEAD_MAJOR=head_major,
     )
     w, u, qg, kg = recompute_w_u_fwd(
         k=k,
