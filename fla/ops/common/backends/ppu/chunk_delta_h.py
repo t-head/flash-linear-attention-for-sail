@@ -426,22 +426,16 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             if K > 3*BK:
                 b_h4 *= b_g_last
 
-        if USE_GK:
+        if USE_GK and not fast_state:
             o_k1 = tl.arange(0, BK)
-            if fast_state:
-                b_gk_last1 = gate_lo
-            else:
-                b_gk_last1 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k1, mask=(o_k1 < K), other=0.).to(tl.float32)
+            b_gk_last1 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k1, mask=(o_k1 < K), other=0.).to(tl.float32)
             if STATE_V_FIRST:
                 b_h1 *= exp2(b_gk_last1)[None, :]
             else:
                 b_h1 *= exp2(b_gk_last1)[:, None]
             if K > BK:
                 o_k2 = BK + o_k1
-                if fast_state:
-                    b_gk_last2 = gate_hi
-                else:
-                    b_gk_last2 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k2, mask=(o_k2 < K), other=0.).to(tl.float32)
+                b_gk_last2 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k2, mask=(o_k2 < K), other=0.).to(tl.float32)
                 if STATE_V_FIRST:
                     b_h2 *= exp2(b_gk_last2)[None, :]
                 else:
@@ -462,25 +456,39 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                     b_h4 *= exp2(b_gk_last4)[:, None]
         # Delay the b_v cast into each dot: the aiu path feeds DT_K-typed blocks straight
         # in, and per-dot casts avoid a full-tile conversion of an already-loaded value.
-        if USE_AIU and K % BK == 0:
-            b_k = tl.aiu_load(k, (0, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
+        if fast_state:
+            # Stack the two independent state rows so one matrix commit updates both.
+            # The reduction still runs over BT in the same order, only M grows.
+            state_k = tl.arange(0, K)
+            if USE_AIU:
+                pair_k = tl.aiu_load(k, (0, t_aiu), (K, BT), (H*K, T), DT_K, (0, 1))
+            else:
+                pair_k = tl.load(k + o_t[None, :] * (H*K) + state_k[:, None], mask=m_t[None, :], other=0.0)
+            decay = tl.join(b_h1 * exp2(gate_lo)[:, None], b_h2 * exp2(gate_hi)[:, None])
+            decay = tl.permute(decay, (2, 0, 1))
+            next_state = tl.dot(pair_k, b_v.to(DT_K), tl.reshape(decay, (K, BV)))
+            state_tile = tl.permute(tl.reshape(next_state, (2, BK, BV)), (1, 2, 0))
+            b_h1, b_h2 = tl.split(state_tile)
         else:
-            p_k = k + o_k1[:, None] + o_t[None, :] * (H*K)
-            b_k = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
-        if STATE_V_FIRST:
-            b_h1 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
-        else:
-            b_h1 = tl.dot(b_k, b_v.to(DT_K), b_h1)
-        if K > BK:
             if USE_AIU and K % BK == 0:
-                b_k = tl.aiu_load(k, (BK, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
+                b_k = tl.aiu_load(k, (0, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
             else:
-                p_k = k + o_k2[:, None] + o_t[None, :] * (H*K)
-                b_k = tl.load(p_k, mask=m_k2[:, None] & m_t[None, :], other=0.0)
+                p_k = k + o_k1[:, None] + o_t[None, :] * (H*K)
+                b_k = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
             if STATE_V_FIRST:
-                b_h2 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
+                b_h1 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
             else:
-                b_h2 = tl.dot(b_k, b_v.to(DT_K), b_h2)
+                b_h1 = tl.dot(b_k, b_v.to(DT_K), b_h1)
+            if K > BK:
+                if USE_AIU and K % BK == 0:
+                    b_k = tl.aiu_load(k, (BK, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
+                else:
+                    p_k = k + o_k2[:, None] + o_t[None, :] * (H*K)
+                    b_k = tl.load(p_k, mask=m_k2[:, None] & m_t[None, :], other=0.0)
+                if STATE_V_FIRST:
+                    b_h2 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
+                else:
+                    b_h2 = tl.dot(b_k, b_v.to(DT_K), b_h2)
         if K > 2*BK:
             if USE_AIU and K % BK == 0:
                 b_k = tl.aiu_load(k, (2*BK, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
