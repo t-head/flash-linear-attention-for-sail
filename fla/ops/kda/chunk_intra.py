@@ -18,6 +18,7 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2, gather, unflatten_program_id
+from fla.ops.utils.ppu import _aiu_enabled_for
 from fla.utils import (
     IS_GATHER_SUPPORTED,
     IS_NPU,
@@ -708,7 +709,7 @@ def chunk_kda_bwd_kernel_intra(
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=["BT", "BC", "HV"],
+    key=["BT", "BC", "HV"] + (['USE_AIU'] if IS_PPU_V900P else []),
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -733,6 +734,7 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     GATE_SHIFT: tl.constexpr,
     USE_GATHER: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
+    USE_AIU: tl.constexpr = False,
 ):
     i_t, i_i, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
@@ -771,9 +773,17 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
 
     p_beta = beta + o_c * HV
 
-    b_q = tl.load(p_q, mask=m_ck, other=0.0)
-    b_k = tl.load(p_k, mask=m_ck, other=0.0)
-    b_g = tl.load(p_g, mask=m_ck, other=0.0)
+    if USE_AIU:
+        # aiu_load clamps rows only and its BK-wide column block walks the physical row
+        # stride, so the caller only enables it for full sub-chunks with K tiling into BK.
+        t_aiu = i_ti.to(tl.int32)
+        b_q = tl.aiu_load(q, (t_aiu, 0), (BC, BK), (T, H*K), q.dtype.element_ty, (1, 0))
+        b_k = tl.aiu_load(k, (t_aiu, 0), (BC, BK), (T, H*K), k.dtype.element_ty, (1, 0))
+        b_g = tl.aiu_load(g, (t_aiu, 0), (BC, BK), (T, HV*K), g.dtype.element_ty, (1, 0))
+    else:
+        b_q = tl.load(p_q, mask=m_ck, other=0.0)
+        b_k = tl.load(p_k, mask=m_ck, other=0.0)
+        b_g = tl.load(p_g, mask=m_ck, other=0.0)
     b_beta = tl.load(p_beta, mask=m_c, other=0.0)
     if USE_GATHER:
         b_gn = gather(b_g, tl.zeros([1, BK], dtype=tl.int16), axis=0)
@@ -895,6 +905,10 @@ def chunk_kda_fwd_intra(
     if safe_gate:
         grid = (NT, NC, B * HV)
         BK = triton.next_power_of_2(K)
+        # Staging the read-once q/k/g tiles through the AIU is only safe when every
+        # sub-chunk is full (aiu_load clamps rows but has no row mask) and the BK-wide
+        # column block stays inside this head's slice of the row.
+        use_aiu = _aiu_enabled_for(q, k, gk) and cu_seqlens is None and T % BT == 0 and K % BK == 0
         chunk_kda_fwd_kernel_intra_sub_chunk[grid](
             q=q,
             k=k,
@@ -915,6 +929,7 @@ def chunk_kda_fwd_intra(
             GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.) * RCP_LN2,
             USE_GATHER=IS_GATHER_SUPPORTED,
             USE_GRAPH=use_graph,
+            USE_AIU=use_aiu,
         )
     else:
         Aqk, Akkd = chunk_kda_fwd_intra_token_parallel(
