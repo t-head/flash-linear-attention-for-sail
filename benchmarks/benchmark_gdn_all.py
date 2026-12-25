@@ -123,6 +123,7 @@ import argparse
 import contextlib
 import glob
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -859,6 +860,11 @@ def _track_compilation(triton):
 
 def cmd_bench(args):
     """Worker: measure one arm over the grid and write a JSON (needs torch)."""
+    if args.pin_json and args.warmup < 1:
+        # The launch that puts a key into the cache runs the tuner's own draw, so
+        # without a warm-up that draw would be a timed launch the record calls pinned.
+        print("[pins] a pinned worker needs --warmup >= 1", flush=True)
+        return 3
     import torch
     os.environ.pop("FLA_CI_ENV", None)
     # the worker may be started with cwd=<repo>; never trust a relative --out
@@ -1297,11 +1303,6 @@ def _fla_symbols(rec):
             if is_fla_kernel(sym):
                 out.append((phase, sym))
     return out
-
-
-def _fla_labels(rec):
-    """The judged (phase, label) rows of a record."""
-    return {(phase, short(sym)) for phase, sym in _fla_symbols(rec)}
 
 
 def _part_ok(v):
@@ -2055,14 +2056,17 @@ def install_pins(path):
     imported on first use, inside the measurement, so a per-instance wrap would
     miss exactly those.
 
-    Every launch is checked rather than only the one that first filled the cache:
-    a tuner that reloads a config of its own between launches would otherwise run
-    its own pick while the record still claims a matched one.
+    Every launch is pinned before it runs and checked after it, rather than only
+    the one that first filled the cache: fla's CachedAutotuner reloads a config of
+    its own before every launch under FLA_CACHE_MODE=always, and a tuner that ran
+    its own pick while the record still claimed a matched one is exactly what this
+    pass exists to rule out. A tuner no pin names is recorded as unpinned rather
+    than passing unnoticed.
     """
     import triton
     from triton.runtime.autotuner import Autotuner
     pins = _read_json(path)
-    state = dict(applied={}, skipped=[], seen={}, tags={})
+    state = dict(applied={}, skipped=[], tags={})
     held = {}
 
     def note(msg):
@@ -2071,51 +2075,96 @@ def install_pins(path):
         if msg not in state["skipped"]:
             state["skipped"].append(msg)
 
-    def force(tuner, wanted, name):
+    def mark(tag, value):
+        # A launch that ran something other than its pin has already happened, so
+        # a later launch that sits on the pin again does not clear it.
+        if value == "pinned" and state["tags"].get(tag, "").startswith("violated"):
+            return
+        state["tags"][tag] = value
+
+    def on_pin(cfg, want, ident):
+        return cfg is held.get(ident) or all(_cfg_fields(cfg).get(k) == want.get(k)
+                                             for k in PIN_FIELDS)
+
+    def pin(tuner, key, want, tag, ident):
+        """Put one key on its pin; a pin that cannot be installed is a report line."""
+        if want.get("hooks"):
+            mark(tag, "skipped: the recorded config carries a hook")
+            note(f"{tag}: the recorded config carries a hook")
+            return False
+        try:
+            cfg = _pinned_config(tuner, want, triton)
+        except Exception as e:  # noqa: BLE001 - an unusable pin is a report line
+            mark(tag, f"skipped: {type(e).__name__}: {e}")
+            note(f"{tag}: {type(e).__name__}: {e}")
+            return False
+        tuner.cache[key] = cfg
+        held[ident] = cfg
+        state["applied"][tag] = _cfg_fields(cfg)
+        mark(tag, "pinned")
+        return True
+
+    def pin_before(tuner, wanted, name):
+        """Put every key this tuner holds on its pin; return what the launch runs on."""
+        armed = {}
         for key in list(tuner.cache):
             tag = f"{name}|{repr(key)}"
             want = wanted.get(repr(key))
             if want is None:
                 state["tags"][tag] = "unpinned"
                 continue
-            violated = False
-            # Two tuners can wrap functions of the same name, so what was already
-            # decided is remembered per tuner rather than per tag.
+            # Two tuners can wrap functions of the same name, so what was
+            # installed is remembered per tuner rather than per tag.
             ident = f"{id(tuner)}|{tag}"
-            if state["seen"].get(ident):
-                cur = tuner.cache[key]
-                if cur is held.get(ident) or all(_cfg_fields(cur).get(k) == want.get(k)
-                                                 for k in PIN_FIELDS):
-                    continue
-                violated = True
+            if on_pin(tuner.cache[key], want, ident) or pin(tuner, key, want, tag, ident):
+                armed[ident] = (key, want, tag)
+        return armed
+
+    def pin_after(tuner, wanted, name, armed):
+        """Check the launch left every pinned key on its pin, then pin what it added."""
+        for ident, (key, want, tag) in armed.items():
+            cfg = tuner.cache.get(key)
+            if cfg is not None and on_pin(cfg, want, ident):
+                continue
+            mark(tag, "violated: the tuner's cache no longer held the pinned config")
+            note(f"{tag}: the tuner's cache no longer holds the pinned config")
+        for key in list(tuner.cache):
+            tag = f"{name}|{repr(key)}"
+            want = wanted.get(repr(key))
+            if want is None:
+                state["tags"][tag] = "unpinned"
+                continue
+            ident = f"{id(tuner)}|{tag}"
+            if ident in armed:
+                continue
+            # A key that was pinned before and is gone from the cache has drawn
+            # again on this launch; one that was never pinned is on its first.
+            if ident in held:
+                mark(tag, "violated: the tuner's cache no longer held the pinned config")
                 note(f"{tag}: the tuner's cache no longer holds the pinned config")
-            state["seen"][ident] = True
-            if want.get("hooks"):
-                state["tags"][tag] = "skipped: the recorded config carries a hook"
-                note(f"{tag}: the recorded config carries a hook")
-                continue
-            try:
-                cfg = _pinned_config(tuner, want, triton)
-            except Exception as e:  # noqa: BLE001 - an unusable pin is a report line
-                state["tags"][tag] = f"skipped: {type(e).__name__}: {e}"
-                note(f"{tag}: {type(e).__name__}: {e}")
-                continue
-            tuner.cache[key] = cfg
-            held[ident] = cfg
-            state["applied"][tag] = _cfg_fields(cfg)
-            state["tags"][tag] = ("violated: the tuner's cache no longer held the pinned "
-                                  "config" if violated else "pinned")
+            pin(tuner, key, want, tag, ident)
 
     if not getattr(Autotuner, "_fla_pinned", False):
         orig = Autotuner.run
 
         def run(self, *a, **kw):
-            out = orig(self, *a, **kw)
             fn = _tuner_fn(self)
-            wanted = pins.get(fn.__name__) if fn is not None else None
-            if wanted:
-                force(self, wanted, fn.__name__)
-            return out
+            name = fn.__name__ if fn is not None else "<unnamed>"
+            wanted = pins.get(name)
+            if wanted is None:
+                out = orig(self, *a, **kw)
+                # No pin names this tuner, so nothing could be enforced: the keys
+                # it launched are recorded rather than passing for matched ones.
+                # A single-candidate tuner has no draw to record.
+                if len(getattr(self, "configs", ())) > 1:
+                    for key in list(self.cache):
+                        state["tags"][f"{name}|{repr(key)}"] = "unpinned"
+                return out
+            armed = pin_before(self, wanted, name)
+            try:
+                return orig(self, *a, **kw)
+            finally:
+                pin_after(self, wanted, name, armed)
 
         Autotuner.run = run
         Autotuner._fla_pinned = True
@@ -3137,14 +3186,37 @@ def _speedup_lines(cells):
 COLD_ONLY_FIELDS = frozenset(("compile_s", "compile_count"))
 
 
+def _usable_ms(v):
+    """A number a verdict can be built on: finite, above zero, and not a flag."""
+    return (isinstance(v, (int, float)) and not isinstance(v, bool)
+            and math.isfinite(v) and v > 0)
+
+
+def _judged_values(rec):
+    """Every number the verdict reads out of one point record, by the name it reads it under.
+
+    A phase cell reads a field of its container and a kernel cell reads the rows
+    canon_rows folds onto a label, so a replacement record has to answer for both.
+    """
+    out = {}
+    for phase, (box, key) in PHASE_FIELDS.items():
+        container = rec.get(box)
+        if isinstance(container, dict) and key in container:
+            out[phase] = container[key]
+    for phase in CP_KERNEL_PHASES:
+        for label, row in canon_rows(rec, phase).items():
+            out[f"{phase}/{label}"] = row.get("ms")
+    return out
+
+
 def _apply_confirm(out_dir, sb, so):
     """Swap the config-matched re-measurement in for the points it covers.
 
     Returns (points used, notes, what the first verdict was blocked on). A point
     is only replaced when the re-measurement answers the same question: the same
     number of judged sweeps, records carrying at least the fields the sweeps they
-    replace carried, records timing every kernel those sweeps timed, and a point
-    both arms measured in every sweep.
+    replace carried, records timing every kernel and phase those sweeps timed
+    with a usable number, and a point both arms measured in every sweep.
     """
     path = os.path.join(out_dir, "confirm.json")
     if not os.path.exists(path):
@@ -3174,15 +3246,27 @@ def _apply_confirm(out_dir, sb, so):
             notes.append(f"{tag}: a re-measured record is missing a field the judged "
                          f"sweeps carry, so it is not used")
             continue
-        # A record that carries the right fields can still have timed nothing:
-        # an empty profile would drop the blocked kernel's row altogether and
-        # leave the verdict to judge a smaller set of kernels than it blocked on.
-        labels = set()
+        # A record that carries the right fields can still have timed nothing: an
+        # empty profile would drop the blocked kernel's row altogether, and a
+        # phase or a row whose time is not a usable number would leave the verdict
+        # judging a value the re-measurement never measured.
+        judged = {}
         for s in sb + so:
-            labels |= _fla_labels(s[pt])
-        if any(not labels <= _fla_labels(r) for r in b + o):
-            notes.append(f"{tag}: a re-measured record does not time every kernel the "
-                         f"judged sweeps timed, so it is not used")
+            for name, v in _judged_values(s[pt]).items():
+                judged[name] = judged.get(name, False) or _usable_ms(v)
+        thin, unusable = set(), set()
+        for r in b + o:
+            have = _judged_values(r)
+            thin |= set(judged) - set(have)
+            unusable |= {n for n in set(judged) & set(have)
+                         if judged[n] and not _usable_ms(have[n])}
+        if thin:
+            notes.append(f"{tag}: a re-measured record does not time every kernel and "
+                         f"phase the judged sweeps timed, so it is not used")
+            continue
+        if unusable:
+            notes.append(f"{tag}: a re-measured record carries no usable timing for "
+                         f"{', '.join(sorted(unusable))}, so it is not used")
             continue
         for i in range(len(sb)):
             sb[i][pt] = b[i]

@@ -169,6 +169,46 @@ def test_no_gate_confirm_keeps_the_measured_verdict(tmp_path):
     assert "confirm" not in json.loads((tmp_path / "gate.json").read_text())
 
 
+def test_a_confirm_record_missing_a_judged_phase_is_not_used(tmp_path):
+    _write_grids(tmp_path, 1.5)
+    _write_confirm(tmp_path, 1.0, 1.0)
+    payload = json.loads((tmp_path / "confirm.json").read_text())
+    for row in payload["points"][0]["base"]:
+        row["e2e"].pop("total")
+    (tmp_path / "confirm.json").write_text(json.dumps(payload))
+    assert gate.run_gate(_args(tmp_path)) == 2
+    notes = json.loads((tmp_path / "gate.json").read_text())["confirm"]["notes"]
+    assert "does not time every kernel and phase" in notes[0]
+
+
+def test_a_confirm_record_whose_phase_is_not_a_number_is_not_used(tmp_path):
+    # A NaN never compares greater than a margin, so a phase the re-measurement
+    # never measured would read as "no regression" rather than as a missing value.
+    _write_grids(tmp_path, 1.5)
+    _write_confirm(tmp_path, 1.0, 1.0)
+    payload = json.loads((tmp_path / "confirm.json").read_text())
+    for row in payload["points"][0]["opt"]:
+        row["e2e"]["total"] = float("nan")
+    (tmp_path / "confirm.json").write_text(json.dumps(payload))
+    assert gate.run_gate(_args(tmp_path)) == 2
+    notes = json.loads((tmp_path / "gate.json").read_text())["confirm"]["notes"]
+    assert "no usable timing for total" in notes[0]
+
+
+def test_a_confirm_record_whose_kernel_row_has_no_time_is_not_used(tmp_path):
+    # kernel_gain_rows drops a row it cannot pair, so the blocked regression
+    # would disappear from the re-judged verdict instead of being measured again.
+    _write_grids(tmp_path, 1.5)
+    _write_confirm(tmp_path, 1.0, 1.0)
+    payload = json.loads((tmp_path / "confirm.json").read_text())
+    for row in payload["points"][0]["base"]:
+        row["profile"]["bwd"][BWD_K]["ms"] = 0
+    (tmp_path / "confirm.json").write_text(json.dumps(payload))
+    assert gate.run_gate(_args(tmp_path)) == 2
+    notes = json.loads((tmp_path / "gate.json").read_text())["confirm"]["notes"]
+    assert f"no usable timing for bwd/{BWD_SHORT}" in notes[0]
+
+
 # ------------------------------------------------------------ the evidence side
 
 
@@ -633,6 +673,80 @@ def test_a_recorded_config_with_a_hook_is_not_pinned(tmp_path, monkeypatch):
     assert tuner.used == [own, own]
     assert state["applied"] == {}
     assert "carries a hook" in state["skipped"][0]
+
+
+def test_a_config_reloaded_before_the_launch_still_runs_the_pin(tmp_path, monkeypatch):
+    # fla's CachedAutotuner reloads a config of its own before every launch under
+    # FLA_CACHE_MODE=always, outside the tuner this wraps, so pinning only after
+    # the launch would leave the measured launch on fla's pick.
+    own, wanted = _Cfg({"BLOCK_SIZE": 64}, num_stages=2), _Cfg({"BLOCK_SIZE": 64}, num_stages=4)
+    Autotuner = _fake_triton(monkeypatch)
+    state = gate.install_pins(_pins_file(tmp_path, {BWD_K: {"('k',)": gate._cfg_fields(wanted)}}))
+
+    class _OuterReloading(Autotuner):
+        def run(self, *args, **kwargs):
+            self.cache[("k",)] = self.configs[0]
+            return super().run(*args, **kwargs)
+
+    tuner = _OuterReloading(BWD_K, [own])
+    tuner.run()
+    tuner.run()
+    assert [gate._cfg_fields(c) for c in tuner.used] == [gate._cfg_fields(wanted)] * 2
+    assert state["tags"][f"{BWD_K}|('k',)"] == "pinned"
+    assert state["skipped"] == []
+
+
+def test_a_launch_that_leaves_the_pin_gone_is_recorded_as_violated(tmp_path, monkeypatch):
+    # The key is no longer in the cache to look at after the launch, so checking
+    # only what the cache still holds would read the run as pinned.
+    own, wanted = _Cfg({"BLOCK_SIZE": 64}, num_stages=2), _Cfg({"BLOCK_SIZE": 64}, num_stages=4)
+
+    class _ForgettingTuner(_Tuner):
+        def run(self, *args, **kwargs):
+            out = super().run(*args, **kwargs)
+            if len(self.used) > 1:
+                self.cache.pop(("k",), None)
+            return out
+
+    Autotuner = _fake_triton(monkeypatch, _ForgettingTuner)
+    tuner = Autotuner(BWD_K, [own])
+    state = gate.install_pins(_pins_file(tmp_path, {BWD_K: {"('k',)": gate._cfg_fields(wanted)}}))
+    tuner.run()
+    assert state["tags"][f"{BWD_K}|('k',)"] == "pinned"
+    tuner.run()
+    assert gate._cfg_fields(tuner.used[1]) == gate._cfg_fields(wanted)
+    assert state["tags"][f"{BWD_K}|('k',)"].startswith("violated")
+
+
+def test_a_tuner_no_pin_names_is_recorded_as_unpinned(tmp_path, monkeypatch):
+    own = _Cfg({"BLOCK_SIZE": 64})
+    Autotuner = _fake_triton(monkeypatch)
+    tuner = Autotuner("other_kernel", [own, _Cfg({"BLOCK_SIZE": 32})])
+    state = gate.install_pins(_pins_file(tmp_path, {BWD_K: {"('k',)": gate._cfg_fields(own)}}))
+    tuner.run()
+    assert state["tags"]["other_kernel|('k',)"] == "unpinned"
+    assert state["applied"] == {}
+
+
+def test_a_single_candidate_tuner_no_pin_names_has_no_draw_to_record(tmp_path, monkeypatch):
+    own = _Cfg({"BLOCK_SIZE": 64})
+    Autotuner = _fake_triton(monkeypatch)
+    tuner = Autotuner("other_kernel", [own])
+    state = gate.install_pins(_pins_file(tmp_path, {BWD_K: {"('k',)": gate._cfg_fields(own)}}))
+    tuner.run()
+    assert state["tags"] == {}
+    assert state["applied"] == {}
+
+
+def test_a_pinned_worker_needs_a_warm_up(tmp_path):
+    # The launch that puts a key into the cache runs the tuner's own draw, so a
+    # worker with no warm-up would time that draw and still report pinned keys.
+    args = gate.build_parser().parse_args([
+        "--mode", "bench", "--out", str(tmp_path / "worker.json"),
+        "--pin-json", str(_pins_file(tmp_path, {BWD_K: {"('k',)": {}}})), "--warmup", "0",
+    ])
+    assert gate.cmd_bench(args) == 3
+    assert not (tmp_path / "worker.json").exists()
 
 
 def test_pinned_config_prefers_the_tuners_own_candidate(tmp_path, monkeypatch):
