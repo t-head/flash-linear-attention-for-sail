@@ -220,6 +220,15 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
     b_dA = tl.zeros([BT, BT], dtype=tl.float32)
     b_db = tl.zeros([BT], dtype=tl.float32)
 
+    NV: tl.constexpr = tl.cdiv(V, BV)
+    if NV == 1:
+        # a single v tile is independent of the key tile, so load it once instead of once per key tile
+        o_v0 = tl.arange(0, BV)
+        m_tv0 = m_t[:, None] & (o_v0[None, :] < V)
+        b_v_new_0 = tl.load(v_new + o_t[:, None] * (HV*V) + o_v0[None, :], mask=m_tv0, other=0.0)
+        b_do_0 = tl.load(do + o_t[:, None] * (HV*V) + o_v0[None, :], mask=m_tv0, other=0.0)
+        b_dv_0 = tl.load(dv + o_t[:, None] * (HV*V) + o_v0[None, :], mask=m_tv0, other=0.0)
+
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
@@ -242,23 +251,22 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
             o_v = i_v * BV + tl.arange(0, BV)
             m_tv = m_t[:, None] & (o_v[None, :] < V)
             m_h = (o_v[:, None] < V) & m_k[None, :]
-            p_v_new = v_new + o_t[:, None] * (HV*V) + o_v[None, :]
-            p_do = do + o_t[:, None] * (HV*V) + o_v[None, :]
             if STATE_V_FIRST:
                 p_h = h + o_v[:, None] * K + o_k[None, :]
                 p_dh = dh + o_v[:, None] * K + o_k[None, :]
             else:
                 p_h = h + o_v[:, None] + o_k[None, :] * V
                 p_dh = dh + o_v[:, None] + o_k[None, :] * V
-            p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
             # [BT, BV]
-            b_v_new = tl.load(p_v_new, mask=m_tv, other=0.0)
-            b_do = tl.load(p_do, mask=m_tv, other=0.0)
+            if NV == 1:
+                b_v_new, b_do, b_dv = b_v_new_0, b_do_0, b_dv_0
+            else:
+                b_v_new = tl.load(v_new + o_t[:, None] * (HV*V) + o_v[None, :], mask=m_tv, other=0.0)
+                b_do = tl.load(do + o_t[:, None] * (HV*V) + o_v[None, :], mask=m_tv, other=0.0)
+                b_dv = tl.load(dv + o_t[:, None] * (HV*V) + o_v[None, :], mask=m_tv, other=0.0)
             # [BV, BK]
             b_h = tl.load(p_h, mask=m_h, other=0.0)
             b_dh = tl.load(p_dh, mask=m_h, other=0.0)
-            # [BT, BV]
-            b_dv = tl.load(p_dv, mask=m_tv, other=0.0)
 
             b_dgk += tl.sum(b_h * b_dh, axis=0)
             b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
