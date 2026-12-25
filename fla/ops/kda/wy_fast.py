@@ -319,6 +319,11 @@ def recompute_w_u_fwd(
     BT = A.shape[-1]
     BK = 64
     BV = 64
+    m890_fw = _m890_wy_fwd(k, v, gk, cu_seqlens, chunk_indices, use_graph, BT)
+    if m890_fw:
+        # V=128 fits one tile, so u is a single [BT, V] dot instead of two, which
+        # measures faster than splitting it on ZW-M890P.
+        BV = 128
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
@@ -350,7 +355,7 @@ def recompute_w_u_fwd(
         BK=BK,
         BV=BV,
         USE_GRAPH=use_graph,
-        M890_FW=_m890_wy_fwd(k, v, gk, cu_seqlens, chunk_indices, use_graph, BT),
+        M890_FW=m890_fw,
     )
     return w, u, qg, kg
 
