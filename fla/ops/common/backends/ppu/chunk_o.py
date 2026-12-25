@@ -144,14 +144,14 @@ def chunk_fwd_kernel_o(
             b_h = tl.load(p_h, mask=m_h, other=0.0)
 
         # overlap the independent QK product with the state load
-        if QK_FIRST or DENSE_ROWS:
+        if QK_FIRST:
             b_A = tl.dot(b_q, b_k, b_A)
         # [BT, BK] @ [BK, BV] -> [BT, BV]
         if STATE_V_FIRST:
             b_o = tl.dot(b_q, tl.trans(b_h), b_o)
         else:
             b_o = tl.dot(b_q, b_h, b_o)
-        if not QK_FIRST and not DENSE_ROWS:
+        if not QK_FIRST:
             b_A = tl.dot(b_q, b_k, b_A)
 
     if USE_G:

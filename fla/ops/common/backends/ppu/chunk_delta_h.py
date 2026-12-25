@@ -331,7 +331,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         and CARRY_V and BV == 16 and USE_G and not USE_GK
     )
 
-    MID_VALUE: tl.constexpr = MID_RECOMPUTE or SHORT_PANEL or (PAIR_NARROW and not STORE_FINAL_STATE)
+    MID_VALUE: tl.constexpr = MID_RECOMPUTE or SHORT_PANEL or (PAIR_NARROW and PAIR_REPLAY and not STORE_FINAL_STATE)
     STAGE_RECOMPUTE: tl.constexpr = (
         _ON_M890 and GROUPED_STATE and not STORE_FINAL_STATE and HV > 4 and HV < 8
         and USE_AIU and BK == 128 and BV == 16 and USE_G and not USE_GK
