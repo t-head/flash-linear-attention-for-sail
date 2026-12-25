@@ -47,9 +47,12 @@ SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if TRITON_ABOVE_3_6_0 and not IS
 })
 @fla_cache_autotune(
     configs=[
-        triton.Config({'BK': BK}, num_warps=num_warps)
+        triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
         for BK in [32, 64]
         for num_warps in [1, 2, 4]
+        # The K loop is short and load bound, so let the pipeliner look for a depth that
+        # overlaps the sub-chunk tile loads better than the default.
+        for num_stages in ([2, 3, 4] if IS_PPU_V900P else [3])
     ],
     # The head-major order changes the program's memory walk, so it has to take part in the
     # autotune cache key.
