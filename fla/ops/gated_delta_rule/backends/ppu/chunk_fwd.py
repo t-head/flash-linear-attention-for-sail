@@ -76,6 +76,11 @@ else:
         for num_warps in [1, 2, 4]
     ]
 
+# narrow key tiles can hold all four masked sub-chunks
+_MASKED_KKT_MAX_BK = tl.constexpr(32 if IS_PPU_M890 else 64 if IS_PPU_810E else 0)
+_BATCH_DIAGONALS = tl.constexpr(IS_PPU_M890)
+_ON_810E = tl.constexpr(IS_PPU_810E)
+
 # M890P: heads on the fastest grid axis run the GQA-group heads sharing a k tile
 # back-to-back. The launcher reads this same constant so the grid cannot drift.
 _SWAP_GRID = tl.constexpr(IS_PPU_M890)
@@ -137,6 +142,50 @@ def _tril_inverse_neumann(b_A, m_I, BC: tl.constexpr, PRECISION: tl.constexpr):
     return b_X
 
 
+@triton.jit
+def _paired_tril_inverse(a, b, m_I, BC: tl.constexpr, PRECISION: tl.constexpr):
+    """Solve adjacent blocks with the same two half-block inverses as _tril_inverse_neumann."""
+    half: tl.constexpr = BC // 2
+    i = tl.arange(0, BC)
+    lower = (i[:, None] >= half) & (i[None, :] < half)
+    pair = tl.permute(tl.join(a, b), (2, 0, 1))
+    n = -pair + tl.where(lower, pair, 0.)
+    p = n + m_I
+    n2 = tl.dot(n, n, input_precision=PRECISION)
+    # stack the two products that share N^2 as their right operand
+    stack = tl.reshape(tl.permute(tl.join(n2, p), (0, 3, 1, 2)), (2, 2 * BC, BC))
+    products = tl.dot(stack, n2, input_precision=PRECISION)
+    n4, pn2 = tl.split(tl.permute(tl.reshape(products, (2, 2, BC, BC)), (0, 2, 3, 1)))
+    p = p + pn2
+    diag = p + tl.dot(p, n4, input_precision=PRECISION)
+
+    # pack the corrections on the diagonal to keep the two solves independent
+    left, right = tl.split(tl.permute(tl.reshape(diag, (2, 2, half, 2, half)), (0, 2, 4, 1, 3)))
+    x00, _ = tl.split(left)
+    _, x11 = tl.split(right)
+    left, _ = tl.split(tl.permute(tl.reshape(pair, (2, 2, half, 2, half)), (0, 2, 4, 1, 3)))
+    _, a10 = tl.split(left)
+    operands = (x11, a10, x00)
+    packed = ()
+    on_diag = (i[:, None] // half) == (i[None, :] // half)
+    for j in tl.static_range(3):
+        block = operands[j]
+        tile = tl.reshape(tl.permute(tl.join(block, block), (0, 1, 3, 2)), (BC, BC))
+        packed += (tl.where(on_diag, tile, 0.),)
+    prod = tl.dot(packed[0], packed[1], input_precision=PRECISION)
+    corr = tl.dot(prod, packed[2], input_precision=PRECISION)
+
+    # restore the lower-left block of each inverse
+    left, right = tl.split(tl.permute(tl.reshape(corr, (2, half, 2, half)), (1, 3, 0, 2)))
+    first, _ = tl.split(left)
+    _, second = tl.split(right)
+    both = tl.permute(tl.join(first, second), (2, 0, 1))
+    cols = tl.permute(tl.join(both, both), (0, 1, 3, 2))
+    rows = tl.permute(tl.join(cols, cols), (0, 4, 1, 2, 3))
+    inverse = diag - tl.where(lower, tl.reshape(rows, (2, BC, BC)), 0.)
+    return tl.split(tl.permute(inverse, (1, 2, 0)))
+
+
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
@@ -192,8 +241,17 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
+    CHUNK_GATES: tl.constexpr = (
+        _ON_810E and HV == 4 and H == 2 and USE_G and K == 128 and BT == 64 and BC == 16
+        and BK == 32 and k.dtype.element_ty == tl.bfloat16 and A.dtype.element_ty == tl.bfloat16
+    )
     if i_t * BT >= T:
         return
+
+    if CHUNK_GATES:
+        bos += i_t * BT
+        T -= i_t * BT
+        i_t = 0
 
     i_tc0 = i_t * BT
     i_tc1 = i_t * BT + BC
@@ -210,30 +268,53 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     m_tc3 = (i_tc3 + o_i) < T
 
     # load beta for each sub-chunk
-    p_b0 = beta + bos * HV + i_h + (i_tc0 + o_i) * HV
-    p_b1 = beta + bos * HV + i_h + (i_tc1 + o_i) * HV
-    p_b2 = beta + bos * HV + i_h + (i_tc2 + o_i) * HV
-    p_b3 = beta + bos * HV + i_h + (i_tc3 + o_i) * HV
-    b_b0 = tl.load(p_b0, mask=m_tc0, other=0.0).to(tl.float32)
-    b_b1 = tl.load(p_b1, mask=m_tc1, other=0.0).to(tl.float32)
-    b_b2 = tl.load(p_b2, mask=m_tc2, other=0.0).to(tl.float32)
-    b_b3 = tl.load(p_b3, mask=m_tc3, other=0.0).to(tl.float32)
+    if CHUNK_GATES:
+        rows = i_tc0 + tl.arange(0, BT)
+        p_tile = beta + bos * HV + i_h + rows * HV
+        values = tl.load(p_tile, mask=rows < T, other=0.0).to(tl.float32)
+        first, last = tl.split(tl.permute(tl.reshape(values, (2, 2, BC)), (2, 1, 0)))
+        b_b0, b_b1 = tl.split(first)
+        b_b2, b_b3 = tl.split(last)
+    else:
+        p_b0 = beta + bos * HV + i_h + (i_tc0 + o_i) * HV
+        p_b1 = beta + bos * HV + i_h + (i_tc1 + o_i) * HV
+        p_b2 = beta + bos * HV + i_h + (i_tc2 + o_i) * HV
+        p_b3 = beta + bos * HV + i_h + (i_tc3 + o_i) * HV
+        b_b0 = tl.load(p_b0, mask=m_tc0, other=0.0).to(tl.float32)
+        b_b1 = tl.load(p_b1, mask=m_tc1, other=0.0).to(tl.float32)
+        b_b2 = tl.load(p_b2, mask=m_tc2, other=0.0).to(tl.float32)
+        b_b3 = tl.load(p_b3, mask=m_tc3, other=0.0).to(tl.float32)
 
     # load gate if used
     if USE_G:
-        p_g0 = g + bos * HV + i_h + (i_tc0 + o_i) * HV
-        p_g1 = g + bos * HV + i_h + (i_tc1 + o_i) * HV
-        p_g2 = g + bos * HV + i_h + (i_tc2 + o_i) * HV
-        p_g3 = g + bos * HV + i_h + (i_tc3 + o_i) * HV
+        if CHUNK_GATES:
+            rows = i_tc0 + tl.arange(0, BT)
+            p_tile = g + bos * HV + i_h + rows * HV
+            values = tl.load(p_tile, mask=rows < T, other=0.0).to(tl.float32)
+            first, last = tl.split(tl.permute(tl.reshape(values, (2, 2, BC)), (2, 1, 0)))
+            b_g0, b_g1 = tl.split(first)
+            b_g2, b_g3 = tl.split(last)
+        else:
+            p_g0 = g + bos * HV + i_h + (i_tc0 + o_i) * HV
+            p_g1 = g + bos * HV + i_h + (i_tc1 + o_i) * HV
+            p_g2 = g + bos * HV + i_h + (i_tc2 + o_i) * HV
+            p_g3 = g + bos * HV + i_h + (i_tc3 + o_i) * HV
 
-        b_g0 = tl.load(p_g0, mask=m_tc0, other=0.0).to(tl.float32)
-        b_g1 = tl.load(p_g1, mask=m_tc1, other=0.0).to(tl.float32)
-        b_g2 = tl.load(p_g2, mask=m_tc2, other=0.0).to(tl.float32)
-        b_g3 = tl.load(p_g3, mask=m_tc3, other=0.0).to(tl.float32)
+            b_g0 = tl.load(p_g0, mask=m_tc0, other=0.0).to(tl.float32)
+            b_g1 = tl.load(p_g1, mask=m_tc1, other=0.0).to(tl.float32)
+            b_g2 = tl.load(p_g2, mask=m_tc2, other=0.0).to(tl.float32)
+            b_g3 = tl.load(p_g3, mask=m_tc3, other=0.0).to(tl.float32)
 
     ############################################################################
     # Step 1: compute all 10 lower-triangular [BC, BC] blocks of K @ K^T
     ############################################################################
+
+    STAGE_KEYS: tl.constexpr = (
+        _ON_810E and USE_G
+        and ((HV == 8 and (H == 2 or H == 4)) or (HV == 16 and H == 4))
+        and K == 128 and BK == 64 and BT == 64 and BC == 16
+        and k.dtype.element_ty == tl.bfloat16 and A.dtype.element_ty == tl.bfloat16
+    )
 
     # 4 diagonal blocks
     b_A00 = tl.zeros([BC, BC], dtype=tl.float32)
@@ -253,29 +334,36 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
         o_k = i_k * BK + tl.arange(0, BK)
         p_k0 = k + (i_tc0 + o_i)[:, None] * (H*K) + o_k[None, :]
         b_k0 = tl.load(p_k0, mask=m_tc0[:, None] & (o_k[None, :] < K), other=0.0)
+        if STAGE_KEYS:
+            b_k1 = tl.load(p_k0 + BC * (H*K), mask=m_tc1[:, None], other=0.0)
+            b_k2 = tl.load(p_k0 + 2 * BC * (H*K), mask=m_tc2[:, None], other=0.0)
+            b_k3 = tl.load(p_k0 + 3 * BC * (H*K), mask=m_tc3[:, None], other=0.0)
         # diagonal block 0
         b_A00 = tl.dot(b_k0, tl.trans(b_k0), b_A00)
 
-        if i_tc1 < T:
-            p_k1 = k + (i_tc1 + o_i)[:, None] * (H*K) + o_k[None, :]
-            b_k1 = tl.load(p_k1, mask=m_tc1[:, None] & (o_k[None, :] < K), other=0.0)
+        if BK <= _MASKED_KKT_MAX_BK or i_tc1 < T:
+            if not STAGE_KEYS:
+                p_k1 = k + (i_tc1 + o_i)[:, None] * (H*K) + o_k[None, :]
+                b_k1 = tl.load(p_k1, mask=m_tc1[:, None] & (o_k[None, :] < K), other=0.0)
             # diagonal block 1
             b_A11 = tl.dot(b_k1, tl.trans(b_k1), b_A11)
             # off-diagonal (1,0)
             b_A10 = tl.dot(b_k1, tl.trans(b_k0), b_A10)
 
-            if i_tc2 < T:
-                p_k2 = k + (i_tc2 + o_i)[:, None] * (H*K) + o_k[None, :]
-                b_k2 = tl.load(p_k2, mask=m_tc2[:, None] & (o_k[None, :] < K), other=0.0)
+            if BK <= _MASKED_KKT_MAX_BK or i_tc2 < T:
+                if not STAGE_KEYS:
+                    p_k2 = k + (i_tc2 + o_i)[:, None] * (H*K) + o_k[None, :]
+                    b_k2 = tl.load(p_k2, mask=m_tc2[:, None] & (o_k[None, :] < K), other=0.0)
                 # diagonal block 2
                 b_A22 = tl.dot(b_k2, tl.trans(b_k2), b_A22)
                 # off-diagonal (2,0), (2,1)
                 b_A20 = tl.dot(b_k2, tl.trans(b_k0), b_A20)
                 b_A21 = tl.dot(b_k2, tl.trans(b_k1), b_A21)
 
-                if i_tc3 < T:
-                    p_k3 = k + (i_tc3 + o_i)[:, None] * (H*K) + o_k[None, :]
-                    b_k3 = tl.load(p_k3, mask=m_tc3[:, None] & (o_k[None, :] < K), other=0.0)
+                if BK <= _MASKED_KKT_MAX_BK or i_tc3 < T:
+                    if not STAGE_KEYS:
+                        p_k3 = k + (i_tc3 + o_i)[:, None] * (H*K) + o_k[None, :]
+                        b_k3 = tl.load(p_k3, mask=m_tc3[:, None] & (o_k[None, :] < K), other=0.0)
                     # diagonal block 3
                     b_A33 = tl.dot(b_k3, tl.trans(b_k3), b_A33)
                     # off-diagonal (3,0), (3,1), (3,2)
@@ -336,10 +424,18 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
 
     m_I = o_i[:, None] == o_i[None, :]
 
-    b_Ai00 = _tril_inverse_neumann(b_A00, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
-    b_Ai11 = _tril_inverse_neumann(b_A11, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
-    b_Ai22 = _tril_inverse_neumann(b_A22, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
-    b_Ai33 = _tril_inverse_neumann(b_A33, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+    PAIR_DIAGONALS: tl.constexpr = (
+        _BATCH_DIAGONALS and BK == 32 and H < HV and HV <= 32 and USE_G and K == 128
+        and BT == 64 and BC == 16 and k.dtype.element_ty == tl.bfloat16 and A.dtype.element_ty == tl.bfloat16
+    )
+    if PAIR_DIAGONALS:
+        b_Ai00, b_Ai11 = _paired_tril_inverse(b_A00, b_A11, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+        b_Ai22, b_Ai33 = _paired_tril_inverse(b_A22, b_A33, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+    else:
+        b_Ai00 = _tril_inverse_neumann(b_A00, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+        b_Ai11 = _tril_inverse_neumann(b_A11, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+        b_Ai22 = _tril_inverse_neumann(b_A22, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
+        b_Ai33 = _tril_inverse_neumann(b_A33, m_I, BC, SOLVE_TRIL_DIAG_PRECISION)
 
     ############################################################################
     # Step 4: block merge -> full (I + A)^{-1}
