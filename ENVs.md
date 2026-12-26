@@ -19,6 +19,7 @@ These switches control registered implementations. Unavailable backends and unsu
 | `FLA_DISABLE_BACKEND_DISPATCH` | `0`               | `0` / `1` | Bypass all backend dispatch. Takes precedence over every backend switch below.                      |
 | `FLA_TILELANG`                 | Backend-dependent | `0` / `1` | Enable TileLang implementations when installed. Default enablement depends on the operator and GPU. |
 | `FLA_FLASH_KDA`                | `1`               | `0` / `1` | Enable [FlashKDA](https://github.com/MoonshotAI/FlashKDA) for KDA inference when installed.         |
+| `FLA_FLASH_QLA`                | `1` on NVIDIA SM90/SM100/SM120, `0` on PPU | `0` / `1` | Enable [FlashQLA](https://github.com/QwenLM/FlashQLA) for GDN when installed. On the ZW-M890P PPU it is opt-in: set `1` to route `chunk_gated_delta_rule` to FlashQLA, otherwise the FLA kernels run. |
 
 ### Gluon
 

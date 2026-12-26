@@ -11,12 +11,13 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
 
 from fla.backends import BaseBackend, register
-from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, IS_NVIDIA_SM120
+from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, IS_NVIDIA_SM120, IS_PPU, IS_PPU_M890
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -39,6 +40,9 @@ class FlashQLABackend(BaseBackend):
     SM90/SM100/SM103 run both directions. SM120 (consumer/workstation Blackwell) ships a
     bfloat16 forward kernel only, so it is dispatched exclusively for grad-free bf16 calls
     (inference, frozen weights) and falls back to Triton otherwise.
+
+    The ZW-M890P PPU runs both directions too, but only on request: it dispatches when
+    ``FLA_FLASH_QLA=1`` is set explicitly, and keeps the FLA kernels otherwise.
 
     Disable with ``FLA_FLASH_QLA=0``.
     """
@@ -68,7 +72,17 @@ class FlashQLABackend(BaseBackend):
         cp_context: FLACPContext | None = None,
         **kwargs,
     ) -> tuple[bool, str | None]:
-        if not (IS_NVIDIA_HOPPER or IS_NVIDIA_SM100 or IS_NVIDIA_SM120):
+        if IS_PPU:
+            # The PPU kernels target the ZW-M890P only; the package raises at import on the
+            # other boards. Dispatch is opt-in there so the FLA kernels stay the default.
+            if not IS_PPU_M890:
+                return False, "FlashQLA supports the ZW-M890P PPU only"
+            if os.environ.get("FLA_FLASH_QLA", "0") == "0":
+                return False, "FlashQLA on PPU is opt-in, set FLA_FLASH_QLA=1 to dispatch to it"
+            # `chunk_size` is not forwarded to FlashQLA, which always runs chunk 64.
+            if kwargs.get("chunk_size", 64) != 64:
+                return False, f"FlashQLA on PPU requires chunk_size=64, got {kwargs['chunk_size']}"
+        elif not (IS_NVIDIA_HOPPER or IS_NVIDIA_SM100 or IS_NVIDIA_SM120):
             return False, "FlashQLA requires NVIDIA SM90, SM100/SM103 or SM120"
         if IS_NVIDIA_SM120 and _needs_backward(q, k, v, g, beta, initial_state):
             return False, "FlashQLA on SM120 implements the forward pass only, but an input requires grad"
