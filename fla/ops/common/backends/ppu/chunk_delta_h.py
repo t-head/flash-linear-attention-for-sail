@@ -267,7 +267,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
 
     # The M890P fast paths walk the two 64-wide K groups of the Kimi-K3 head together.
-    fast_state = M890_STATE and BK == 64 and K == 128
+    # A compile-time constant, so no other shape traces the K-wide tiles they build.
+    fast_state: tl.constexpr = M890_STATE and BK == 64 and K == 128
 
     # The chunk recurrence is sequential, so a cold g/v load inside the loop puts
     # its global latency on the critical path every iteration. On the narrow tiles
@@ -290,13 +291,12 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_g_reg = tl.load(p_g0, mask=m_t0, other=0.0).to(tl.float32)
 
     # Carry the last gate row across iterations so its load overlaps the state update.
-    # The carried names are bound here, outside every branch, because the loop body
-    # cannot read a name that was first bound inside a branch above it; the first row
-    # is loaded on i_t == 0 below.
-    gate_cols = tl.arange(0, K)
-    gate_next = tl.zeros([K], dtype=tl.float32)
-    gate_lo = tl.zeros([64], dtype=tl.float32)
-    gate_hi = tl.zeros([64], dtype=tl.float32)
+    # The first row is loaded on i_t == 0 below.
+    if fast_state:
+        gate_cols = tl.arange(0, K)
+        gate_next = tl.zeros([K], dtype=tl.float32)
+        gate_lo = tl.zeros([64], dtype=tl.float32)
+        gate_hi = tl.zeros([64], dtype=tl.float32)
 
     # main recurrence
     for i_t in range(NT):
