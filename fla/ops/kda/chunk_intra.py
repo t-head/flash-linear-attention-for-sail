@@ -709,7 +709,7 @@ def chunk_kda_bwd_kernel_intra(
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=["BT", "BC", "HV"] + (['USE_AIU'] if IS_PPU_V900P else []),
+    key=["BT", "BC", "HV"] + (['USE_AIU', 'FULL'] if IS_PPU_V900P else []),
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -735,6 +735,7 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     USE_GATHER: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
     USE_AIU: tl.constexpr = False,
+    FULL: tl.constexpr = False,
 ):
     i_t, i_i, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
@@ -780,11 +781,15 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
         b_q = tl.aiu_load(q, (t_aiu, 0), (BC, BK), (T, H*K), q.dtype.element_ty, (1, 0))
         b_k = tl.aiu_load(k, (t_aiu, 0), (BC, BK), (T, H*K), k.dtype.element_ty, (1, 0))
         b_g = tl.aiu_load(g, (t_aiu, 0), (BC, BK), (T, HV*K), g.dtype.element_ty, (1, 0))
+    elif FULL:
+        b_q = tl.load(p_q)
+        b_k = tl.load(p_k)
+        b_g = tl.load(p_g)
     else:
         b_q = tl.load(p_q, mask=m_ck, other=0.0)
         b_k = tl.load(p_k, mask=m_ck, other=0.0)
         b_g = tl.load(p_g, mask=m_ck, other=0.0)
-    b_beta = tl.load(p_beta, mask=m_c, other=0.0)
+    b_beta = tl.load(p_beta) if FULL else tl.load(p_beta, mask=m_c, other=0.0)
     if USE_GATHER:
         b_gn = gather(b_g, tl.zeros([1, BK], dtype=tl.int16), axis=0)
     else:
@@ -793,8 +798,12 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
 
     b_gm = (b_g - b_gn).to(tl.float32)
 
-    b_gq = tl.where(m_c[:, None], exp2(b_gm), 0.)
-    b_gk = tl.where(m_c[:, None], exp2(-b_gm), 0.)
+    if FULL:
+        b_gq = exp2(b_gm)
+        b_gk = exp2(-b_gm)
+    else:
+        b_gq = tl.where(m_c[:, None], exp2(b_gm), 0.)
+        b_gk = tl.where(m_c[:, None], exp2(-b_gm), 0.)
 
     b_kgt = tl.trans(b_k * b_gk)
 
@@ -813,19 +822,35 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     m_Akk_st = m_c[:, None] & (o_i[None, :] < BC)
     p_Aqk = Aqk + o_c[:, None] * (HV*BT) + (i_i * BC + o_i)[None, :]
     p_Akk = Akk + o_c[:, None] * (HV*BC) + o_i[None, :]
-    tl.store(p_Aqk, b_Aqk.to(Aqk.dtype.element_ty), mask=m_Aqk_st)
-    tl.store(p_Akk, b_Akk.to(Akk.dtype.element_ty), mask=m_Akk_st)
+    if FULL:
+        tl.store(p_Aqk, b_Aqk.to(Aqk.dtype.element_ty))
+        tl.store(p_Akk, b_Akk.to(Akk.dtype.element_ty))
+    else:
+        tl.store(p_Aqk, b_Aqk.to(Aqk.dtype.element_ty), mask=m_Aqk_st)
+        tl.store(p_Akk, b_Akk.to(Akk.dtype.element_ty), mask=m_Akk_st)
 
     tl.debug_barrier()
 
     b_Ai = -b_Akk
-    for i in range(2, min(BC, T - i_ti)):
-        b_a = -tl.load(Akk + (i_ti + i) * HV*BC + o_i)
-        b_a = tl.where(o_i < i, b_a, 0.)
-        b_a += tl.sum(b_a[:, None] * b_Ai, 0)
-        b_Ai = tl.where((o_i == i)[:, None], b_a, b_Ai)
+    if FULL:
+        # Every sub-chunk is full, so the bound is BC and the substitution unrolls; the
+        # compiler can then issue every row load before the dependent chain.
+        for i in tl.static_range(2, BC):
+            b_a = -tl.load(Akk + (i_ti + i) * HV*BC + o_i)
+            b_a = tl.where(o_i < i, b_a, 0.)
+            b_a += tl.sum(b_a[:, None] * b_Ai, 0)
+            b_Ai = tl.where((o_i == i)[:, None], b_a, b_Ai)
+    else:
+        for i in range(2, min(BC, T - i_ti)):
+            b_a = -tl.load(Akk + (i_ti + i) * HV*BC + o_i)
+            b_a = tl.where(o_i < i, b_a, 0.)
+            b_a += tl.sum(b_a[:, None] * b_Ai, 0)
+            b_Ai = tl.where((o_i == i)[:, None], b_a, b_Ai)
     b_Ai += m_I
-    tl.store(p_Akk, b_Ai.to(Akk.dtype.element_ty), mask=m_Akk_st)
+    if FULL:
+        tl.store(p_Akk, b_Ai.to(Akk.dtype.element_ty))
+    else:
+        tl.store(p_Akk, b_Ai.to(Akk.dtype.element_ty), mask=m_Akk_st)
 
 
 @dispatch('kda')
@@ -909,6 +934,9 @@ def chunk_kda_fwd_intra(
         # sub-chunk is full (aiu_load clamps rows but has no row mask) and the BK-wide
         # column block stays inside this head's slice of the row.
         use_aiu = _aiu_enabled_for(q, k, gk) and cu_seqlens is None and T % BT == 0 and K % BK == 0
+        # A chunk-aligned sequence has no partial sub-chunk, so the row masks are all true
+        # and the forward substitution's trip count is the constant BC.
+        full = IS_PPU_V900P and cu_seqlens is None and T % BT == 0
         chunk_kda_fwd_kernel_intra_sub_chunk[grid](
             q=q,
             k=k,
@@ -930,6 +958,7 @@ def chunk_kda_fwd_intra(
             USE_GATHER=IS_GATHER_SUPPORTED,
             USE_GRAPH=use_graph,
             USE_AIU=use_aiu,
+            FULL=full,
         )
     else:
         Aqk, Akkd = chunk_kda_fwd_intra_token_parallel(
