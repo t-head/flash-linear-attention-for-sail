@@ -31,6 +31,18 @@ BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
 
 
+def _m890_fwd_o_full(q, cu_seqlens, BT):
+    """Whether the M890P output kernel can drop its row guards for this call.
+
+    A chunk-aligned, non-varlen sequence has no partial chunk, so every `o_t < T` guard is
+    true and the predicated loads and stores only cost issue slots.
+    """
+    if not IS_PPU_M890:
+        return False
+    T = q.shape[1]
+    return cu_seqlens is None and T > 0 and T % BT == 0
+
+
 def _m890_fwd_o_head_major(q, v, cu_seqlens, chunk_indices, use_graph, BT):
     """Whether the M890P adjacent-head order applies to this output call.
 
@@ -377,7 +389,7 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_merge(
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'] + (['M890_HEAD_MAJOR'] if IS_PPU_M890 else []),
+    key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'] + (['M890_HEAD_MAJOR', 'FULL'] if IS_PPU_M890 else []),
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -403,6 +415,7 @@ def chunk_gla_fwd_kernel_o(
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
     M890_HEAD_MAJOR: tl.constexpr = False,
+    FULL: tl.constexpr = False,
 ):
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
@@ -445,10 +458,16 @@ def chunk_gla_fwd_kernel_o(
     o_t = i_t * BT + tl.arange(0, BT)
     o_v = i_v * BV + tl.arange(0, BV)
     o_i = tl.arange(0, BT)
-    m_t = o_t < T
+    if FULL:
+        # A chunk-aligned sequence has no partial chunk, so the row guards are all true and
+        # the loads need no predication. `o_i < BT` is tautological either way.
+        m_t = tl.full([BT], True, tl.int1)
+        m_A = tl.full([BT, BT], True, tl.int1)
+    else:
+        m_t = o_t < T
+        m_A = m_t[:, None] & (o_i[None, :] < BT)
     m_v = o_v < V
     m_tv = m_t[:, None] & m_v[None, :]
-    m_A = m_t[:, None] & (o_i[None, :] < BT)
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
@@ -1066,6 +1085,7 @@ def chunk_gla_fwd_o_gk(
         STATE_V_FIRST=state_v_first,
         USE_GRAPH=use_graph,
         M890_HEAD_MAJOR=_m890_fwd_o_head_major(q, v, cu_seqlens, chunk_indices, use_graph, BT),
+        FULL=_m890_fwd_o_full(q, cu_seqlens, BT),
     )
     return o
 
