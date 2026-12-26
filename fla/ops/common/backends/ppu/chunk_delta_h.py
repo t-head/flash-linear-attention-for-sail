@@ -163,9 +163,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         T = eos - bos
         NT = tl.cdiv(T, BT)
         boh = tl.load(chunk_offsets + i_n).to(tl.int64)
-        if (_ON_M890 or _ON_810E) and USE_AIU:
-            # Empty sequences can start one past the last token.
-            bos = tl.where(T > 0, bos, 0)
     else:
         bos, eos = i_n * T, i_n * T + T
         NT = tl.cdiv(T, BT)
@@ -351,269 +348,272 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     )
     if LOCAL_ROWS:
         tail = (T - (NT - 1) * BT).to(tl.int32)
-    for i_t in range(NT):
-        i_t_int64 = i_t.to(tl.int64)
-        # aiu_load takes 32-bit offsets, while the varlen loop index is int64
-        t_aiu = (i_t * BT).to(tl.int32)
-        o_t = i_t_int64 * BT + tl.arange(0, BT)
-        # share the 64-bit chunk base between the value load and store
-        if MID_RECOMPUTE:
-            row = tl.arange(0, BT)
-            start = i_t_int64 * BT
-        else:
-            row = o_t
-            start = 0
-        if LOCAL_ROWS:
-            valid = tl.where(i_t_int64 < NT - 1, BT, tail)
-            m_t = tl.arange(0, BT) < valid
-        else:
-            m_t = o_t < T
-        if STATE_V_FIRST:
-            p_h1 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k1[None, :]
-            m_h1 = m_v[:, None] & m_k1[None, :]
-        else:
-            p_h1 = h + i_t_int64 * HV*K*V + o_k1[:, None] * V + o_v[None, :]
-            m_h1 = m_k1[:, None] & m_v[None, :]
-        if STAGE_RECOMPUTE:
-            b_w = tl.aiu_load(w, (t_aiu, 0), (BT, BK), (T, HV*K), DT_W, (1, 0))
-        if STAGGER_STATE:
-            # alternate row groups when saving the final state, otherwise write contiguous halves
-            ROWS: tl.constexpr = 16 if STORE_FINAL_STATE else 64
-            blocks = tl.reshape(b_h1.to(h.dtype.element_ty), (BK // (2 * ROWS), 2, ROWS, BV))
-            blocks = tl.reshape(tl.permute(blocks, (0, 2, 3, 1)), (BK // 2, BV, 2))
-            low, high = tl.split(blocks)
-            offsets = tl.arange(0, BK // 2)
-            groups = offsets // ROWS * (2 * ROWS) + offsets % ROWS
-            p_rows = h + i_t_int64 * (HV*K*V) + groups[:, None] * V + o_v[None, :]
-            tl.store(p_rows, low)
-        elif not LATE_STATE and not PAIR_STATE:
-            tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
-        if K > BK:
+    # Empty sequences can start one past the last token, so skip the loop
+    # before its pipelined prologue issues loads past the buffer.
+    if NT > 0:
+        for i_t in range(NT):
+            i_t_int64 = i_t.to(tl.int64)
+            # aiu_load takes 32-bit offsets, while the varlen loop index is int64
+            t_aiu = (i_t * BT).to(tl.int32)
+            o_t = i_t_int64 * BT + tl.arange(0, BT)
+            # share the 64-bit chunk base between the value load and store
+            if MID_RECOMPUTE:
+                row = tl.arange(0, BT)
+                start = i_t_int64 * BT
+            else:
+                row = o_t
+                start = 0
+            if LOCAL_ROWS:
+                valid = tl.where(i_t_int64 < NT - 1, BT, tail)
+                m_t = tl.arange(0, BT) < valid
+            else:
+                m_t = o_t < T
             if STATE_V_FIRST:
-                p_h2 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k2[None, :]
-                m_h2 = m_v[:, None] & m_k2[None, :]
+                p_h1 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k1[None, :]
+                m_h1 = m_v[:, None] & m_k1[None, :]
             else:
-                p_h2 = h + i_t_int64 * HV*K*V + o_k2[:, None] * V + o_v[None, :]
-                m_h2 = m_k2[:, None] & m_v[None, :]
-            if not LATE_STATE and not PAIR_STATE:
-                tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), mask=m_h2)
-        if K > 2*BK:
-            if STATE_V_FIRST:
-                p_h3 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k3[None, :]
-                m_h3 = m_v[:, None] & m_k3[None, :]
-            else:
-                p_h3 = h + i_t_int64 * HV*K*V + o_k3[:, None] * V + o_v[None, :]
-                m_h3 = m_k3[:, None] & m_v[None, :]
-            tl.store(p_h3, b_h3.to(p_h3.dtype.element_ty), mask=m_h3)
-        if K > 3*BK:
-            if STATE_V_FIRST:
-                p_h4 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k4[None, :]
-                m_h4 = m_v[:, None] & m_k4[None, :]
-            else:
-                p_h4 = h + i_t_int64 * HV*K*V + o_k4[:, None] * V + o_v[None, :]
-                m_h4 = m_k4[:, None] & m_v[None, :]
-            tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), mask=m_h4)
+                p_h1 = h + i_t_int64 * HV*K*V + o_k1[:, None] * V + o_v[None, :]
+                m_h1 = m_k1[:, None] & m_v[None, :]
+            if STAGE_RECOMPUTE:
+                b_w = tl.aiu_load(w, (t_aiu, 0), (BT, BK), (T, HV*K), DT_W, (1, 0))
+            if STAGGER_STATE:
+                # alternate row groups when saving the final state, otherwise write contiguous halves
+                ROWS: tl.constexpr = 16 if STORE_FINAL_STATE else 64
+                blocks = tl.reshape(b_h1.to(h.dtype.element_ty), (BK // (2 * ROWS), 2, ROWS, BV))
+                blocks = tl.reshape(tl.permute(blocks, (0, 2, 3, 1)), (BK // 2, BV, 2))
+                low, high = tl.split(blocks)
+                offsets = tl.arange(0, BK // 2)
+                groups = offsets // ROWS * (2 * ROWS) + offsets % ROWS
+                p_rows = h + i_t_int64 * (HV*K*V) + groups[:, None] * V + o_v[None, :]
+                tl.store(p_rows, low)
+            elif not LATE_STATE and not PAIR_STATE:
+                tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
+            if K > BK:
+                if STATE_V_FIRST:
+                    p_h2 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k2[None, :]
+                    m_h2 = m_v[:, None] & m_k2[None, :]
+                else:
+                    p_h2 = h + i_t_int64 * HV*K*V + o_k2[:, None] * V + o_v[None, :]
+                    m_h2 = m_k2[:, None] & m_v[None, :]
+                if not LATE_STATE and not PAIR_STATE:
+                    tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), mask=m_h2)
+            if K > 2*BK:
+                if STATE_V_FIRST:
+                    p_h3 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k3[None, :]
+                    m_h3 = m_v[:, None] & m_k3[None, :]
+                else:
+                    p_h3 = h + i_t_int64 * HV*K*V + o_k3[:, None] * V + o_v[None, :]
+                    m_h3 = m_k3[:, None] & m_v[None, :]
+                tl.store(p_h3, b_h3.to(p_h3.dtype.element_ty), mask=m_h3)
+            if K > 3*BK:
+                if STATE_V_FIRST:
+                    p_h4 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k4[None, :]
+                    m_h4 = m_v[:, None] & m_k4[None, :]
+                else:
+                    p_h4 = h + i_t_int64 * HV*K*V + o_k4[:, None] * V + o_v[None, :]
+                    m_h4 = m_k4[:, None] & m_v[None, :]
+                tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), mask=m_h4)
 
-        if PAIR_STATE:
-            p_state = h + i_t_int64 * HV*K*V + tl.arange(0, K)[:, None] * V + o_v[None, :]
-        if PAIR_STATE and not PAIR_NARROW and not PAIR_LATE:
-            b_state = tl.reshape(tl.permute(tl.join(b_h1, b_h2), (2, 0, 1)), (K, BV))
-            tl.store(p_state, b_state.to(p_state.dtype.element_ty))
-        if LOCAL_ROWS:
-            last_idx = i_t_int64 * BT + valid - 1
-        else:
-            last_idx = min((i_t + 1) * BT, T) - 1
-        if CARRY_V or CARRY_G:
-            # mask the final prefetch and clamp its scalar gate index
-            o_tn = o_t + BT
-            m_tn = o_tn < T
-            if CARRY_V:
-                b_v_in = b_v_reg
-                p_vn = v + o_tn[:, None] * (HV*V) + o_v[None, :]
-                b_v_reg = tl.load(p_vn, mask=m_tn[:, None] & m_v[None, :], other=0.0)
-            if CARRY_G:
-                b_g_last = b_g_last_reg
-                b_g = b_g_reg
-                last_idx_n = min((i_t + 2) * BT, T) - 1
-                b_g_last_reg = tl.load(g + (bos * HV + last_idx_n * HV + i_h).to(tl.int64)).to(tl.float32)
-                if not DEFER_GATE_READ:
-                    p_gn = g + (bos * HV + i_h).to(tl.int64) + o_tn * HV
-                    b_g_reg = tl.load(p_gn, mask=m_tn, other=0.0).to(tl.float32)
-        elif USE_G:
-            b_g_last = tl.load(g + (bos * HV + last_idx * HV + i_h).to(tl.int64)).to(tl.float32)
-            p_g = g + (bos * HV + i_h).to(tl.int64) + o_t * HV
-            b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
+            if PAIR_STATE:
+                p_state = h + i_t_int64 * HV*K*V + tl.arange(0, K)[:, None] * V + o_v[None, :]
+            if PAIR_STATE and not PAIR_NARROW and not PAIR_LATE:
+                b_state = tl.reshape(tl.permute(tl.join(b_h1, b_h2), (2, 0, 1)), (K, BV))
+                tl.store(p_state, b_state.to(p_state.dtype.element_ty))
+            if LOCAL_ROWS:
+                last_idx = i_t_int64 * BT + valid - 1
+            else:
+                last_idx = min((i_t + 1) * BT, T) - 1
+            if CARRY_V or CARRY_G:
+                # mask the final prefetch and clamp its scalar gate index
+                o_tn = o_t + BT
+                m_tn = o_tn < T
+                if CARRY_V:
+                    b_v_in = b_v_reg
+                    p_vn = v + o_tn[:, None] * (HV*V) + o_v[None, :]
+                    b_v_reg = tl.load(p_vn, mask=m_tn[:, None] & m_v[None, :], other=0.0)
+                if CARRY_G:
+                    b_g_last = b_g_last_reg
+                    b_g = b_g_reg
+                    last_idx_n = min((i_t + 2) * BT, T) - 1
+                    b_g_last_reg = tl.load(g + (bos * HV + last_idx_n * HV + i_h).to(tl.int64)).to(tl.float32)
+                    if not DEFER_GATE_READ:
+                        p_gn = g + (bos * HV + i_h).to(tl.int64) + o_tn * HV
+                        b_g_reg = tl.load(p_gn, mask=m_tn, other=0.0).to(tl.float32)
+            elif USE_G:
+                b_g_last = tl.load(g + (bos * HV + last_idx * HV + i_h).to(tl.int64)).to(tl.float32)
+                p_g = g + (bos * HV + i_h).to(tl.int64) + o_t * HV
+                b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
 
-        if EARLY_DECAY:
-            b_decay = tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
-
-        if PAIR_NARROW:
-            # cast before packing to keep the paired tile in bf16
-            b_paired = tl.join(b_h1.to(p_state.dtype.element_ty), b_h2.to(p_state.dtype.element_ty))
-            b_state = tl.reshape(tl.permute(b_paired, (2, 0, 1)), (K, BV))
-            tl.store(p_state, b_state)
-
-        if STAGE_VALUE:
-            b_v_in = tl.aiu_load(v + i_v * BV, (t_aiu, 0), (BT, BV), (T, HV*V), tl.bfloat16, (1, 0))
-        # aiu_load clamps rows only; its BK-wide column block walks the physical row
-        # stride (HV*K here), so it is only safe when K tiles into exact BK-wide blocks.
-        if STAGE_RECOMPUTE:
-            p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
-            b_v_in = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0)
-        elif USE_AIU and K % BK == 0:
-            b_w = tl.aiu_load(w, (t_aiu, 0), (BT, BK), (T, HV*K), DT_W, (1, 0))
-        else:
-            p_w = w + o_t[:, None] * (HV*K) + o_k1[None, :]
-            b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
-        if STAGGER_STATE:
-            tl.store(p_rows + ROWS * V, high)
-        if STATE_V_FIRST:
-            b_v = tl.dot(b_w, tl.trans(b_h1).to(DT_W))
-        else:
-            b_v = tl.dot(b_w, b_h1.to(DT_W))
-        if LATE_STATE:
-            tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
-        if DEFER_GATE_READ:
-            p_gn = g + (bos * HV + i_h).to(tl.int64) + o_tn * HV
-            b_g_reg = tl.load(p_gn, mask=m_tn, other=0.0).to(tl.float32)
-        if DECAY_H1_EARLY:
-            b_h1 *= exp2(b_g_last)
-        if K > BK:
-            if USE_AIU and K % BK == 0:
-                b_w = tl.aiu_load(w, (t_aiu, BK), (BT, BK), (T, HV*K), DT_W, (1, 0))
-            else:
-                p_w = w + o_t[:, None] * (HV*K) + o_k2[None, :]
-                b_w = tl.load(p_w, mask=m_t[:, None] & m_k2[None, :], other=0.0)
-            if STATE_V_FIRST:
-                b_v = tl.dot(b_w, tl.trans(b_h2).to(DT_W), b_v)
-            else:
-                b_v = tl.dot(b_w, b_h2.to(DT_W), b_v)
-            if LATE_STATE:
-                tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), mask=m_h2)
-        if K > 2*BK:
-            if USE_AIU and K % BK == 0:
-                b_w = tl.aiu_load(w, (t_aiu, 2*BK), (BT, BK), (T, HV*K), DT_W, (1, 0))
-            else:
-                p_w = w + o_t[:, None] * (HV*K) + o_k3[None, :]
-                b_w = tl.load(p_w, mask=m_t[:, None] & m_k3[None, :], other=0.0)
-            if STATE_V_FIRST:
-                b_v = tl.dot(b_w, tl.trans(b_h3).to(DT_W), b_v)
-            else:
-                b_v = tl.dot(b_w, b_h3.to(DT_W), b_v)
-        if K > 3*BK:
-            if USE_AIU and K % BK == 0:
-                b_w = tl.aiu_load(w, (t_aiu, 3*BK), (BT, BK), (T, HV*K), DT_W, (1, 0))
-            else:
-                p_w = w + o_t[:, None] * (HV*K) + o_k4[None, :]
-                b_w = tl.load(p_w, mask=m_t[:, None] & m_k4[None, :], other=0.0)
-            if STATE_V_FIRST:
-                b_v = tl.dot(b_w, tl.trans(b_h4).to(DT_W), b_v)
-            else:
-                b_v = tl.dot(b_w, b_h4.to(DT_W), b_v)
-        if PAIR_LATE:
-            b_state = tl.reshape(tl.permute(tl.join(b_h1, b_h2), (2, 0, 1)), (K, BV))
-            tl.store(p_state, b_state.to(p_state.dtype.element_ty))
-        if CARRY_V or STAGE_RECOMPUTE or STAGE_VALUE:
-            b_v = b_v_in - b_v
-        else:
-            p_v = v + start * (HV*V) + row[:, None] * (HV*V) + o_v[None, :]
-            b_v = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v
-
-        if SAVE_NEW_VALUE:
-            p_v = v_new + start * (HV*V) + row[:, None] * (HV*V) + o_v[None, :]
-            b_out = b_v.to(p_v.dtype.element_ty)
-            if not DEFER_VALUE and not MID_VALUE:
-                tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
-
-        if USE_G:
             if EARLY_DECAY:
-                b_v = b_v * b_decay
-            else:
-                b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
-            b_g_last = exp2(b_g_last)
-            if not DECAY_H1_EARLY:
-                b_h1 *= b_g_last
-            if K > BK:
-                b_h2 *= b_g_last
-            if K > 2*BK:
-                b_h3 *= b_g_last
-            if K > 3*BK:
-                b_h4 *= b_g_last
+                b_decay = tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
 
-        if USE_GK:
-            o_k1 = tl.arange(0, BK)
-            b_gk_last1 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k1, mask=(o_k1 < K), other=0.).to(tl.float32)
-            if STATE_V_FIRST:
-                b_h1 *= exp2(b_gk_last1)[None, :]
-            else:
-                b_h1 *= exp2(b_gk_last1)[:, None]
-            if K > BK:
-                o_k2 = BK + o_k1
-                b_gk_last2 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k2, mask=(o_k2 < K), other=0.).to(tl.float32)
-                if STATE_V_FIRST:
-                    b_h2 *= exp2(b_gk_last2)[None, :]
-                else:
-                    b_h2 *= exp2(b_gk_last2)[:, None]
-            if K > 2*BK:
-                o_k3 = 2*BK + o_k1
-                b_gk_last3 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k3, mask=(o_k3 < K), other=0.).to(tl.float32)
-                if STATE_V_FIRST:
-                    b_h3 *= exp2(b_gk_last3)[None, :]
-                else:
-                    b_h3 *= exp2(b_gk_last3)[:, None]
-            if K > 3*BK:
-                o_k4 = 3*BK + o_k1
-                b_gk_last4 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k4, mask=(o_k4 < K), other=0.).to(tl.float32)
-                if STATE_V_FIRST:
-                    b_h4 *= exp2(b_gk_last4)[None, :]
-                else:
-                    b_h4 *= exp2(b_gk_last4)[:, None]
-        # Delay the b_v cast into each dot: the aiu path feeds DT_K-typed blocks straight
-        # in, and per-dot casts avoid a full-tile conversion of an already-loaded value.
-        if USE_AIU and K % BK == 0:
-            b_k = tl.aiu_load(k, (0, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
-        else:
-            p_k = k + o_k1[:, None] + o_t[None, :] * (H*K)
-            b_k = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
-        if STATE_V_FIRST:
-            b_h1 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
-        else:
-            b_h1 = tl.dot(b_k, b_v.to(DT_K), b_h1)
-        if SAVE_NEW_VALUE and MID_VALUE:
-            tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
-        if K > BK:
-            if USE_AIU and K % BK == 0:
-                b_k = tl.aiu_load(k, (BK, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
-            else:
-                p_k = k + o_k2[:, None] + o_t[None, :] * (H*K)
-                b_k = tl.load(p_k, mask=m_k2[:, None] & m_t[None, :], other=0.0)
-            if STATE_V_FIRST:
-                b_h2 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
-            else:
-                b_h2 = tl.dot(b_k, b_v.to(DT_K), b_h2)
-        if K > 2*BK:
-            if USE_AIU and K % BK == 0:
-                b_k = tl.aiu_load(k, (2*BK, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
-            else:
-                p_k = k + o_k3[:, None] + o_t[None, :] * (H*K)
-                b_k = tl.load(p_k, mask=m_k3[:, None] & m_t[None, :], other=0.0)
-            if STATE_V_FIRST:
-                b_h3 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
-            else:
-                b_h3 = tl.dot(b_k, b_v.to(DT_K), b_h3)
-        if K > 3*BK:
-            if USE_AIU and K % BK == 0:
-                b_k = tl.aiu_load(k, (3*BK, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
-            else:
-                p_k = k + o_k4[:, None] + o_t[None, :] * (H*K)
-                b_k = tl.load(p_k, mask=m_k4[:, None] & m_t[None, :], other=0.0)
-            if STATE_V_FIRST:
-                b_h4 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
-            else:
-                b_h4 = tl.dot(b_k, b_v.to(DT_K), b_h4)
+            if PAIR_NARROW:
+                # cast before packing to keep the paired tile in bf16
+                b_paired = tl.join(b_h1.to(p_state.dtype.element_ty), b_h2.to(p_state.dtype.element_ty))
+                b_state = tl.reshape(tl.permute(b_paired, (2, 0, 1)), (K, BV))
+                tl.store(p_state, b_state)
 
-        if SAVE_NEW_VALUE and DEFER_VALUE:
-            tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
+            if STAGE_VALUE:
+                b_v_in = tl.aiu_load(v + i_v * BV, (t_aiu, 0), (BT, BV), (T, HV*V), tl.bfloat16, (1, 0))
+            # aiu_load clamps rows only; its BK-wide column block walks the physical row
+            # stride (HV*K here), so it is only safe when K tiles into exact BK-wide blocks.
+            if STAGE_RECOMPUTE:
+                p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
+                b_v_in = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0)
+            elif USE_AIU and K % BK == 0:
+                b_w = tl.aiu_load(w, (t_aiu, 0), (BT, BK), (T, HV*K), DT_W, (1, 0))
+            else:
+                p_w = w + o_t[:, None] * (HV*K) + o_k1[None, :]
+                b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
+            if STAGGER_STATE:
+                tl.store(p_rows + ROWS * V, high)
+            if STATE_V_FIRST:
+                b_v = tl.dot(b_w, tl.trans(b_h1).to(DT_W))
+            else:
+                b_v = tl.dot(b_w, b_h1.to(DT_W))
+            if LATE_STATE:
+                tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
+            if DEFER_GATE_READ:
+                p_gn = g + (bos * HV + i_h).to(tl.int64) + o_tn * HV
+                b_g_reg = tl.load(p_gn, mask=m_tn, other=0.0).to(tl.float32)
+            if DECAY_H1_EARLY:
+                b_h1 *= exp2(b_g_last)
+            if K > BK:
+                if USE_AIU and K % BK == 0:
+                    b_w = tl.aiu_load(w, (t_aiu, BK), (BT, BK), (T, HV*K), DT_W, (1, 0))
+                else:
+                    p_w = w + o_t[:, None] * (HV*K) + o_k2[None, :]
+                    b_w = tl.load(p_w, mask=m_t[:, None] & m_k2[None, :], other=0.0)
+                if STATE_V_FIRST:
+                    b_v = tl.dot(b_w, tl.trans(b_h2).to(DT_W), b_v)
+                else:
+                    b_v = tl.dot(b_w, b_h2.to(DT_W), b_v)
+                if LATE_STATE:
+                    tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), mask=m_h2)
+            if K > 2*BK:
+                if USE_AIU and K % BK == 0:
+                    b_w = tl.aiu_load(w, (t_aiu, 2*BK), (BT, BK), (T, HV*K), DT_W, (1, 0))
+                else:
+                    p_w = w + o_t[:, None] * (HV*K) + o_k3[None, :]
+                    b_w = tl.load(p_w, mask=m_t[:, None] & m_k3[None, :], other=0.0)
+                if STATE_V_FIRST:
+                    b_v = tl.dot(b_w, tl.trans(b_h3).to(DT_W), b_v)
+                else:
+                    b_v = tl.dot(b_w, b_h3.to(DT_W), b_v)
+            if K > 3*BK:
+                if USE_AIU and K % BK == 0:
+                    b_w = tl.aiu_load(w, (t_aiu, 3*BK), (BT, BK), (T, HV*K), DT_W, (1, 0))
+                else:
+                    p_w = w + o_t[:, None] * (HV*K) + o_k4[None, :]
+                    b_w = tl.load(p_w, mask=m_t[:, None] & m_k4[None, :], other=0.0)
+                if STATE_V_FIRST:
+                    b_v = tl.dot(b_w, tl.trans(b_h4).to(DT_W), b_v)
+                else:
+                    b_v = tl.dot(b_w, b_h4.to(DT_W), b_v)
+            if PAIR_LATE:
+                b_state = tl.reshape(tl.permute(tl.join(b_h1, b_h2), (2, 0, 1)), (K, BV))
+                tl.store(p_state, b_state.to(p_state.dtype.element_ty))
+            if CARRY_V or STAGE_RECOMPUTE or STAGE_VALUE:
+                b_v = b_v_in - b_v
+            else:
+                p_v = v + start * (HV*V) + row[:, None] * (HV*V) + o_v[None, :]
+                b_v = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v
+
+            if SAVE_NEW_VALUE:
+                p_v = v_new + start * (HV*V) + row[:, None] * (HV*V) + o_v[None, :]
+                b_out = b_v.to(p_v.dtype.element_ty)
+                if not DEFER_VALUE and not MID_VALUE:
+                    tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
+
+            if USE_G:
+                if EARLY_DECAY:
+                    b_v = b_v * b_decay
+                else:
+                    b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
+                b_g_last = exp2(b_g_last)
+                if not DECAY_H1_EARLY:
+                    b_h1 *= b_g_last
+                if K > BK:
+                    b_h2 *= b_g_last
+                if K > 2*BK:
+                    b_h3 *= b_g_last
+                if K > 3*BK:
+                    b_h4 *= b_g_last
+
+            if USE_GK:
+                o_k1 = tl.arange(0, BK)
+                b_gk_last1 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k1, mask=(o_k1 < K), other=0.).to(tl.float32)
+                if STATE_V_FIRST:
+                    b_h1 *= exp2(b_gk_last1)[None, :]
+                else:
+                    b_h1 *= exp2(b_gk_last1)[:, None]
+                if K > BK:
+                    o_k2 = BK + o_k1
+                    b_gk_last2 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k2, mask=(o_k2 < K), other=0.).to(tl.float32)
+                    if STATE_V_FIRST:
+                        b_h2 *= exp2(b_gk_last2)[None, :]
+                    else:
+                        b_h2 *= exp2(b_gk_last2)[:, None]
+                if K > 2*BK:
+                    o_k3 = 2*BK + o_k1
+                    b_gk_last3 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k3, mask=(o_k3 < K), other=0.).to(tl.float32)
+                    if STATE_V_FIRST:
+                        b_h3 *= exp2(b_gk_last3)[None, :]
+                    else:
+                        b_h3 *= exp2(b_gk_last3)[:, None]
+                if K > 3*BK:
+                    o_k4 = 3*BK + o_k1
+                    b_gk_last4 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k4, mask=(o_k4 < K), other=0.).to(tl.float32)
+                    if STATE_V_FIRST:
+                        b_h4 *= exp2(b_gk_last4)[None, :]
+                    else:
+                        b_h4 *= exp2(b_gk_last4)[:, None]
+            # Delay the b_v cast into each dot: the aiu path feeds DT_K-typed blocks straight
+            # in, and per-dot casts avoid a full-tile conversion of an already-loaded value.
+            if USE_AIU and K % BK == 0:
+                b_k = tl.aiu_load(k, (0, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
+            else:
+                p_k = k + o_k1[:, None] + o_t[None, :] * (H*K)
+                b_k = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+            if STATE_V_FIRST:
+                b_h1 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
+            else:
+                b_h1 = tl.dot(b_k, b_v.to(DT_K), b_h1)
+            if SAVE_NEW_VALUE and MID_VALUE:
+                tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
+            if K > BK:
+                if USE_AIU and K % BK == 0:
+                    b_k = tl.aiu_load(k, (BK, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
+                else:
+                    p_k = k + o_k2[:, None] + o_t[None, :] * (H*K)
+                    b_k = tl.load(p_k, mask=m_k2[:, None] & m_t[None, :], other=0.0)
+                if STATE_V_FIRST:
+                    b_h2 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
+                else:
+                    b_h2 = tl.dot(b_k, b_v.to(DT_K), b_h2)
+            if K > 2*BK:
+                if USE_AIU and K % BK == 0:
+                    b_k = tl.aiu_load(k, (2*BK, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
+                else:
+                    p_k = k + o_k3[:, None] + o_t[None, :] * (H*K)
+                    b_k = tl.load(p_k, mask=m_k3[:, None] & m_t[None, :], other=0.0)
+                if STATE_V_FIRST:
+                    b_h3 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
+                else:
+                    b_h3 = tl.dot(b_k, b_v.to(DT_K), b_h3)
+            if K > 3*BK:
+                if USE_AIU and K % BK == 0:
+                    b_k = tl.aiu_load(k, (3*BK, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
+                else:
+                    p_k = k + o_k4[:, None] + o_t[None, :] * (H*K)
+                    b_k = tl.load(p_k, mask=m_k4[:, None] & m_t[None, :], other=0.0)
+                if STATE_V_FIRST:
+                    b_h4 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
+                else:
+                    b_h4 = tl.dot(b_k, b_v.to(DT_K), b_h4)
+
+            if SAVE_NEW_VALUE and DEFER_VALUE:
+                tl.store(p_v, b_out, mask=m_t[:, None] & m_v[None, :])
 
     if STORE_FINAL_STATE:
         if STATE_V_FIRST:

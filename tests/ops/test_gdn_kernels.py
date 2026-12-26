@@ -874,9 +874,10 @@ def test_chunk_gated_delta_rule_fwd_h_prune_configs(m890, hv, allow_wide, monkey
 
 
 @pytest.mark.skipif(not (IS_PPU_810E or IS_PPU_M890), reason='PPU narrow forward tiles')
+@pytest.mark.parametrize('empty_position', ['leading', 'trailing'])
 @pytest.mark.parametrize('K', [128, 160], ids=['aligned', 'partial'])
 @pytest.mark.parametrize('input_scale', [0.05, 1.0], ids=['scaled', 'unscaled'])
-def test_chunk_gated_delta_rule_fwd_h_empty_sequence(K, input_scale, monkeypatch):
+def test_chunk_gated_delta_rule_fwd_h_empty_sequence(K, input_scale, empty_position, monkeypatch):
     from fla.ops.common.backends.ppu.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
 
     torch.manual_seed(42)
@@ -889,8 +890,13 @@ def test_chunk_gated_delta_rule_fwd_h_empty_sequence(K, input_scale, monkeypatch
     u = torch.randn(1, T, HV, V, dtype=torch.bfloat16, device=device)
     g = _make_gate(1, T, HV)
     h0 = torch.randn(2, HV, K, V, dtype=torch.float32, device=device)
-    cu_seqlens = torch.tensor([0, 0, T], dtype=torch.long, device=device)
-    h_ref, vn_ref, fs_ref = chunk_gated_delta_rule_fwd_h_ref(k, w, u, g, h0[1:])
+    if empty_position == 'leading':
+        cu_seqlens = torch.tensor([0, 0, T], dtype=torch.long, device=device)
+        active, empty = 1, 0
+    else:
+        cu_seqlens = torch.tensor([0, T, T], dtype=torch.long, device=device)
+        active, empty = 0, 1
+    h_ref, vn_ref, fs_ref = chunk_gated_delta_rule_fwd_h_ref(k, w, u, g, h0[active:active + 1])
 
     # Fast autotuning normally skips the 810E gate prefetch and M890P wide K tiles.
     tuner = chunk_gated_delta_rule_fwd_kernel_h_blockdim64.fn
@@ -904,10 +910,10 @@ def test_chunk_gated_delta_rule_fwd_h_empty_sequence(K, input_scale, monkeypatch
                 k=k, w=w, u=u, g=g, initial_state=h0, output_final_state=True, cu_seqlens=cu_seqlens,
             )
             assert tuner.best_config is config
-        torch.testing.assert_close(fs[0], h0[0], rtol=0, atol=0)
+        torch.testing.assert_close(fs[empty], h0[empty], rtol=0, atol=0)
         assert_close('h', h_ref, h, 0.005)
         assert_close('v_new', vn_ref, vn, 0.005)
-        assert_close('final_state', fs_ref, fs[1:], 0.005)
+        assert_close('final_state', fs_ref, fs[active:active + 1], 0.005)
 
 
 @pytest.mark.skipif(not IS_PPU_M890, reason='M890P grouped-state tiles')
