@@ -758,7 +758,7 @@ def chunk_kda_bwd_kernel_intra(
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=["BT", "BC", "HV"] + (['USE_AIU', 'FULL', 'HEAD_MAJOR'] if IS_PPU_V900P else []),
+    key=["BT", "BC", "HV", "BK"] + (['USE_AIU', 'FULL', 'HEAD_MAJOR'] if IS_PPU_V900P else []),
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -818,50 +818,56 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     Aqk = Aqk + (bos * HV + i_hv) * BT
     Akk = Akk + (bos * HV + i_hv) * BC
 
-    o_k = tl.arange(0, BK)
-    m_k = o_k < K
-    m_ck = m_c[:, None] & m_k[None, :]
-    p_q = q + o_c[:, None] * (H*K) + o_k[None, :]
-    p_k = k + o_c[:, None] * (H*K) + o_k[None, :]
-    p_g = g + o_c[:, None] * (HV*K) + o_k[None, :]
-
     p_beta = beta + o_c * HV
-
-    if USE_AIU:
-        # aiu_load clamps rows only and its BK-wide column block walks the physical row
-        # stride, so the caller only enables it for full sub-chunks with K tiling into BK.
-        t_aiu = i_ti.to(tl.int32)
-        b_q = tl.aiu_load(q, (t_aiu, 0), (BC, BK), (T, H*K), q.dtype.element_ty, (1, 0))
-        b_k = tl.aiu_load(k, (t_aiu, 0), (BC, BK), (T, H*K), k.dtype.element_ty, (1, 0))
-        b_g = tl.aiu_load(g, (t_aiu, 0), (BC, BK), (T, HV*K), g.dtype.element_ty, (1, 0))
-    elif FULL:
-        b_q = tl.load(p_q)
-        b_k = tl.load(p_k)
-        b_g = tl.load(p_g)
-    else:
-        b_q = tl.load(p_q, mask=m_ck, other=0.0)
-        b_k = tl.load(p_k, mask=m_ck, other=0.0)
-        b_g = tl.load(p_g, mask=m_ck, other=0.0)
     b_beta = tl.load(p_beta) if FULL else tl.load(p_beta, mask=m_c, other=0.0)
-    if USE_GATHER:
-        b_gn = gather(b_g, tl.zeros([1, BK], dtype=tl.int16), axis=0)
-    else:
-        b_gn = tl.load(g + i_ti * HV*K + o_k, mask=m_k, other=0.0)[None, :]
-    b_gn = b_gn - 0.5 * (BC - 1) * GATE_SHIFT
 
-    b_gm = (b_g - b_gn).to(tl.float32)
+    b_Aqk = tl.zeros([BC, BC], dtype=tl.float32)
+    b_Akk = tl.zeros([BC, BC], dtype=tl.float32)
+    for i_k in range(tl.cdiv(K, BK)):
+        o_k = i_k * BK + tl.arange(0, BK)
+        m_k = o_k < K
+        m_ck = m_c[:, None] & m_k[None, :]
+        p_q = q + o_c[:, None] * (H*K) + o_k[None, :]
+        p_k = k + o_c[:, None] * (H*K) + o_k[None, :]
+        p_g = g + o_c[:, None] * (HV*K) + o_k[None, :]
 
-    if FULL:
-        b_gq = exp2(b_gm)
-        b_gk = exp2(-b_gm)
-    else:
-        b_gq = tl.where(m_c[:, None], exp2(b_gm), 0.)
-        b_gk = tl.where(m_c[:, None], exp2(-b_gm), 0.)
+        if USE_AIU:
+            # aiu_load clamps rows only and its BK-wide column block walks the physical row
+            # stride, so the caller only enables it for full sub-chunks with K tiling into BK.
+            t_aiu = i_ti.to(tl.int32)
+            b_q = tl.aiu_load(q, (t_aiu, i_k * BK), (BC, BK), (T, H*K), q.dtype.element_ty, (1, 0))
+            b_k = tl.aiu_load(k, (t_aiu, i_k * BK), (BC, BK), (T, H*K), k.dtype.element_ty, (1, 0))
+            b_g = tl.aiu_load(g, (t_aiu, i_k * BK), (BC, BK), (T, HV*K), g.dtype.element_ty, (1, 0))
+        elif FULL:
+            b_q = tl.load(p_q)
+            b_k = tl.load(p_k)
+            b_g = tl.load(p_g)
+        else:
+            b_q = tl.load(p_q, mask=m_ck, other=0.0)
+            b_k = tl.load(p_k, mask=m_ck, other=0.0)
+            b_g = tl.load(p_g, mask=m_ck, other=0.0)
+        if USE_GATHER:
+            b_gn = gather(b_g, tl.zeros([1, BK], dtype=tl.int16), axis=0)
+        else:
+            b_gn = tl.load(g + i_ti * HV*K + o_k, mask=m_k, other=0.0)[None, :]
+        b_gn = b_gn - 0.5 * (BC - 1) * GATE_SHIFT
 
-    b_kgt = tl.trans(b_k * b_gk)
+        b_gm = (b_g - b_gn).to(tl.float32)
 
-    b_Aqk = tl.dot(b_q * b_gq, b_kgt) * scale
-    b_Akk = tl.dot(b_k * b_gq, b_kgt) * b_beta[:, None]
+        if FULL:
+            b_gq = exp2(b_gm)
+            b_gk = exp2(-b_gm)
+        else:
+            b_gq = tl.where(m_c[:, None], exp2(b_gm), 0.)
+            b_gk = tl.where(m_c[:, None], exp2(-b_gm), 0.)
+
+        b_kgt = tl.trans(b_k * b_gk)
+
+        b_Aqk = tl.dot(b_q * b_gq, b_kgt, b_Aqk)
+        b_Akk = tl.dot(b_k * b_gq, b_kgt, b_Akk)
+
+    b_Aqk *= scale
+    b_Akk *= b_beta[:, None]
 
     o_i = tl.arange(0, BC)
     m_Aqk = o_i[:, None] >= o_i[None, :]
@@ -993,6 +999,10 @@ def chunk_kda_fwd_intra(
         sub_chunk_head_major = IS_PPU_V900P and cu_seqlens is None
         grid = (B * HV, NC, NT) if sub_chunk_head_major else (NT, NC, B * HV)
         BK = triton.next_power_of_2(K)
+        if IS_PPU_V900P and K % 64 == 0:
+            # A 64-wide K tile keeps the staged sub-chunk tiles small enough for several
+            # programs to stay resident on one compute unit, where a K-wide one does not.
+            BK = min(BK, 64)
         # Staging the read-once q/k/g tiles through the AIU is only safe when every
         # sub-chunk is full (aiu_load clamps rows but has no row mask) and the BK-wide
         # column block stays inside this head's slice of the row.
