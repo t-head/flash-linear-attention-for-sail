@@ -1,0 +1,100 @@
+name: ppu-kda-perf-gate
+
+# CI calls this only for KDA code changes after the PR review gate.
+on:
+  workflow_call:
+    inputs:
+      base_sha:
+        description: Merge base of the PR head and the target branch
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: KDA training (ZW-M890P)
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 135
+    env:
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      MERGE_BASE: ${{ inputs.base_sha }}
+      NAS_OUT: /wl_nas/devops/fla-ci/perf/${{ github.run_id }}/${{ github.run_attempt }}/kda
+    steps:
+      - uses: actions/checkout@v7.0.0
+        with:
+          ref: ${{ env.PR_HEAD }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify comparison commits
+        id: pair
+        shell: bash
+        env:
+          TARGET: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PR_HEAD"
+          test "$(git merge-base "$TARGET" HEAD)" = "$MERGE_BASE"
+          echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Compare KDA training on one PPU
+        uses: t-head/ci-infra/cluster-run@main
+        with:
+          image: download.t-head.cn/docker_release/pytorch:sdk2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: board-type=ZW-M890P
+          namespace: ppu-sched
+          timeout_minutes: 120
+          container_options: |
+            cpus: "31"
+            memory: "256Gi"
+          host_volumes: ${{ env.NAS_OUT }}:/mnt${{ env.NAS_OUT }}:rw
+          command: |
+            set -eo pipefail
+            cd /workspace/source
+            source /usr/local/PPU_SDK/envsetup.sh
+            unset PIP_INDEX_URL FLA_CI_ENV FLA_AUTOTUNE_FAST
+            export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+            python3 -c 'import einops' 2>/dev/null || pip install -q einops
+            export PERF_BOARD=ZW-M890P PERF_CONTAINER="" PERF_CP=0
+            # 96 and 48 local heads model TP1 and TP2 on one device.
+            export PERF_SHAPES=96,48 PERF_SEQLENS=8192 PERF_SWEEPS=4 PERF_PROFILE_ITERS=50
+            export PERF_GATE_PHASE=fwd,bwd,total PERF_TOL=0.05 PERF_GATE_LEVEL=kernel
+            export PERF_POD_TIMEOUT=120 PERF_POD_START=${{ steps.pair.outputs.start }}
+            out=$(mktemp -d)
+            dest="/mnt${{ env.NAS_OUT }}"
+            mkdir -p "$dest"
+            rc=0
+            bash .github/workflows/scripts/perf-gate/ci_perf_gate.sh \
+              /workspace/source "${{ env.MERGE_BASE }}" "$out" --operator kda || rc=$?
+            for file in "$out"/{gate.json,gate.md,tables.md,campaign.log,grid_*.json,confirm*.json}; do
+              if [[ -f "$file" ]]; then cp "$file" "$dest/"; fi
+            done
+            exit "$rc"
+          cleanup_policy: on_success
+
+      - name: Check the published verdict
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0
+          python3 .github/workflows/scripts/perf-gate/verdict.py "$NAS_OUT/gate.json" true \
+            --expect kda "$MERGE_BASE" "$PR_HEAD" || rc=$?
+          if [[ ( "$rc" == 0 || "$rc" == 2 ) && -s "$NAS_OUT/gate.md" ]]; then
+            cat "$NAS_OUT/gate.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+
+      - uses: actions/upload-artifact@v7.0.1
+        if: always()
+        with:
+          name: ppu-kda-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.NAS_OUT }}/
+          if-no-files-found: warn
+          retention-days: 30

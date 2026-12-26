@@ -26,10 +26,21 @@ jobs:
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.precheck.result == 'success' || needs.precheck.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      kda_base: ${{ steps.kda.outputs.base }}
+      kda_ut: ${{ steps.kda.outputs.ut }}
     steps:
       - uses: actions/checkout@v7.0.0
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Check KDA changes
+        id: kda
+        if: github.event_name == 'pull_request' && github.base_ref == 'v0.6.0'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/workflows/scripts/kda-scope.sh "$BASE" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v6.2.0
         with:
           python-version: '3.12'
@@ -42,7 +53,7 @@ jobs:
       - name: Runner regression tests
         run: |
           pip3 install pytest junit-xml
-          python -m pytest -q --noconftest tests/test_pr_fla_ut.py tests/benchmarks/test_perf_gate_pairing.py
+          python -m pytest -q --noconftest tests/test_pr_fla_ut.py tests/benchmarks/test_perf_gate_*.py
 
   ai-code-review:
     name: AI Code Review (Copilot Gate)
@@ -57,15 +68,72 @@ jobs:
     uses: t-head/.github/.github/workflows/human-review.yml@main
     secrets: inherit
 
+  kda-approval:
+    name: Verify fork approval for KDA
+    needs: [smoke-test, human-review]
+    if: >-
+      !cancelled() && needs.human-review.result == 'success' && needs.smoke-test.outputs.kda_ut == 'true' &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a writer's approval of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if ! git diff --quiet --no-renames "$BASE...$HEAD_SHA" -- .github/workflows .github/actions; then
+            echo "::error::KDA jobs cannot run fork changes to workflows or actions."
+            exit 1
+          fi
+          # A comment after an approval does not revoke it. A dismissal or request for changes does.
+          repo="repos/$GITHUB_REPOSITORY"
+          reviewers=$(gh api --paginate --slurp "$repo/pulls/$PR_NUM/reviews?per_page=100" |
+            jq -r --arg sha "$HEAD_SHA" '
+              add | map(select(.user.type == "User" and
+                (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))) |
+              group_by(.user.login)[] | last |
+              select(.state == "APPROVED" and .commit_id == $sha) | .user.login')
+          for login in $reviewers; do
+            permission=$(gh api "$repo/collaborators/$login/permission" --jq .permission)
+            case "$permission" in
+              admin|maintain|write) exit 0 ;;
+            esac
+          done
+          echo "::error::A writer must approve $HEAD_SHA before rerunning KDA jobs."
+          exit 1
+
   fla-ut-tests-ppu:
     name: FLA UT Tests PPU
-    needs: [smoke-test, human-review]
-    if: ${{ !cancelled() && needs.smoke-test.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.human-review.result == 'success') }}
+    needs: [smoke-test, human-review, kda-approval]
+    if: >-
+      !cancelled() && needs.smoke-test.result == 'success' &&
+      (github.event_name == 'workflow_dispatch' || needs.human-review.result == 'success') &&
+      (needs.smoke-test.outputs.kda_ut != 'true' ||
+       github.event.pull_request.head.repo.full_name == github.repository || needs.kda-approval.result == 'success')
     uses: ./.github/workflows/fla-ut-test-ppu.yml
     with:
-      # The suite is GDN-scoped, so it needs the branch to diff the PR against.
-      # Empty on workflow_dispatch, which makes the called workflow run everything.
       base_ref: ${{ github.event.pull_request.base.ref }}
+      kda: ${{ needs.smoke-test.outputs.kda_ut == 'true' }}
+
+  ppu-kda-perf-gate:
+    name: KDA perf gate
+    needs: [smoke-test, human-review, kda-approval]
+    if: >-
+      !cancelled() && needs.smoke-test.result == 'success' && needs.human-review.result == 'success' &&
+      needs.smoke-test.outputs.kda_base != '' &&
+      (github.event.pull_request.head.repo.full_name == github.repository || needs.kda-approval.result == 'success')
+    uses: ./.github/workflows/ppu-kda-perf-gate.yml
+    with:
+      base_sha: ${{ needs.smoke-test.outputs.kda_base }}
 
   # ppu-gdn-perf-gate.yml is deliberately not called from here: it triggers on
   # its own pull_request / pull_request_review events (its fork-head guard and
