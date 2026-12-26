@@ -999,10 +999,10 @@ def chunk_kda_fwd_intra(
         sub_chunk_head_major = IS_PPU_V900P and cu_seqlens is None
         grid = (B * HV, NC, NT) if sub_chunk_head_major else (NT, NC, B * HV)
         BK = triton.next_power_of_2(K)
-        if IS_PPU_V900P and K % 64 == 0:
-            # A 64-wide K tile keeps the staged sub-chunk tiles small enough for several
+        if IS_PPU_V900P and K % 16 == 0:
+            # A 16-wide K tile keeps the staged sub-chunk tiles small enough for several
             # programs to stay resident on one compute unit, where a K-wide one does not.
-            BK = min(BK, 64)
+            BK = min(BK, 16)
         # Staging the read-once q/k/g tiles through the AIU is only safe when every
         # sub-chunk is full (aiu_load clamps rows but has no row mask) and the BK-wide
         # column block stays inside this head's slice of the row.
