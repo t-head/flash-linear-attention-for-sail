@@ -54,7 +54,11 @@ WRITE_FULL_AKK = IS_PPU_V900P
 @fla_cache_autotune(
     configs=[
         triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
-        for BK in [32, 64]
+        # A 16-wide K tile is only worth offering once the sub-chunk guards are gone: it
+        # keeps the pipelined tile buffers small enough that a single warp holds the whole
+        # program without spilling, where a 32-wide tile spills and a 64-wide one triples
+        # the register cost.
+        for BK in ([16, 32, 64] if IS_PPU_V900P else [32, 64])
         for num_warps in [1, 2, 4]
         # The K loop is short and load bound, so let the pipeliner look for a depth that
         # overlaps the sub-chunk tile loads better than the default.
@@ -62,7 +66,7 @@ WRITE_FULL_AKK = IS_PPU_V900P
     ],
     # The head-major order changes the program's memory walk, so it has to take part in the
     # autotune cache key.
-    key=["H", "HV", "K", "BT", "BC", "NC"] + (['HEAD_MAJOR'] if IS_PPU_V900P else []),
+    key=["H", "HV", "K", "BT", "BC", "NC"] + (['HEAD_MAJOR', 'FULL'] if IS_PPU_V900P else []),
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -89,6 +93,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     USE_SAFE_GATE: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
     HEAD_MAJOR: tl.constexpr = False,
+    FULL: tl.constexpr = False,
     FULL_AKK: tl.constexpr = False,
 ):
     """
@@ -136,14 +141,35 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     Akkd += (bos * HV + i_hv) * BC
 
     o_i = tl.arange(0, BC)
-    m_tc1 = (i_tc1 + o_i) < T
-    m_tc2 = (i_tc2 + o_i) < T
-    m_tc3 = (i_tc3 + o_i) < T
     o_c0 = i_tc0 + o_i
     o_c1 = i_tc1 + o_i
     o_c2 = i_tc2 + o_i
     o_c3 = i_tc3 + o_i
-    m_tc0 = o_c0 < T
+    if FULL:
+        # A chunk-aligned sequence has no partial sub-chunk, so every guard below holds and
+        # every row mask is a compile-time true. Dropping the guards lets the compiler issue
+        # the whole sub-chunk tile group before the first wait instead of one branch at a time.
+        m_tc0 = tl.full([BC], True, tl.int1)
+        m_tc1 = tl.full([BC], True, tl.int1)
+        m_tc2 = tl.full([BC], True, tl.int1)
+        m_tc3 = tl.full([BC], True, tl.int1)
+        b_have1 = True
+        b_have2 = NC >= 3
+        b_have3 = NC >= 4
+    else:
+        m_tc0 = o_c0 < T
+        m_tc1 = o_c1 < T
+        m_tc2 = o_c2 < T
+        m_tc3 = o_c3 < T
+        b_have1 = i_tc1 < T
+        if NC >= 3:
+            b_have2 = i_tc2 < T
+        else:
+            b_have2 = False
+        if NC >= 4:
+            b_have3 = i_tc3 < T
+        else:
+            b_have3 = False
     m_A0 = m_tc0[:, None] & (o_i[None, :] < BT)
     m_A1 = m_tc1[:, None] & (o_i[None, :] < BT)
     m_A2 = m_tc2[:, None] & (o_i[None, :] < BT)
@@ -177,7 +203,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         b_k0 = tl.load(p_k0, mask=m_ck0, other=0.0).to(tl.float32)
         b_g0 = tl.load(p_g0, mask=m_ck0, other=0.0).to(tl.float32)
 
-        if i_tc1 < T:
+        if b_have1:
             m_ck1 = m_tc1[:, None] & m_k[None, :]
             p_q1 = q + o_c1[:, None] * (H*K) + o_k[None, :]
             p_k1 = k + o_c1[:, None] * (H*K) + o_k[None, :]
@@ -196,7 +222,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
             b_Aqk10 = tl.dot(b_q1 * b_gqn, b_kgt, b_Aqk10)
             b_Akk10 = tl.dot(b_k1 * b_gqn, b_kgt, b_Akk10)
 
-            if NC >= 3 and i_tc2 < T:
+            if b_have2:
                 m_ck2 = m_tc2[:, None] & m_k[None, :]
                 p_q2 = q + o_c2[:, None] * (H*K) + o_k[None, :]
                 p_k2 = k + o_c2[:, None] * (H*K) + o_k[None, :]
@@ -221,7 +247,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
                 b_Aqk21 = tl.dot(b_qg2, b_kgt, b_Aqk21)
                 b_Akk21 = tl.dot(b_kg2, b_kgt, b_Akk21)
 
-                if NC >= 4 and i_tc3 < T:
+                if b_have3:
                     m_ck3 = m_tc3[:, None] & m_k[None, :]
                     p_q3 = q + o_c3[:, None] * (H*K) + o_k[None, :]
                     p_k3 = k + o_c3[:, None] * (H*K) + o_k[None, :]
@@ -255,14 +281,14 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     ################################################################################
     # save off-diagonal Aqk blocks and prepare Akk
     ################################################################################
-    if i_tc1 < T:
+    if b_have1:
         p_Aqk10 = Aqk + o_c1[:, None] * (HV*BT) + o_i[None, :]
         tl.store(p_Aqk10, (b_Aqk10 * scale).to(Aqk.dtype.element_ty), mask=m_A1)
 
         p_b1 = beta + bos * HV + i_hv + o_c1 * HV
         b_b1 = tl.load(p_b1, mask=m_tc1, other=0.0).to(tl.float32)
         b_Akk10 = b_Akk10 * b_b1[:, None]
-    if NC >= 3 and i_tc2 < T:
+    if b_have2:
         p_Aqk20 = Aqk + o_c2[:, None] * (HV*BT) + o_i[None, :]
         p_Aqk21 = Aqk + o_c2[:, None] * (HV*BT) + (o_i + BC)[None, :]
         tl.store(p_Aqk20, (b_Aqk20 * scale).to(Aqk.dtype.element_ty), mask=m_A2)
@@ -272,7 +298,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         b_b2 = tl.load(p_b2, mask=m_tc2, other=0.0).to(tl.float32)
         b_Akk20 = b_Akk20 * b_b2[:, None]
         b_Akk21 = b_Akk21 * b_b2[:, None]
-    if NC >= 4 and i_tc3 < T:
+    if b_have3:
         p_Aqk30 = Aqk + o_c3[:, None] * (HV*BT) + o_i[None, :]
         p_Aqk31 = Aqk + o_c3[:, None] * (HV*BT) + (o_i + BC)[None, :]
         p_Aqk32 = Aqk + o_c3[:, None] * (HV*BT) + (o_i + 2*BC)[None, :]
@@ -1009,6 +1035,7 @@ def chunk_kda_fwd_intra(
         )
 
     # Step 2: Fused inter + solve_tril (works for both fixed-len and varlen)
+    inter_full = IS_PPU_V900P and cu_seqlens is None and T % BT == 0
     grid = (B * HV, NT) if head_major else (NT, B * HV)
     chunk_kda_fwd_kernel_inter_solve_fused[grid](
         q=q,
@@ -1031,6 +1058,7 @@ def chunk_kda_fwd_intra(
         USE_SAFE_GATE=safe_gate,
         USE_GRAPH=use_graph,
         HEAD_MAJOR=head_major,
+        FULL=inter_full,
         FULL_AKK=full_akk,
     )
     w, u, qg, kg = recompute_w_u_fwd(
