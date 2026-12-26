@@ -195,7 +195,12 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     ################################################################################
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
-        m_k = o_k < K
+        if K % BK == 0:
+            # K and BK are both constexpr, so a K that divides evenly into the K tile makes
+            # every column lane in range and the mask a compile-time true.
+            m_k = tl.full([BK], True, tl.int1)
+        else:
+            m_k = o_k < K
 
         m_ck0 = m_tc0[:, None] & m_k[None, :]
         p_k0 = k + o_c0[:, None] * (H*K) + o_k[None, :]
