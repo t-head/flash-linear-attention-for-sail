@@ -21,11 +21,24 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2
-from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, autotune_cache_kwargs, check_shared_mem
+from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, IS_PPU_M890, autotune_cache_kwargs, check_shared_mem
 
 BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
+
+
+def _m890_dqkg_hoist(v, cu_seqlens, chunk_indices, use_graph):
+    """Whether the dv2 block of the WY backward may run ahead of the key loop.
+
+    Moving it out of the loop drops the warp-wide barrier that otherwise sits between the
+    key-tile dots and their epilogue, so it is only worth taking where that barrier costs
+    occupancy headroom. It is a reordering of the same loads, dots and stores, and the
+    kernel itself still decides whether the value axis fits one tile.
+    """
+    if not IS_PPU_M890 or cu_seqlens is not None or chunk_indices is not None or use_graph:
+        return False
+    return v.shape[-1] == 128 and not torch.cuda.is_current_stream_capturing()
 
 
 @triton.heuristics({
@@ -132,7 +145,7 @@ def chunk_kda_bwd_kernel_dAv(
         if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
         if not (IS_NVIDIA_SM100 and BK == 32 and num_warps != 2)
     ],
-    key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'],
+    key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'] + (['M890_DQKG'] if IS_PPU_M890 else []),
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -168,6 +181,7 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
+    M890_DQKG: tl.constexpr = False,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
@@ -228,6 +242,17 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
         b_v_new_0 = tl.load(v_new + o_t[:, None] * (HV*V) + o_v0[None, :], mask=m_tv0, other=0.0)
         b_do_0 = tl.load(do + o_t[:, None] * (HV*V) + o_v0[None, :], mask=m_tv0, other=0.0)
         b_dv_0 = tl.load(dv + o_t[:, None] * (HV*V) + o_v0[None, :], mask=m_tv0, other=0.0)
+        if M890_DQKG:
+            # dv2 and the dA / db terms it feeds read the v tile only, so the whole block can
+            # run once here instead of behind a warp-wide barrier inside the key loop. Moving it
+            # lets the compiler reassociate the fp32 db reduction, which shifts db in the last bits.
+            b_v_0 = tl.load(v + o_t[:, None] * (HV*V) + o_v0[None, :], mask=m_tv0, other=0.0)
+            b_dA = tl.dot(b_dv_0, tl.trans(b_v_0), b_dA)
+            b_dvb_0 = tl.dot(b_A, b_dv_0)
+            b_db += tl.sum(b_dvb_0 * b_v_0, 1)
+            b_dv2_0 = b_dvb_0 * b_beta[:, None]
+            tl.store(dv2 + o_t[:, None] * (HV*V) + o_v0[None, :],
+                     b_dv2_0.to(dv2.dtype.element_ty), mask=m_tv0)
 
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
@@ -236,11 +261,6 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
 
         p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
         p_g = g + o_t[:, None] * (HV*K) + o_k[None, :]
-        b_k = tl.load(p_k, mask=m_tk, other=0.0)
-        b_g = tl.load(p_g, mask=m_tk, other=0.0).to(tl.float32)
-
-        p_gn = g + (min(T, i_t * BT + BT) - 1).to(tl.int64) * HV*K + o_k
-        b_gn = tl.load(p_gn, mask=m_k, other=0).to(tl.float32)
 
         b_dq = tl.zeros([BT, BK], dtype=tl.float32)
         b_dk = tl.zeros([BT, BK], dtype=tl.float32)
@@ -272,20 +292,29 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
             b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
             b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
             b_dw = tl.dot(b_dv.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dw)
-            tl.debug_barrier()  # DO NOT REMOVE THIS LINE!
-            if i_k == 0:
-                p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
-                p_dv2 = dv2 + o_t[:, None] * (HV*V) + o_v[None, :]
+            if not (M890_DQKG and NV == 1):
+                tl.debug_barrier()  # DO NOT REMOVE THIS LINE!
+                if i_k == 0:
+                    p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
+                    p_dv2 = dv2 + o_t[:, None] * (HV*V) + o_v[None, :]
 
-                b_v = tl.load(p_v, mask=m_tv, other=0.0)
+                    b_v = tl.load(p_v, mask=m_tv, other=0.0)
 
-                b_dA = tl.dot(b_dv, tl.trans(b_v), b_dA)
+                    b_dA = tl.dot(b_dv, tl.trans(b_v), b_dA)
 
-                b_dvb = tl.dot(b_A, b_dv)
-                b_dv2 = b_dvb * b_beta[:, None]
-                b_db += tl.sum(b_dvb * b_v, 1)
+                    b_dvb = tl.dot(b_A, b_dv)
+                    b_dv2 = b_dvb * b_beta[:, None]
+                    b_db += tl.sum(b_dvb * b_v, 1)
 
-                tl.store(p_dv2, b_dv2.to(p_dv2.dtype.element_ty), mask=m_tv)
+                    tl.store(p_dv2, b_dv2.to(p_dv2.dtype.element_ty), mask=m_tv)
+
+        # the key and gate tiles are only needed after the value loop, so load them there
+        # instead of carrying them through every value tile
+        b_k = tl.load(p_k, mask=m_tk, other=0.0)
+        b_g = tl.load(p_g, mask=m_tk, other=0.0).to(tl.float32)
+
+        p_gn = g + (min(T, i_t * BT + BT) - 1).to(tl.int64) * HV*K + o_k
+        b_gn = tl.load(p_gn, mask=m_k, other=0).to(tl.float32)
 
         b_gk_exp = exp2(b_g)
         b_gb = b_gk_exp * b_beta[:, None]
@@ -410,6 +439,7 @@ def chunk_kda_bwd_wy_dqkg_fused(
 ):
     B, T, H, K, HV, V = *k.shape, v.shape[2], v.shape[-1]
     BT = chunk_size
+    m890_dqkg = _m890_dqkg_hoist(v, cu_seqlens, chunk_indices, use_graph)
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
@@ -461,6 +491,7 @@ def chunk_kda_bwd_wy_dqkg_fused(
         BT=BT,
         STATE_V_FIRST=state_v_first,
         USE_GRAPH=use_graph,
+        M890_DQKG=m890_dqkg,
     )
     dv = dv2
     return dq, dk, dv, db, dg, dA
