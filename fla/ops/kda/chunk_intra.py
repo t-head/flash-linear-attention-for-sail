@@ -989,9 +989,9 @@ def chunk_kda_fwd_intra(
 
     # Sweeping the head index fastest keeps the concurrently resident blocks inside one
     # contiguous token range of q/k/g instead of one head's whole column, so their loads
-    # and stores walk memory in address order. That only pays off once there are enough
-    # heads to fill the machine; at TP=2 head counts the chunk-major order measures faster.
-    head_major = IS_PPU_V900P and cu_seqlens is None and HV >= 64
+    # and stores walk memory in address order. That pays off from HV = 48 up, which covers
+    # TP=1 and TP=2 on the M890P; below that the grid no longer fills the machine either way.
+    head_major = IS_PPU_V900P and cu_seqlens is None and HV >= 48
 
     if safe_gate:
         # The sub-chunk tiles are much smaller than the inter-solve ones, so they profit from
