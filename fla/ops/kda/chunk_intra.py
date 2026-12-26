@@ -727,7 +727,7 @@ def chunk_kda_bwd_kernel_intra(
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=["BT", "BC", "HV"] + (['USE_AIU', 'FULL'] if IS_PPU_V900P else []),
+    key=["BT", "BC", "HV"] + (['USE_AIU', 'FULL', 'HEAD_MAJOR'] if IS_PPU_V900P else []),
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -754,8 +754,12 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     USE_GRAPH: tl.constexpr = False,
     USE_AIU: tl.constexpr = False,
     FULL: tl.constexpr = False,
+    HEAD_MAJOR: tl.constexpr = False,
 ):
-    i_t, i_i, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    if HEAD_MAJOR:
+        i_bh, i_i, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    else:
+        i_t, i_i, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
 
@@ -842,26 +846,27 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     p_Akk = Akk + o_c[:, None] * (HV*BC) + o_i[None, :]
     if FULL:
         tl.store(p_Aqk, b_Aqk.to(Aqk.dtype.element_ty))
-        tl.store(p_Akk, b_Akk.to(Akk.dtype.element_ty))
+        tl.store(p_Akk, tl.where(m_Akk, -b_Akk, 0.).to(Akk.dtype.element_ty))
     else:
         tl.store(p_Aqk, b_Aqk.to(Aqk.dtype.element_ty), mask=m_Aqk_st)
-        tl.store(p_Akk, b_Akk.to(Akk.dtype.element_ty), mask=m_Akk_st)
+        tl.store(p_Akk, tl.where(m_Akk, -b_Akk, 0.).to(Akk.dtype.element_ty), mask=m_Akk_st)
 
     tl.debug_barrier()
 
+    # The substitution reads this tile back a row at a time, so it is stored already negated
+    # and with +0.0 above the diagonal: that is exactly the row the loop used to rebuild with
+    # a negation and a column mask on every iteration.
     b_Ai = -b_Akk
     if FULL:
         # Every sub-chunk is full, so the bound is BC and the substitution unrolls; the
         # compiler can then issue every row load before the dependent chain.
         for i in tl.static_range(2, BC):
-            b_a = -tl.load(Akk + (i_ti + i) * HV*BC + o_i)
-            b_a = tl.where(o_i < i, b_a, 0.)
+            b_a = tl.load(Akk + (i_ti + i) * HV*BC + o_i)
             b_a += tl.sum(b_a[:, None] * b_Ai, 0)
             b_Ai = tl.where((o_i == i)[:, None], b_a, b_Ai)
     else:
         for i in range(2, min(BC, T - i_ti)):
-            b_a = -tl.load(Akk + (i_ti + i) * HV*BC + o_i)
-            b_a = tl.where(o_i < i, b_a, 0.)
+            b_a = tl.load(Akk + (i_ti + i) * HV*BC + o_i)
             b_a += tl.sum(b_a[:, None] * b_Ai, 0)
             b_Ai = tl.where((o_i == i)[:, None], b_a, b_Ai)
     b_Ai += m_I
@@ -952,7 +957,10 @@ def chunk_kda_fwd_intra(
     head_major = IS_PPU_V900P and cu_seqlens is None and HV >= 64
 
     if safe_gate:
-        grid = (NT, NC, B * HV)
+        # The sub-chunk tiles are much smaller than the inter-solve ones, so they profit from
+        # the head-major order at every head count that reaches the M890P, not just HV >= 64.
+        sub_chunk_head_major = IS_PPU_V900P and cu_seqlens is None
+        grid = (B * HV, NC, NT) if sub_chunk_head_major else (NT, NC, B * HV)
         BK = triton.next_power_of_2(K)
         # Staging the read-once q/k/g tiles through the AIU is only safe when every
         # sub-chunk is full (aiu_load clamps rows but has no row mask) and the BK-wide
@@ -983,6 +991,7 @@ def chunk_kda_fwd_intra(
             USE_GRAPH=use_graph,
             USE_AIU=use_aiu,
             FULL=full,
+            HEAD_MAJOR=sub_chunk_head_major,
         )
     else:
         Aqk, Akkd = chunk_kda_fwd_intra_token_parallel(
