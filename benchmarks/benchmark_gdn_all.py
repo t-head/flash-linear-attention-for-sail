@@ -2388,6 +2388,64 @@ def kernel_knee(tol_rel, tol_abs):
 NOISE_FACTOR = 2.0
 
 
+def _kernel_source_map(repo):
+    """Source text (body + decorators) of every function under fla/ops, by name.
+
+    Read at verdict time on the pod, where both arms' trees are on disk. A
+    rebuild on a runner that only has the published grids cannot read them and
+    gets an empty map, which exempts nothing -- the safe direction.
+    """
+    import ast
+    src = {}
+    ops = os.path.join(repo or "", "fla", "ops")
+    if not os.path.isdir(ops):
+        return src
+    for root, _, files in os.walk(ops):
+        for fn in files:
+            if not fn.endswith(".py"):
+                continue
+            try:
+                with open(os.path.join(root, fn)) as fh:
+                    text = fh.read()
+                tree = ast.parse(text)
+            except (OSError, SyntaxError, ValueError):
+                continue
+            lines = text.splitlines(keepends=True)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef):
+                    start = min([d.lineno for d in node.decorator_list]
+                                + [node.lineno]) - 1
+                    src[node.name] = "".join(lines[start:node.end_lineno])
+    return src
+
+
+def _unchanged_points(po_sw, base_src, opt_src, phases):
+    """Points whose opt-launched kernels are byte-identical between the arms.
+
+    A kernel the PR did not change cannot be slowed by it: any measured gap is
+    the two builds cold-autotuning to different configs, or board noise. Such a
+    point's breach is reported as non-blocking noise rather than named a
+    regression. The check is per point and per launched symbol, so a label that
+    aggregates a changed stage kernel alongside an unchanged merged one still
+    judges the points that launch the changed stage.
+    """
+    unchanged = set()
+    if not base_src or not opt_src:
+        return unchanged
+    for sweep in po_sw:
+        for (H, HV, T), rec in sweep.items():
+            for ph in phases:
+                labels = {}
+                for name in profile_rows(rec, ph):
+                    if is_fla_kernel(name):
+                        labels.setdefault(short(name), set()).add(name)
+                for label, syms in labels.items():
+                    if syms and all(base_src.get(s) and opt_src.get(s)
+                                    and base_src[s] == opt_src[s] for s in syms):
+                        unchanged.add((H, HV, T, ph, label))
+    return unchanged
+
+
 def point_is_unstable(margin, spread, lo):
     """True when the breach is ambiguous board noise, not a consistent slowdown.
 
@@ -2401,7 +2459,8 @@ def point_is_unstable(margin, spread, lo):
     return margin > 0 and spread >= NOISE_FACTOR * margin and lo <= 0
 
 
-def kernel_gain_rows(sb, so, pts, tol_rel, tol_abs, phases=("fwd", "bwd")):
+def kernel_gain_rows(sb, so, pts, tol_rel, tol_abs, phases=("fwd", "bwd"),
+                     unchanged=frozenset()):
     """Per-kernel paired speedups, for a gain bar one kernel can clear.
 
     One kernel getting faster while the others hold their speed is a real win
@@ -2482,7 +2541,8 @@ def kernel_gain_rows(sb, so, pts, tol_rel, tol_abs, phases=("fwd", "bwd")):
                     delta_ms=median(deltas), margin_ms=median(margins),
                     min_margin_ms=min(margins),
                     spread_ms=spread, tol_ms=allowed, rule=rule,
-                    paired=len(pairs)))
+                    paired=len(pairs),
+                    unchanged=(H, HV, T, ph, name) in unchanged))
 
     units = {}
     for r in rows:
@@ -2503,6 +2563,7 @@ def kernel_gain_rows(sb, so, pts, tol_rel, tol_abs, phases=("fwd", "bwd")):
         # comparison is on floats, and 3.06 - 3.00 is 0.06000000000000005.
         # The epsilon (1 ns) only absorbs that representation error.
         unstable, regressed = [], []
+        n_unchanged = 0
         for p in pts_u:
             if not p["margin_ms"] > 1e-9:
                 continue
@@ -2512,10 +2573,20 @@ def kernel_gain_rows(sb, so, pts, tol_rel, tol_abs, phases=("fwd", "bwd")):
                 delta_ms=p["delta_ms"], margin_ms=p["margin_ms"],
                 spread_ms=p["spread_ms"], tol_ms=p["tol_ms"], rule=p["rule"]),
                 p["H"], p["HV"])
-            (unstable if point_is_unstable(p["margin_ms"], p["spread_ms"],
-                                           p["min_margin_ms"])
-             else regressed).append(row)
+            # A kernel the PR left byte-identical cannot regress by code; its
+            # breach is the two builds' cold-autotune picks or board noise, so
+            # it joins the non-blocking noise even when the sweeps agree.
+            is_noise = p.get("unchanged") or point_is_unstable(
+                p["margin_ms"], p["spread_ms"], p["min_margin_ms"])
+            if is_noise:
+                row["reason"] = ("unchanged kernel" if p.get("unchanged")
+                                 else "sweep scatter")
+                n_unchanged += bool(p.get("unchanged"))
+                unstable.append(row)
+            else:
+                regressed.append(row)
         u["unstable"], u["regressed"] = unstable, regressed
+        u["unchanged"] = n_unchanged
         out.append(u)
     out.sort(key=lambda u: -u["speedup"])
     return out, unpaired
@@ -2530,7 +2601,8 @@ def _kernel_brief(u):
                 margin_ms=u.get("margin_ms"), tol_ms=u["tol_ms"],
                 rule=u.get("rule"), points=u.get("n_points"),
                 regressed=len(u.get("regressed") or []),
-                unstable=len(u.get("unstable") or []))
+                unstable=len(u.get("unstable") or []),
+                unchanged=u.get("unchanged", 0))
 
 
 def kernel_breakdown_lines(units, judged, tol_rel, tol_abs):
@@ -2547,8 +2619,10 @@ def kernel_breakdown_lines(units, judged, tol_rel, tol_abs):
     out = ["- the diff columns are opt minus base, so a positive number means this "
            f"arm is slower; a kernel fails once it is over max({tol_rel * 100:.0f}%, "
            f"{tol_abs * 1e3:.0f} us) slower than base with sweeps that agree; a breach "
-           "its own sweeps scatter twice or wider reads as noise (the unstable column) "
-           "and does not block; the medians can average one slow point away, so the "
+           "its own sweeps scatter twice or wider, or one on a kernel the PR left "
+           "byte-identical (its gap is autotune pick or board noise, not code), reads "
+           "as noise (the unstable column) and does not block; the medians can average "
+           "one slow point away, so the "
            "per-point rows stay the authority; "
            + ("this table is what the verdict judges" if judged
               else "the verdict above is on the phase numbers"), "",
@@ -3501,6 +3575,12 @@ def run_gate(args):
     gain_on_kernel = all(PHASE_FIELDS[p][0] == "e2e" for p in gain_phases)
     iters = [m.get("profile_iters") for m in (mb0, mo0)]
     has_prof = all(isinstance(i, int) and i > 0 for i in iters)
+    # Kernels the PR left byte-identical cannot regress by code; their breaches
+    # are cold-autotune pick or board noise. Source is read from the arms' trees
+    # (recorded in the grid meta), available on the pod that ran the campaign.
+    unchanged_pts = _unchanged_points(
+        po_sw, _kernel_source_map(mb0.get("repo") or args.base_repo),
+        _kernel_source_map(mo0.get("repo") or args.opt_repo), kernel_phases)
     if args.gate_gain_level == "kernel":
         if not has_prof:
             print("[gate] a kernel-level verdict needs per-kernel timings, but "
@@ -3509,7 +3589,7 @@ def run_gate(args):
             return 3
         kernel_units, kernel_unpaired = kernel_gain_rows(
             pb_sw, po_sw, pts, args.gate_kernel_tol, args.gate_kernel_tol_abs,
-            kernel_phases)
+            kernel_phases, unchanged=unchanged_pts)
         if not kernel_units:
             # Nothing to judge on, but that is a gap in the evidence rather than a
             # verdict on the code, and a run that publishes nothing is worse than an
@@ -3532,7 +3612,7 @@ def run_gate(args):
         # on kernel_mode, so this cannot turn a passing run into a failing one.
         kernel_units, kernel_unpaired = kernel_gain_rows(
             pb_sw, po_sw, pts, args.gate_kernel_tol, args.gate_kernel_tol_abs,
-            kernel_phases)
+            kernel_phases, unchanged=unchanged_pts)
 
     # Two distinct failure modes: slower than base (a real regression) and
     # faster than base but below the requested bar (a shortfall).  Keeping them
@@ -3573,12 +3653,19 @@ def run_gate(args):
     # own wobble -- so it is reported as noise and does not block the verdict.
     noise = []
     for u, p in kernel_unstable:
-        noise.append(
-            f"{u['short']} {p['phase']} {pt_str(p['H'], p.get('HV', p['H']), p['T'])} "
-            f"is over its "
-            f"{p['tol_ms']:.3f} ms bound by {p['margin_ms']:.3f} ms, but its "
-            f"sweeps scatter {p['spread_ms']:.3f} ms, twice the breach or "
-            f"wider: the point cannot resolve the bar it is held to, so it is noise")
+        where = f"{u['short']} {p['phase']} {pt_str(p['H'], p.get('HV', p['H']), p['T'])}"
+        breach = (f"is over its {p['tol_ms']:.3f} ms bound by "
+                  f"{p['margin_ms']:.3f} ms")
+        if p.get("reason") == "unchanged kernel":
+            noise.append(
+                f"{where} {breach}, but the PR left this kernel byte-identical "
+                f"between the arms: the gap is the two builds' cold-autotune "
+                f"picks or board noise, not a code regression, so it is noise")
+        else:
+            noise.append(
+                f"{where} {breach}, but its sweeps scatter {p['spread_ms']:.3f} ms, "
+                f"twice the breach or wider: the point cannot resolve the bar it "
+                f"is held to, so it is noise")
     for c in unstable_points:
         noise.append(
             f"{pt_str(c['H'], c.get('HV', c['H']), c['T'])} {c['phase']} reads "

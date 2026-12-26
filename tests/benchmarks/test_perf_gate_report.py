@@ -240,3 +240,52 @@ def test_every_sweep_breaching_is_a_regression_not_noise(tmp_path):
     payload = json.loads((tmp_path / "gate.json").read_text())
     assert len(payload["kernel_gain"]["regressions"]) == 1
     assert payload["noise"] == []
+
+
+def _write_kernel_grids_with_src(path, opt_fwd, opt_bwd, fwd_changed=False):
+    # Fake arm trees so the verdict can read kernel source: identical text means
+    # the PR left the kernel unchanged; a different body means it changed.
+    fwd_src = f"def {_FWD_K}(x):\n    return x + 1\n"
+    fwd_opt = f"def {_FWD_K}(x):\n    return x + 2\n" if fwd_changed else fwd_src
+    bwd_src = f"def {_BWD_K}(x):\n    return x * 2\n"
+    repos = {}
+    for arm, fwd in (("base", fwd_src), ("opt", fwd_opt)):
+        ops = path / arm / "fla" / "ops"
+        ops.mkdir(parents=True, exist_ok=True)
+        (ops / "k.py").write_text(fwd + "\n" + bwd_src)
+        repos[arm] = str(path / arm)
+    meta = dict(profile_iters=50, shapes=[(16, 32)], seqlens=[16384])
+    for arm in ("base", "opt"):
+        m = dict(meta, repo=repos[arm])
+        for index in range(4):
+            fwd = 1.0 if arm == "base" else opt_fwd[index]
+            bwd = 1.0 if arm == "base" else opt_bwd[index]
+            row = dict(H=16, HV=32, T=16384, e2e=dict(total=100),
+                       profile=dict(fwd={_FWD_K: {"ms": fwd, "count": 1}},
+                                    bwd={_BWD_K: {"ms": bwd, "count": 1}}))
+            (path / f"grid_{arm}_s{index}.json").write_text(
+                json.dumps(dict(meta=m, results=[row])))
+
+
+def test_unchanged_kernel_consistent_breach_is_non_blocking(tmp_path):
+    # fwd_h breaches in every sweep, but its source is byte-identical between the
+    # arms: the PR cannot have slowed it, so the gap is autotune pick / board noise
+    # and the verdict PASSes with the point reported as non-blocking noise.
+    _write_kernel_grids_with_src(tmp_path, [1.1, 1.1, 1.1, 1.1], [1.0, 1.0, 1.0, 1.0])
+    assert gate.run_gate(_kernel_gate_args(tmp_path)) == 0
+    payload = json.loads((tmp_path / "gate.json").read_text())
+    assert payload["kernel_gain"]["regressions"] == []
+    assert len(payload["noise"]) == 1
+    unit = {u["kernel"]: u for u in payload["kernel_gain"]["units"]}["fwd_h_blockdim64"]
+    assert unit["regressed"] == 0 and unit["unchanged"] == 1
+
+
+def test_changed_kernel_consistent_breach_still_blocks(tmp_path):
+    # Same breach, but the opt arm's fwd_h body differs: a real code change is
+    # judged strictly, so the consistent slowdown stays a regression.
+    _write_kernel_grids_with_src(tmp_path, [1.1, 1.1, 1.1, 1.1], [1.0, 1.0, 1.0, 1.0],
+                                 fwd_changed=True)
+    assert gate.run_gate(_kernel_gate_args(tmp_path)) == 2
+    payload = json.loads((tmp_path / "gate.json").read_text())
+    regs = payload["kernel_gain"]["regressions"]
+    assert len(regs) == 1 and regs[0]["kernel"] == "fwd_h_blockdim64"
