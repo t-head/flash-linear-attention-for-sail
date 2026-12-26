@@ -19,6 +19,7 @@ from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.utils import (
     IS_NVIDIA_HOPPER,
     IS_PPU_M890,
+    IS_PPU_V900P,
     TRITON_ABOVE_3_6_0,
     TRITON_ABOVE_3_8_0,
     autotune_cache_kwargs,
@@ -1038,8 +1039,13 @@ def chunk_gla_fwd_o_gk(
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
-    # Please ensure zeros, since vllm will use padding v
-    o = torch.zeros_like(v)
+    if IS_PPU_V900P and cu_seqlens is None:
+        # every program owns one (chunk, V tile) of one head and stores the whole [BT, BV]
+        # block, so no element of o is left for a fill to initialize
+        o = torch.empty_like(v)
+    else:
+        # Please ensure zeros, since vllm will use padding v
+        o = torch.zeros_like(v)
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * HV)
     chunk_gla_fwd_kernel_o[grid](
         q=q,

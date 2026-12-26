@@ -38,6 +38,11 @@ else:
 # TF32 rounding makes safe-gate gradient error grow with context length; bf16x3 reduces it and runs faster than TF32.
 SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if TRITON_ABOVE_3_6_0 and not IS_NPU else 'ieee')
 
+# The inverse the fused inter/solve kernel writes is lower triangular, so the blocks above the
+# tile diagonal are exactly zero. Storing those zeros from the kernel itself lets the caller
+# hand it an uninitialized buffer instead of paying for a separate device fill of the tile.
+WRITE_FULL_AKK = IS_PPU_V900P
+
 ################################################################################
 # Fused inter + solve_tril kernel: compute off-diagonal Akk and solve in one pass
 ################################################################################
@@ -84,6 +89,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     USE_SAFE_GATE: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
     HEAD_MAJOR: tl.constexpr = False,
+    FULL_AKK: tl.constexpr = False,
 ):
     """
     Fused kernel: compute inter-subchunk Akk + solve_tril in one pass.
@@ -406,6 +412,18 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         tl.store(p_Akk31, b_Ai31.to(Akk.dtype.element_ty), mask=m_A3)
         tl.store(p_Akk32, b_Ai32.to(Akk.dtype.element_ty), mask=m_A3)
         tl.store(p_Akk33, b_Ai33.to(Akk.dtype.element_ty), mask=m_A3)
+
+    if FULL_AKK:
+        # the blocks above the tile diagonal, which the inverse leaves at zero
+        b_z = tl.zeros([BC, BC], dtype=Akk.dtype.element_ty)
+        tl.store(Akk + o_c0[:, None] * (HV*BT) + (o_i + BC)[None, :], b_z, mask=m_A0)
+        if NC >= 3:
+            tl.store(Akk + o_c0[:, None] * (HV*BT) + (o_i + 2*BC)[None, :], b_z, mask=m_A0)
+            tl.store(Akk + o_c1[:, None] * (HV*BT) + (o_i + 2*BC)[None, :], b_z, mask=m_A1)
+        if NC >= 4:
+            tl.store(Akk + o_c0[:, None] * (HV*BT) + (o_i + 3*BC)[None, :], b_z, mask=m_A0)
+            tl.store(Akk + o_c1[:, None] * (HV*BT) + (o_i + 3*BC)[None, :], b_z, mask=m_A1)
+            tl.store(Akk + o_c2[:, None] * (HV*BT) + (o_i + 3*BC)[None, :], b_z, mask=m_A2)
 
 
 @triton.heuristics({
@@ -916,8 +934,14 @@ def chunk_kda_fwd_intra(
     NC = triton.cdiv(BT, BC)
 
     Aqk = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype)
-    # Akk must be zero-initialized - kernel only writes lower triangular
-    Akk = torch.zeros(B, T, HV, BT, device=k.device, dtype=k.dtype)
+    # Without cu_seqlens every program owns one whole tile, so a kernel that writes the blocks
+    # above the diagonal as well leaves nothing for the device fill to do.
+    full_akk = WRITE_FULL_AKK and cu_seqlens is None
+    if full_akk:
+        Akk = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype)
+    else:
+        # Akk must be zero-initialized - kernel only writes lower triangular
+        Akk = torch.zeros(B, T, HV, BT, device=k.device, dtype=k.dtype)
     # Separate fp32 buffer for diagonal 16x16 blocks (for precision in solve_tril)
     Akkd = torch.empty(B, T, HV, BC, device=k.device, dtype=torch.float32)
 
@@ -998,6 +1022,7 @@ def chunk_kda_fwd_intra(
         USE_SAFE_GATE=safe_gate,
         USE_GRAPH=use_graph,
         HEAD_MAJOR=head_major,
+        FULL_AKK=full_akk,
     )
     w, u, qg, kg = recompute_w_u_fwd(
         k=k,
