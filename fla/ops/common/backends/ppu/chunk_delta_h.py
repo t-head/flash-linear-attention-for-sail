@@ -290,13 +290,13 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_g_reg = tl.load(p_g0, mask=m_t0, other=0.0).to(tl.float32)
 
     # Carry the last gate row across iterations so its load overlaps the state update.
-    if fast_state:
-        gate_cols = tl.arange(0, K)
-        gate_index = min(T.to(tl.int64), BT) - 1
-        gate_next = tl.load(
-            gk + (bos + gate_index) * HV*K + i_h * K + gate_cols,
-            mask=NT > 0, other=0.0,
-        ).to(tl.float32)
+    # The carried names are bound here, outside every branch, because the loop body
+    # cannot read a name that was first bound inside a branch above it; the first row
+    # is loaded on i_t == 0 below.
+    gate_cols = tl.arange(0, K)
+    gate_next = tl.zeros([K], dtype=tl.float32)
+    gate_lo = tl.zeros([64], dtype=tl.float32)
+    gate_hi = tl.zeros([64], dtype=tl.float32)
 
     # main recurrence
     for i_t in range(NT):
@@ -306,7 +306,14 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         o_t = i_t_int64 * BT + tl.arange(0, BT)
         m_t = o_t < T
         if fast_state:
-            gate_raw = gate_next
+            if i_t == 0:
+                gate_index0 = min(T.to(tl.int64), BT) - 1
+                gate_raw = tl.load(
+                    gk + (bos + gate_index0) * HV*K + i_h * K + gate_cols,
+                    mask=NT > 0, other=0.0,
+                ).to(tl.float32)
+            else:
+                gate_raw = gate_next
             gate_index = min((i_t_int64 + 2) * BT, T) - 1
             gate_next = tl.load(
                 gk + (bos + gate_index) * HV*K + i_h * K + gate_cols,
