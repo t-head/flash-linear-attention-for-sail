@@ -463,7 +463,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=['BK', 'NC', 'BT', 'HV'],
+    key=['BK', 'NC', 'BT', 'HV'] + (['HEAD_FAST'] if IS_PPU_V900P else []),
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['B', 'T'])
@@ -497,9 +497,18 @@ def chunk_kda_bwd_kernel_intra(
     GATE_SHIFT: tl.constexpr,
     USE_GATHER: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
+    HEAD_FAST: tl.constexpr = False,
 ):
-    i_kc, i_t = unflatten_program_id(tl.cdiv(K, BK) * NC)
-    i_bh = tl.program_id(1).to(tl.int64)
+    if HEAD_FAST:
+        # The head axis is the inner stride of q/k/g, so walking it fastest keeps the
+        # programs that are resident together inside one contiguous token range. It only
+        # moves which program owns which tile, so no output element changes.
+        i_bh = tl.program_id(0).to(tl.int64)
+        i_kc = tl.program_id(1).to(tl.int64)
+        i_t = tl.program_id(2).to(tl.int64)
+    else:
+        i_kc, i_t = unflatten_program_id(tl.cdiv(K, BK) * NC)
+        i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
     i_k, i_i = i_kc // NC, i_kc % NC
@@ -1132,7 +1141,8 @@ def chunk_kda_bwd_intra(
         dk2 = torch.empty_like(dk)
         db2 = beta.new_empty(NK, *beta.shape, dtype=torch.float)
         dg2 = torch.empty_like(dg, dtype=torch.float)
-    grid = (NK * NC * NT, B * HV)
+    head_fast = IS_PPU_V900P and cu_seqlens is None and not use_graph
+    grid = (B * HV, NK * NC, NT) if head_fast else (NK * NC * NT, B * HV)
     chunk_kda_bwd_kernel_intra[grid](
         q=q,
         k=k,
@@ -1162,6 +1172,7 @@ def chunk_kda_bwd_intra(
         GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.) * RCP_LN2,
         USE_GATHER=IS_GATHER_SUPPORTED,
         USE_GRAPH=use_graph,
+        HEAD_FAST=head_fast,
     )
     dq = dq2
     dk = dk2
