@@ -10,7 +10,6 @@ import triton
 import triton.language as tl
 
 from fla.backends import dispatch
-from fla.ops.kda.chunk_bwd_intra import chunk_kda_bwd_intra as _chunk_kda_bwd_intra_v062
 from fla.ops.kda.chunk_intra_token_parallel import chunk_kda_fwd_intra_token_parallel
 from fla.ops.kda.wy_fast import recompute_w_u_fwd
 from fla.ops.utils import prepare_chunk_indices
@@ -22,13 +21,10 @@ from fla.ops.utils.ppu import _aiu_enabled_for
 from fla.utils import (
     IS_GATHER_SUPPORTED,
     IS_NPU,
-    IS_NVIDIA,
     IS_PPU_V900P,
     IS_TF32_SUPPORTED,
     TRITON_ABOVE_3_6_0,
     autotune_cache_kwargs,
-    check_shared_mem,
-    device_torch_lib,
 )
 
 if IS_TF32_SUPPORTED:
@@ -1090,33 +1086,6 @@ def chunk_kda_fwd_intra(
     return w, u, qg, kg, Aqk, Akk
 
 
-_V900P = IS_NVIDIA and device_torch_lib.get_device_name(0) in ('ZW-V900P', 'ZW-M890P')
-
-
-def _use_v900_kda_bwd_intra(
-    q, k, g, beta, dAqk, dAkk, dq, dk, dg,
-    cu_seqlens, use_graph, safe_gate, output_dtype, BT,
-):
-    if not (safe_gate and _V900P and not use_graph and cu_seqlens is None):
-        return False
-    B, T, H, K, HV = *k.shape, g.shape[2]
-    BC = min(16, BT)
-    BK = min(64 if check_shared_mem() else 32, triton.next_power_of_2(K))
-    dq2_dtype = dq.dtype if output_dtype is None or output_dtype == dq.dtype else output_dtype
-    dk2_dtype = dk.dtype if output_dtype is None or output_dtype == dk.dtype else output_dtype
-    return (
-        B == 1 and K == 128
-        and H == HV
-        and H in (48, 96)
-        and T > 0
-        and (BT, BC, BK) == (64, 16, 64)
-        and q.dtype == k.dtype == torch.bfloat16
-        and dq2_dtype == dk2_dtype == torch.bfloat16
-        and all(t.dtype == torch.float32 for t in (g, beta, dAqk, dAkk, dq, dk, dg))
-        and device_torch_lib.get_device_name(q.device) in ('ZW-V900P', 'ZW-M890P')
-    )
-
-
 @dispatch('kda')
 def chunk_kda_bwd_intra(
     q: torch.Tensor,
@@ -1135,36 +1104,11 @@ def chunk_kda_bwd_intra(
     safe_gate: bool = False,
     lower_bound: float | None = None,
     use_graph: bool = False,
-    output_dtype: torch.dtype | None = None,
 ):
     B, T, H, K, HV = *k.shape, g.shape[2]
     BT = chunk_size
     BC = min(16, BT)
     BK = min(32, triton.next_power_of_2(K))
-
-    if _use_v900_kda_bwd_intra(
-        q, k, g, beta, dAqk, dAkk, dq, dk, dg,
-        cu_seqlens, use_graph, safe_gate, output_dtype, BT,
-    ):
-        return _chunk_kda_bwd_intra_v062(
-            q=q,
-            k=k,
-            g=g,
-            beta=beta,
-            dAqk=dAqk,
-            dAkk=dAkk,
-            dq=dq,
-            dk=dk,
-            db=db,
-            dg=dg,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            chunk_size=chunk_size,
-            safe_gate=safe_gate,
-            lower_bound=lower_bound,
-            use_graph=use_graph,
-            output_dtype=output_dtype,
-        )
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
