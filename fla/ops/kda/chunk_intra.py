@@ -21,6 +21,7 @@ from fla.ops.utils.ppu import _aiu_enabled_for
 from fla.utils import (
     IS_GATHER_SUPPORTED,
     IS_NPU,
+    IS_PPU_M890,
     IS_PPU_V900P,
     IS_TF32_SUPPORTED,
     TRITON_ABOVE_3_6_0,
@@ -999,6 +1000,11 @@ def chunk_kda_fwd_intra(
             # A 16-wide K tile keeps the staged sub-chunk tiles small enough for several
             # programs to stay resident on one compute unit, where a K-wide one does not.
             BK = min(BK, 16)
+        if IS_PPU_M890 and K % 32 == 0 and K >= 32:
+            # A 16-wide K tile leaves only 32 bytes in each row of a staged sub-chunk tile,
+            # below the granularity the AIU issues at; two K tiles per row fill a 64-byte
+            # request without growing the tile past what a single warp holds.
+            BK = 32
         # Staging the read-once q/k/g tiles through the AIU is only safe when every
         # sub-chunk is full (aiu_load clamps rows but has no row mask) and the BK-wide
         # column block stays inside this head's slice of the row.
