@@ -8,8 +8,9 @@
 """Gated delta rule chunk-state kernels for PPU (T-Head ZW boards).
 
 PPU variant of the shared blockdim64 kernels: AIU staging for the repeatedly-read
-k/w blocks, an expanded fwd config space (M890 also sweeps the K-split width BK
-and times the fwd_h candidates warm), and a jointly autotuned BK/BV dhu sweep.
+k/w blocks (and, on M890, for the bwd q/w blocks), an expanded fwd config space
+(M890 also sweeps the K-split width BK and times the fwd_h candidates warm), and
+a jointly autotuned BK/BV dhu sweep.
 """
 
 import torch
@@ -76,6 +77,17 @@ def _m890_state(k, w, u, g, gk, h, v_new, cu_seqlens, BT, state_v_first):
         and all(t is not None and t.dtype == torch.bfloat16 for t in (k, w, u, v_new, h))
         and not torch.cuda.is_current_stream_capturing()
     )
+
+
+def _m890_aiu_qw(q, cu_seqlens, BT):
+    """Whether the M890P may stage the dhu q/w blocks through the AIU.
+
+    A staged block is unmasked, so the sequence has to tile into whole chunks; varlen
+    stays on the plain path. The kernel still checks the whole-BK head tiling per tile.
+    """
+    if not IS_PPU_M890 or cu_seqlens is not None:
+        return False
+    return q.shape[1] > 0 and q.shape[1] % BT == 0
 
 
 def _prune_fwd_h_configs(configs, named_args, **kwargs):
@@ -659,6 +671,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
     STATE_V_FIRST: tl.constexpr,
     USE_AIU: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    AIU_QW: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     NV = tl.cdiv(V, BV)
@@ -872,10 +885,17 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         b_do = tl.load(p_do, mask=m_t[:, None] & m_v[None, :], other=0.0, eviction_policy='evict_first')
         if USE_G:
             b_do *= b_g_exp[:, None]
-        p_w = w + o_k1[:, None] + o_t[None, :] * (HV*K)
-        p_q = q + o_k1[:, None] + o_t[None, :] * (H*K)
-        b_w = tl.load(p_w, mask=m_k1[:, None] & m_t[None, :], other=0.0)
-        b_q = tl.load(p_q, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        # Staging q/w keeps both operands out of the register file while the dh update
+        # waits on the dependent dots; the aiu path is unmasked, so it needs the same
+        # whole-BK tiling as the k staging above.
+        if AIU_QW and K % BK == 0:
+            b_w = tl.aiu_load(w, (0, t_aiu), (BK, BT), (HV*K, T), w.dtype.element_ty, (0, 1))
+            b_q = tl.aiu_load(q, (0, t_aiu), (BK, BT), (H*K, T), q.dtype.element_ty, (0, 1))
+        else:
+            p_w = w + o_k1[:, None] + o_t[None, :] * (HV*K)
+            p_q = q + o_k1[:, None] + o_t[None, :] * (H*K)
+            b_w = tl.load(p_w, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+            b_q = tl.load(p_q, mask=m_k1[:, None] & m_t[None, :], other=0.0)
         if USE_G:
             b_dh1 *= bg_last_exp
         if USE_GK:
@@ -893,10 +913,14 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             b_dh1 += tl.dot(b_q, b_do.to(b_q.dtype)) * scale
             b_dh1 = tl.dot((-b_w), b_dv.to(b_w.dtype), acc=b_dh1)
         if K > BK:
-            p_q = q + o_k2[:, None] + o_t[None, :] * (H*K)
-            p_w = w + o_k2[:, None] + o_t[None, :] * (HV*K)
-            b_q = tl.load(p_q, mask=m_k2[:, None] & m_t[None, :], other=0.0)
-            b_w = tl.load(p_w, mask=m_k2[:, None] & m_t[None, :], other=0.0)
+            if AIU_QW and K % BK == 0:
+                b_w = tl.aiu_load(w, (BK, t_aiu), (BK, BT), (HV*K, T), w.dtype.element_ty, (0, 1))
+                b_q = tl.aiu_load(q, (BK, t_aiu), (BK, BT), (H*K, T), q.dtype.element_ty, (0, 1))
+            else:
+                p_q = q + o_k2[:, None] + o_t[None, :] * (H*K)
+                p_w = w + o_k2[:, None] + o_t[None, :] * (HV*K)
+                b_q = tl.load(p_q, mask=m_k2[:, None] & m_t[None, :], other=0.0)
+                b_w = tl.load(p_w, mask=m_k2[:, None] & m_t[None, :], other=0.0)
             if USE_G:
                 b_dh2 *= bg_last_exp
             if USE_GK:
@@ -1116,5 +1140,6 @@ def chunk_gated_delta_rule_bwd_dhu_ppu(
         BT=BT,
         STATE_V_FIRST=state_v_first,
         USE_AIU=_aiu_enabled_for(k),
+        AIU_QW=_m890_aiu_qw(q, cu_seqlens, BT),
     )
     return dh, dh0, dv2
