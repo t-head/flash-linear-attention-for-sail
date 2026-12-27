@@ -21,6 +21,7 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2
+from fla.ops.utils.ppu import _aiu_enabled_for
 from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, IS_PPU_M890, autotune_cache_kwargs, check_shared_mem
 
 BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
@@ -39,6 +40,18 @@ def _m890_dqkg_hoist(v, cu_seqlens, chunk_indices, use_graph):
     if not IS_PPU_M890 or cu_seqlens is not None or chunk_indices is not None or use_graph:
         return False
     return v.shape[-1] == 128 and not torch.cuda.is_current_stream_capturing()
+
+
+def _m890_aiu_h(h, dh, cu_seqlens):
+    """Whether the M890P may stage the dqkg state tiles through the AIU.
+
+    A staged tile is unmasked, so the kernel only takes it where both state axes tile
+    evenly; the tiles themselves are indexed by chunk and head, so varlen stays on the
+    plain path.
+    """
+    if not IS_PPU_M890 or cu_seqlens is not None:
+        return False
+    return _aiu_enabled_for(h, dh)
 
 
 @triton.heuristics({
@@ -145,7 +158,7 @@ def chunk_kda_bwd_kernel_dAv(
         if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
         if not (IS_NVIDIA_SM100 and BK == 32 and num_warps != 2)
     ],
-    key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'] + (['M890_DQKG', 'ALIGNED'] if IS_PPU_M890 else []),
+    key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'] + (['M890_DQKG', 'ALIGNED', 'M890_AIU_H'] if IS_PPU_M890 else []),
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -183,10 +196,17 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
     USE_GRAPH: tl.constexpr = False,
     M890_DQKG: tl.constexpr = False,
     ALIGNED: tl.constexpr = False,
+    M890_AIU_H: tl.constexpr = False,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
+
+    # the aiu accessor reads whole tiles with no row predicate, so it is only taken where
+    # both state axes divide evenly into the tile
+    AIU_H: tl.constexpr = M890_AIU_H and K % BK == 0 and V % BV == 0
+    DT_H = h.dtype.element_ty
+    DT_DH = dh.dtype.element_ty
 
     # ALIGNED drops the row predicates that are all-true once every chunk is full; a tile that
     # does not divide its axis still needs its column predicate, so it keeps the masked path.
@@ -309,8 +329,16 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                 b_do = tl.load(do + o_t[:, None] * (HV*V) + o_v[None, :], mask=m_tv, other=0.0)
                 b_dv = tl.load(dv + o_t[:, None] * (HV*V) + o_v[None, :], mask=m_tv, other=0.0)
             # [BV, BK]
-            b_h = tl.load(p_h, mask=m_h, other=0.0)
-            b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+            if AIU_H:
+                if STATE_V_FIRST:
+                    b_h = tl.aiu_load(h, (i_v * BV, i_k * BK), (BV, BK), (V, K), DT_H, (1, 0))
+                    b_dh = tl.aiu_load(dh, (i_v * BV, i_k * BK), (BV, BK), (V, K), DT_DH, (1, 0))
+                else:
+                    b_h = tl.aiu_load(h, (i_v * BV, i_k * BK), (BV, BK), (V, K), DT_H, (0, 1))
+                    b_dh = tl.aiu_load(dh, (i_v * BV, i_k * BK), (BV, BK), (V, K), DT_DH, (0, 1))
+            else:
+                b_h = tl.load(p_h, mask=m_h, other=0.0)
+                b_dh = tl.load(p_dh, mask=m_h, other=0.0)
 
             b_dgk += tl.sum(b_h * b_dh, axis=0)
             # keep the two b_h dots adjacent: interleaving them with the b_dh dot spills
@@ -540,6 +568,7 @@ def chunk_kda_bwd_wy_dqkg_fused(
         USE_GRAPH=use_graph,
         M890_DQKG=m890_dqkg,
         ALIGNED=aligned,
+        M890_AIU_H=_m890_aiu_h(h, dh, cu_seqlens),
     )
     dv = dv2
     return dq, dk, dv, db, dg, dA
