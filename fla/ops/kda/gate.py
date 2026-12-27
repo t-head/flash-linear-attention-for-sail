@@ -20,6 +20,7 @@ from fla.ops.utils.op import exp, unflatten_program_id
 from fla.ops.utils.softplus import softplus
 from fla.utils import (
     IS_AMD,
+    IS_PPU_M890,
     IS_PPU_V900P,
     autocast_custom_bwd,
     autocast_custom_fwd,
@@ -203,7 +204,37 @@ def kda_gate_bwd_kernel(
     HAS_BIAS: tl.constexpr,
     HAS_BETA: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
+    ALIGNED_BWD: tl.constexpr = False,
 ):
+    if ALIGNED_BWD:
+        # Whole time tiles and a whole feature panel, so no masking is needed. Only the chunk
+        # base is 64-bit; every in-chunk offset stays 32-bit.
+        i_t, i_h = tl.program_id(0), tl.program_id(1)
+        off = tl.arange(0, BT)[:, None] * (H * D) + tl.arange(0, BD)[None, :]
+        o_b = i_h * D + tl.arange(0, BD)
+        base = i_t.to(tl.int64) * (BT * H * D) + i_h * D
+        p_g = g + base + off
+        p_dg = dg + base + off
+        p_dyg = dyg + base + off
+
+        b_g = tl.load(p_g).to(tl.float32)
+        b_dyg = tl.load(p_dyg).to(tl.float32)
+        b_g = b_g + tl.load(dt_bias + o_b).to(tl.float32)[None, :]
+
+        b_A = exp(tl.load(A_log + i_h).to(tl.float32))
+        b_inner = b_A * b_g
+        b_sig = tl.sigmoid(b_inner)
+        b_dsig = b_sig * (1.0 - b_sig)
+        b_d_inner_term = b_dyg * (lower_bound * b_dsig)
+        b_dg = b_d_inner_term * b_A
+        b_dA = tl.sum(tl.sum(b_dg * b_g, 1), 0)
+
+        tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty))
+        tl.store(dA + i_t * H + i_h, b_dA)
+        b_dbias = tl.sum(b_dg, 0)
+        tl.store(dbias + (i_t * H + i_h) * D + tl.arange(0, BD), b_dbias)
+        return
+
     i_t, i_h = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
 
     b_A = tl.load(A_log + i_h).to(tl.float32) if HAS_A else 1.0
@@ -302,10 +333,23 @@ def kda_gate_bwd(
     T = g.numel() // (H * K)
     BT = 32
     NT = triton.cdiv(T, BT)
+    BD = triton.next_power_of_2(K)
 
     dg = torch.empty_like(g)
     dA = g.new_empty(NT, H, dtype=torch.float32) if A_log is not None else None
     dbias = g.new_empty(NT, H * K, dtype=torch.float32) if dt_bias is not None else None
+
+    # the mask-free path hardcodes the A_log / dt_bias / lower_bound branch, so it only covers
+    # dense tiles whose feature panel is already a power of two
+    aligned_bwd = (
+        IS_PPU_M890
+        and A_log is not None
+        and dt_bias is not None
+        and lower_bound is not None
+        and T % BT == 0
+        and K == BD
+        and BT * H * K < 2**31
+    )
 
     kda_gate_bwd_kernel[(NT, H)](
         g=g,
@@ -322,8 +366,9 @@ def kda_gate_bwd(
         H=H,
         D=K,
         BT=BT,
-        BD=triton.next_power_of_2(K),
+        BD=BD,
         lower_bound=lower_bound,
+        ALIGNED_BWD=aligned_bwd,
     )
 
     dA = dA.sum(0).view_as(A_log).type_as(A_log) if A_log is not None else None
