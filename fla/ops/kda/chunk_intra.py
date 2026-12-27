@@ -1030,7 +1030,7 @@ def chunk_kda_fwd_intra(
             BC=BC,
             BK=BK,
             GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.) * RCP_LN2,
-            USE_GATHER=IS_GATHER_SUPPORTED,
+            USE_GATHER=IS_GATHER_SUPPORTED and not IS_PPU_M890,
             USE_GRAPH=use_graph,
             USE_AIU=use_aiu,
             FULL=full,
