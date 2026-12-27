@@ -289,9 +289,11 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
             b_dh = tl.load(p_dh, mask=m_h, other=0.0)
 
             b_dgk += tl.sum(b_h * b_dh, axis=0)
+            # keep the two b_h dots adjacent: interleaving them with the b_dh dot spills
+            # the register file on this kernel
             b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
-            b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
             b_dw = tl.dot(b_dv.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dw)
+            b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
             if not (M890_DQKG and NV == 1):
                 tl.debug_barrier()  # DO NOT REMOVE THIS LINE!
                 if i_k == 0:
@@ -308,13 +310,16 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
 
                     tl.store(p_dv2, b_dv2.to(p_dv2.dtype.element_ty), mask=m_tv)
 
-        # the key and gate tiles are only needed after the value loop, so load them there
-        # instead of carrying them through every value tile
+        # the key, gate and query tiles are only needed after the value loop, so load them
+        # there instead of carrying them through every value tile
         b_k = tl.load(p_k, mask=m_tk, other=0.0)
         b_g = tl.load(p_g, mask=m_tk, other=0.0).to(tl.float32)
 
         p_gn = g + (min(T, i_t * BT + BT) - 1).to(tl.int64) * HV*K + o_k
         b_gn = tl.load(p_gn, mask=m_k, other=0).to(tl.float32)
+
+        p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
+        b_q = tl.load(p_q, mask=m_tk, other=0.0)
 
         b_gk_exp = exp2(b_g)
         b_gb = b_gk_exp * b_beta[:, None]
@@ -330,8 +335,6 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
         b_dkgb = tl.dot(b_A, b_dw)
         b_db += tl.sum(b_dkgb * b_kg, 1)
 
-        p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
-        b_q = tl.load(p_q, mask=m_tk, other=0.0)
         b_kdk = b_k * b_dk
         b_dgk += tl.sum(b_kdk, axis=0)
         b_dg = b_q * b_dq - b_kdk + m_last[:, None] * b_dgk + b_kg * b_dkgb * b_beta[:, None]
