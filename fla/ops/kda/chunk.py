@@ -199,6 +199,9 @@ class ChunkKDAFunction(torch.autograd.Function):
             h=h,
             use_graph=ctx.use_graph,
             chunk_offsets=chunk_offsets,
+            # the l2norm epilogue below still consumes the fp32 gradients, so only the
+            # plain path may let the intra kernel round dq/dk to the leaf dtype itself
+            leaf_dtype=None if ctx.use_qk_l2norm_in_kernel else q.dtype,
         )
         if ctx.use_qk_l2norm_in_kernel:
             dq = l2norm_bwd(q, q_rstd, dq)

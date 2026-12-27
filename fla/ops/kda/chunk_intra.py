@@ -1112,6 +1112,21 @@ def chunk_kda_fwd_intra(
     return w, u, qg, kg, Aqk, Akk
 
 
+def _m890_dqdk_dtype(leaf_dtype, dq, H, HV, cu_seqlens, use_graph):
+    """Which dtype the M890P intra kernel may store dq/dk in.
+
+    This kernel makes the last write to both gradients and the caller only casts them to the
+    leaf dtype afterwards, so a narrower store rounds exactly once and drops both the fp32
+    staging buffer and the trailing copy. The GVA head reduction and the l2norm epilogue
+    still read the wide buffer, so those calls keep it.
+    """
+    if not IS_PPU_M890 or leaf_dtype is None or use_graph or cu_seqlens is not None:
+        return dq.dtype
+    if H != HV or dq.dtype != torch.float32 or leaf_dtype != torch.bfloat16:
+        return dq.dtype
+    return leaf_dtype
+
+
 @dispatch('kda')
 def chunk_kda_bwd_intra(
     q: torch.Tensor,
@@ -1130,6 +1145,7 @@ def chunk_kda_bwd_intra(
     safe_gate: bool = False,
     lower_bound: float | None = None,
     use_graph: bool = False,
+    leaf_dtype: torch.dtype | None = None,
 ):
     B, T, H, K, HV = *k.shape, g.shape[2]
     BT = chunk_size
@@ -1142,14 +1158,15 @@ def chunk_kda_bwd_intra(
     NC = triton.cdiv(BT, BC)
     NK = triton.cdiv(K, BK)
 
+    dqk_dtype = _m890_dqdk_dtype(leaf_dtype, dq, H, HV, cu_seqlens, use_graph)
     if use_graph:
-        dq2 = get_static_buffer("intra_dq2", tuple(dq.shape), dq.dtype, dq.device)
-        dk2 = get_static_buffer("intra_dk2", tuple(dk.shape), dk.dtype, dk.device)
+        dq2 = get_static_buffer("intra_dq2", tuple(dq.shape), dqk_dtype, dq.device)
+        dk2 = get_static_buffer("intra_dk2", tuple(dk.shape), dqk_dtype, dk.device)
         db2 = get_static_buffer("intra_db2", (NK, *beta.shape), torch.float, beta.device)
         dg2 = get_static_buffer("intra_dg2", tuple(dg.shape), torch.float, dg.device)
     else:
-        dq2 = torch.empty_like(dq)
-        dk2 = torch.empty_like(dk)
+        dq2 = torch.empty(dq.shape, dtype=dqk_dtype, device=dq.device)
+        dk2 = torch.empty(dk.shape, dtype=dqk_dtype, device=dk.device)
         db2 = beta.new_empty(NK, *beta.shape, dtype=torch.float)
         dg2 = torch.empty_like(dg, dtype=torch.float)
     tile_swap = IS_PPU_V900P and cu_seqlens is None and not use_graph and HV % 16 == 0

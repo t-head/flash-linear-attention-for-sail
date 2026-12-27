@@ -943,6 +943,7 @@ def chunk_kda_bwd_intra_npu(
     safe_gate: bool = False,
     lower_bound: float | None = None,
     use_graph: bool = False,
+    leaf_dtype: torch.dtype | None = None,
 ):
     B, T, H, K, HV = *k.shape, g.shape[2]
     BT = chunk_size
@@ -970,6 +971,7 @@ def chunk_kda_bwd_intra_npu(
             safe_gate=safe_gate,
             lower_bound=lower_bound,
             use_graph=use_graph,
+            leaf_dtype=leaf_dtype,
         )
     # The 192KB UB budget caps how many BCxBK fp32 tiles stay live, so BC must
     # follow the padded BK (non-pow2 K like 192 lands in the BK=256 tier).
