@@ -99,6 +99,19 @@ class BaseBackend:
             return False, str(error)
 
 
+class PPUBackend(BaseBackend):
+    """Keep explicitly enabled intra-card parallelism ahead of the device kernels."""
+
+    backend_type = 'ppu'
+    env_var = 'FLA_PPU'
+    priority = 6
+
+    @classmethod
+    def is_available(cls) -> bool:
+        from fla.utils.hardware import IS_PPU_810E, IS_PPU_M890
+        return IS_PPU_M890 or IS_PPU_810E
+
+
 class TritonAscendBackend(BaseBackend):
     """Shared availability and selection policy for Ascend implementations."""
 

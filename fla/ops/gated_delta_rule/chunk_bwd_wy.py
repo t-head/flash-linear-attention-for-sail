@@ -22,7 +22,9 @@ from fla.utils import (
     autotune_cache_kwargs,
     check_shared_mem,
 )
+from fla.utils.hardware import IS_PPU_810E, IS_PPU_M890
 
+_IS_PPU = tl.constexpr(IS_PPU_810E or IS_PPU_M890)
 DOT_PRECISION = tl.constexpr('tf32x3' if IS_TF32_SUPPORTED else 'ieee')
 IS_PRE_AMPERE_NVIDIA = tl.constexpr(IS_NVIDIA and not IS_TF32_SUPPORTED)
 
@@ -128,6 +130,9 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg(
         i_tg = i_b * NT + i_t
         bos, eos = i_b * T, i_b * T + T
 
+    STABLE_DG: tl.constexpr = (
+        _IS_PPU and USE_G and BT == 64 and K == 128 and V == 128 and k.dtype.element_ty == tl.bfloat16
+    )
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
     m_last = (o_t == min(T, i_t * BT + BT) - 1)
@@ -226,6 +231,10 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg(
         b_gn_exp = exp2(b_gn)
         b_g_diff = exp2(tl.where(m_s, b_g[:, None] - b_g[None, :], 0.0))
         b_ds = tl.where(m_s, b_ds * b_g_diff * scale, 0.0).to(k.dtype.element_ty)
+        if STABLE_DG:
+            # A diagonal score is independent of decay. Restore it only in the Q and K gradients.
+            b_diag = tl.sum(tl.where(o_t[:, None] == o_t[None, :], b_ds.to(tl.float32), 0.0), axis=1)
+            b_ds = tl.where(m_dA, b_ds, 0.0).to(k.dtype.element_ty)
         b_dA = tl.where(m_dA, -b_dA * b_g_diff, 0.0).to(k.dtype.element_ty)
         b_dg = tl.zeros([BT], dtype=tl.float32)
         b_dg_last = tl.zeros([1], dtype=tl.float32)
@@ -315,7 +324,11 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg(
         if USE_G:
             b_dq = b_dq * b_g_exp[:, None] * scale
             b_dk = b_dk * tl.where(m_t, exp2(b_gn - b_g), 0.0)[:, None]
-            b_dg_last += tl.sum(b_dk * b_k)
+            if STABLE_DG:
+                # The last key contributes to the final state without decay.
+                b_dg_last += tl.sum(tl.where(m_last[:, None], 0.0, b_dk * b_k))
+            else:
+                b_dg_last += tl.sum(b_dk * b_k)
         else:
             b_dq = b_dq * scale
 
@@ -323,6 +336,8 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg(
         b_dq = tl.dot(b_ds, b_k, b_dq, input_precision=DOT_PRECISION)
         if USE_G:
             b_dg += tl.sum(b_dq * b_q, axis=1)
+        if STABLE_DG:
+            b_dq += b_diag[:, None] * b_k
         p_dq = dq + o_t[:, None] * (HV * K) + o_k[None, :]
         tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_tk)
 
@@ -347,7 +362,10 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg(
             b_dkb -= b_dkgb
         b_dbk = tl.sum(b_dkb * b_k, axis=1)
         b_db += b_dbk
-        if USE_G:
+        if STABLE_DG:
+            b_dg += b_dbk * b_beta - tl.sum(tl.where(m_last[:, None], 0.0, b_dk * b_k), axis=1)
+            b_dk += b_diag[:, None] * b_q
+        elif USE_G:
             b_dg += b_dbk * b_beta - tl.sum(b_dk * b_k, axis=1)
         b_dk += b_dkb * b_beta[:, None]
         p_dk = dk + o_t[:, None] * (HV * K) + o_k[None, :]
