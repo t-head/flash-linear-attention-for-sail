@@ -463,7 +463,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=['BK', 'NC', 'BT', 'HV'] + (['HEAD_FAST'] if IS_PPU_V900P else []),
+    key=['BK', 'NC', 'BT', 'HV'] + (['HEAD_FAST', 'TILE_SWAP'] if IS_PPU_V900P else []),
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['B', 'T'])
@@ -498,6 +498,7 @@ def chunk_kda_bwd_kernel_intra(
     USE_GATHER: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
     HEAD_FAST: tl.constexpr = False,
+    TILE_SWAP: tl.constexpr = False,
 ):
     if HEAD_FAST:
         # The head axis is the inner stride of q/k/g, so walking it fastest keeps the
@@ -510,6 +511,16 @@ def chunk_kda_bwd_kernel_intra(
         i_kc, i_t = unflatten_program_id(tl.cdiv(K, BK) * NC)
         i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
+    if TILE_SWAP:
+        # Every 16 programs of one head share a token tile, so visiting the head index
+        # fastest inside each group of 16 chunk tiles keeps a whole reuse group resident and
+        # turns the per-row loads of q/k/g into one contiguous run, because the head axis is
+        # their inner stride. It only moves which program owns which tile, so no output
+        # element changes.
+        if i_t // 16 < T // (16 * BT):
+            group_t = i_t % 16
+            i_t = i_t // 16 * 16 + i_hv % 16
+            i_hv = i_hv // 16 * 16 + group_t
     i_h = i_hv // (HV // H)
     i_k, i_i = i_kc // NC, i_kc % NC
 
@@ -1141,7 +1152,8 @@ def chunk_kda_bwd_intra(
         dk2 = torch.empty_like(dk)
         db2 = beta.new_empty(NK, *beta.shape, dtype=torch.float)
         dg2 = torch.empty_like(dg, dtype=torch.float)
-    head_fast = IS_PPU_V900P and cu_seqlens is None and not use_graph
+    tile_swap = IS_PPU_V900P and cu_seqlens is None and not use_graph and HV % 16 == 0
+    head_fast = IS_PPU_V900P and cu_seqlens is None and not use_graph and not tile_swap
     grid = (B * HV, NK * NC, NT) if head_fast else (NK * NC * NT, B * HV)
     chunk_kda_bwd_kernel_intra[grid](
         q=q,
@@ -1173,6 +1185,7 @@ def chunk_kda_bwd_intra(
         USE_GATHER=IS_GATHER_SUPPORTED,
         USE_GRAPH=use_graph,
         HEAD_FAST=head_fast,
+        TILE_SWAP=tile_swap,
     )
     dq = dq2
     dk = dk2
