@@ -158,7 +158,9 @@ def chunk_kda_bwd_kernel_dAv(
         if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
         if not (IS_NVIDIA_SM100 and BK == 32 and num_warps != 2)
     ],
-    key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'] + (['M890_DQKG', 'ALIGNED', 'M890_AIU_H'] if IS_PPU_M890 else []),
+    key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'] + (
+        ['M890_DQKG', 'ALIGNED', 'M890_AIU_H', 'HEAD_MAJOR'] if IS_PPU_M890 else []
+    ),
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -197,8 +199,16 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
     M890_DQKG: tl.constexpr = False,
     ALIGNED: tl.constexpr = False,
     M890_AIU_H: tl.constexpr = False,
+    HEAD_MAJOR: tl.constexpr = False,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    if HEAD_MAJOR:
+        # blocks dispatch program_id(0)-fastest, so the plain order co-schedules the time
+        # chunks of one head, whose h/dh tiles are HV*K*V apart; remapping the flat index
+        # co-schedules the heads of one time chunk instead. It only moves which program owns
+        # which tile, so no output element changes.
+        flat = i_bh * tl.num_programs(0).to(tl.int64) + i_t
+        i_t, i_bh = flat // tl.num_programs(1).to(tl.int64), flat % tl.num_programs(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
 
@@ -535,6 +545,7 @@ def chunk_kda_bwd_wy_dqkg_fused(
     # the kernel can drop its row predicates when every chunk is full; this was only measured
     # on M890P, so other platforms keep the masked path
     aligned = IS_PPU_M890 and cu_seqlens is None and T % BT == 0
+    head_major = IS_PPU_M890 and cu_seqlens is None and not use_graph
 
     grid = (NT, B * HV)
     chunk_kda_bwd_kernel_wy_dqkg_fused[grid](
@@ -569,6 +580,7 @@ def chunk_kda_bwd_wy_dqkg_fused(
         M890_DQKG=m890_dqkg,
         ALIGNED=aligned,
         M890_AIU_H=_m890_aiu_h(h, dh, cu_seqlens),
+        HEAD_MAJOR=head_major,
     )
     dv = dv2
     return dq, dk, dv, db, dg, dA
