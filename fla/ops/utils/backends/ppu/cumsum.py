@@ -194,6 +194,7 @@ def chunk_local_cumsum_ppu(
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,
     use_graph: bool = False,
+    flip_reverse: bool = False,
     **kwargs,
 ) -> torch.Tensor:
     if 'head_first' in kwargs:
@@ -224,6 +225,7 @@ def chunk_local_cumsum_ppu(
             output_dtype=output_dtype,
             chunk_indices=chunk_indices,
             use_graph=use_graph,
+            flip_reverse=flip_reverse,
         )
     else:
         raise ValueError(

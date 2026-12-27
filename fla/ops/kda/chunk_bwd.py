@@ -682,6 +682,9 @@ def chunk_kda_bwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         use_graph=use_graph,
+        # a reverse scan over reversed rows is much cheaper here, and only this path has been
+        # validated against the reference with it
+        flip_reverse=True,
     )
     if use_gate_in_kernel:
         dg, dA, dbias = kda_gate_bwd(

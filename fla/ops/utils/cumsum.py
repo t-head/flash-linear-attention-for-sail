@@ -96,7 +96,8 @@ def _aligned_vector_scan(
 
     The path drops the row and column masks, so it only covers dense inputs whose T divides into
     whole chunks and whose S into whole panels. It scans a transposed tile, which at a given panel
-    width produces the same prefix sums as the general path.
+    width produces the same prefix sums as the general path unless ``flip_reverse`` is set, in
+    which case a reverse scan runs over reversed rows and reassociates the sums.
     """
     if not IS_PPU_V900P or cu_seqlens is not None or use_graph:
         return False
@@ -147,21 +148,30 @@ def chunk_local_cumsum_vector_kernel(
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
     ALIGNED_SCAN: tl.constexpr = False,
+    FLIP_REVERSE: tl.constexpr = False,
 ):
     if ALIGNED_SCAN:
         # Whole chunks and whole feature panels, so no masking is needed. The tile is transposed
         # so the scan runs along its last axis, which at a given panel width produces the same
         # prefix sums as the general path and is cheaper here. The 64-bit part of the address is
         # the chunk base only; every in-chunk offset stays 32-bit.
-        tbase = tl.arange(0, BT) * (H * S)
         panel = tl.program_id(0)
         i_t = panel // (H * (S // BS))
         panel = panel - i_t * (H * (S // BS))
         base = i_t.to(tl.int64) * (BT * H * S)
         cols = panel * BS + tl.arange(0, BS)
+        if REVERSE and FLIP_REVERSE:
+            # Reading the chunk back to front turns the reverse scan into a forward one, whose
+            # shuffle network is far shorter than the reverse scan's butterfly reductions. The
+            # prefix sums are the same ones in a different floating-point association.
+            tbase = (BT - 1 - tl.arange(0, BT)) * (H * S)
+            reverse = False
+        else:
+            tbase = tl.arange(0, BT) * (H * S)
+            reverse = REVERSE
         off = cols[:, None] + tbase[None, :]
         b_s = tl.load(s + base + off).to(tl.float32)
-        if REVERSE:
+        if reverse:
             b_o = tl.cumsum(b_s, axis=1, reverse=True)
         else:
             b_o = tl.cumsum(b_s, axis=1)
@@ -368,6 +378,7 @@ def chunk_local_cumsum_vector(
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,
     use_graph: bool = False,
+    flip_reverse: bool = False,
     **kwargs,
 ) -> torch.Tensor:
     if 'head_first' in kwargs:
@@ -416,6 +427,7 @@ def chunk_local_cumsum_vector(
         REVERSE=reverse,
         USE_GRAPH=use_graph,
         ALIGNED_SCAN=aligned_scan,
+        FLIP_REVERSE=flip_reverse,
     )
     return o
 
@@ -535,6 +547,7 @@ def chunk_local_cumsum(
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,
     use_graph: bool = False,
+    flip_reverse: bool = False,
     **kwargs,
 ) -> torch.Tensor:
     if 'head_first' in kwargs:
@@ -564,6 +577,7 @@ def chunk_local_cumsum(
             output_dtype=output_dtype,
             chunk_indices=chunk_indices,
             use_graph=use_graph,
+            flip_reverse=flip_reverse,
         )
     else:
         raise ValueError(
