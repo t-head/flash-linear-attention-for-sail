@@ -406,7 +406,9 @@ def fused_kda_gate(
 # what the general path autotunes to on the training shapes, so they keep its numbers.
 _ALIGNED_SCAN_BS = 32
 _ALIGNED_SCAN_WARPS = 2
-_ALIGNED_SCAN_PANELS = 4
+# one panel per program; with the cheaper activation this measured fastest on M890P at both
+# tensor-parallel widths
+_ALIGNED_SCAN_PANELS = 1
 
 # `tl.sigmoid` lowers through `tl.exp`, whose denormal fixup adds instructions this scan never
 # needs, so the panel path takes log2(e) as a compile-time constant and uses `exp2` directly.
