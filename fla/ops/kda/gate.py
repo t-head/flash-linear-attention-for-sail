@@ -14,6 +14,7 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.utils.cache import fla_cache_autotune
+from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.ops.utils.op import exp, unflatten_program_id
 from fla.ops.utils.softplus import softplus
@@ -407,6 +408,10 @@ _ALIGNED_SCAN_BS = 32
 _ALIGNED_SCAN_WARPS = 2
 _ALIGNED_SCAN_PANELS = 4
 
+# `tl.sigmoid` lowers through `tl.exp`, whose denormal fixup adds instructions this scan never
+# needs, so the panel path takes log2(e) as a compile-time constant and uses `exp2` directly.
+_LOG2E = tl.constexpr(RCP_LN2)
+
 
 def _aligned_gate_scan(
     g: torch.Tensor,
@@ -503,7 +508,8 @@ def kda_gate_chunk_cumsum_vector_kernel(
             off = rows[:, None] + cols[None, :]
             b_s = tl.load(s + base + off).to(tl.float32)
             b_bias = tl.load(dt_bias + cols).to(tl.float32)
-            b_gate = lower_bound * tl.sigmoid(exp(tl.load(A_log + i_h).to(tl.float32)) * (b_s + b_bias[None, :]))
+            b_x = exp(tl.load(A_log + i_h).to(tl.float32)) * (b_s + b_bias[None, :])
+            b_gate = lower_bound / (1.0 + tl.exp2(-b_x * _LOG2E))
             tl.store(o + base + off, (tl.cumsum(b_gate, axis=0) * scale).to(o.dtype.element_ty))
         return
 
