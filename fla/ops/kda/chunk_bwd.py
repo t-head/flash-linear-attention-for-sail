@@ -145,7 +145,7 @@ def chunk_kda_bwd_kernel_dAv(
         if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
         if not (IS_NVIDIA_SM100 and BK == 32 and num_warps != 2)
     ],
-    key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'] + (['M890_DQKG'] if IS_PPU_M890 else []),
+    key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'] + (['M890_DQKG', 'ALIGNED'] if IS_PPU_M890 else []),
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -182,10 +182,16 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
     M890_DQKG: tl.constexpr = False,
+    ALIGNED: tl.constexpr = False,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
+
+    # ALIGNED drops the row predicates that are all-true once every chunk is full; a tile that
+    # does not divide its axis still needs its column predicate, so it keeps the masked path.
+    ALIGNED_K: tl.constexpr = ALIGNED and K % BK == 0
+    ALIGNED_V: tl.constexpr = ALIGNED and V % BV == 0
 
     if IS_VARLEN:
         i_tg = i_t.to(tl.int64)
@@ -224,12 +230,15 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
     dA += (bos * HV + i_hv) * BT
 
     p_beta = beta + o_t * HV
-    b_beta = tl.load(p_beta, mask=m_t, other=0.0)
-
     o_A = tl.arange(0, BT)
-    m_AT = (o_A[:, None] < BT) & m_t[None, :]
     p_A = A + o_A[:, None] + o_t[None, :] * (HV * BT)
-    b_A = tl.load(p_A, mask=m_AT, other=0.0)
+    if ALIGNED:
+        b_beta = tl.load(p_beta)
+        b_A = tl.load(p_A)
+    else:
+        m_AT = (o_A[:, None] < BT) & m_t[None, :]
+        b_beta = tl.load(p_beta, mask=m_t, other=0.0)
+        b_A = tl.load(p_A, mask=m_AT, other=0.0)
 
     b_dA = tl.zeros([BT, BT], dtype=tl.float32)
     b_db = tl.zeros([BT], dtype=tl.float32)
@@ -238,21 +247,36 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
     if NV == 1:
         # a single v tile is independent of the key tile, so load it once instead of once per key tile
         o_v0 = tl.arange(0, BV)
-        m_tv0 = m_t[:, None] & (o_v0[None, :] < V)
-        b_v_new_0 = tl.load(v_new + o_t[:, None] * (HV*V) + o_v0[None, :], mask=m_tv0, other=0.0)
-        b_do_0 = tl.load(do + o_t[:, None] * (HV*V) + o_v0[None, :], mask=m_tv0, other=0.0)
-        b_dv_0 = tl.load(dv + o_t[:, None] * (HV*V) + o_v0[None, :], mask=m_tv0, other=0.0)
+        p_v_new_0 = v_new + o_t[:, None] * (HV*V) + o_v0[None, :]
+        p_do_0 = do + o_t[:, None] * (HV*V) + o_v0[None, :]
+        p_dv_0 = dv + o_t[:, None] * (HV*V) + o_v0[None, :]
+        p_v_0 = v + o_t[:, None] * (HV*V) + o_v0[None, :]
+        p_dv2_0 = dv2 + o_t[:, None] * (HV*V) + o_v0[None, :]
+        if ALIGNED_V:
+            b_v_new_0 = tl.load(p_v_new_0)
+            b_do_0 = tl.load(p_do_0)
+            b_dv_0 = tl.load(p_dv_0)
+        else:
+            m_tv0 = m_t[:, None] & (o_v0[None, :] < V)
+            b_v_new_0 = tl.load(p_v_new_0, mask=m_tv0, other=0.0)
+            b_do_0 = tl.load(p_do_0, mask=m_tv0, other=0.0)
+            b_dv_0 = tl.load(p_dv_0, mask=m_tv0, other=0.0)
         if M890_DQKG:
             # dv2 and the dA / db terms it feeds read the v tile only, so the whole block can
             # run once here instead of behind a warp-wide barrier inside the key loop. Moving it
             # lets the compiler reassociate the fp32 db reduction, which shifts db in the last bits.
-            b_v_0 = tl.load(v + o_t[:, None] * (HV*V) + o_v0[None, :], mask=m_tv0, other=0.0)
+            if ALIGNED_V:
+                b_v_0 = tl.load(p_v_0)
+            else:
+                b_v_0 = tl.load(p_v_0, mask=m_tv0, other=0.0)
             b_dA = tl.dot(b_dv_0, tl.trans(b_v_0), b_dA)
             b_dvb_0 = tl.dot(b_A, b_dv_0)
             b_db += tl.sum(b_dvb_0 * b_v_0, 1)
             b_dv2_0 = b_dvb_0 * b_beta[:, None]
-            tl.store(dv2 + o_t[:, None] * (HV*V) + o_v0[None, :],
-                     b_dv2_0.to(dv2.dtype.element_ty), mask=m_tv0)
+            if ALIGNED_V:
+                tl.store(p_dv2_0, b_dv2_0.to(dv2.dtype.element_ty))
+            else:
+                tl.store(p_dv2_0, b_dv2_0.to(dv2.dtype.element_ty), mask=m_tv0)
 
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
@@ -312,20 +336,27 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
 
         # the key, gate and query tiles are only needed after the value loop, so load them
         # there instead of carrying them through every value tile
-        b_k = tl.load(p_k, mask=m_tk, other=0.0)
-        b_g = tl.load(p_g, mask=m_tk, other=0.0).to(tl.float32)
+        p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
+        if ALIGNED_K:
+            b_k = tl.load(p_k)
+            b_g = tl.load(p_g).to(tl.float32)
+            b_q = tl.load(p_q)
+        else:
+            b_k = tl.load(p_k, mask=m_tk, other=0.0)
+            b_g = tl.load(p_g, mask=m_tk, other=0.0).to(tl.float32)
+            b_q = tl.load(p_q, mask=m_tk, other=0.0)
 
         p_gn = g + (min(T, i_t * BT + BT) - 1).to(tl.int64) * HV*K + o_k
         b_gn = tl.load(p_gn, mask=m_k, other=0).to(tl.float32)
-
-        p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
-        b_q = tl.load(p_q, mask=m_tk, other=0.0)
 
         b_gk_exp = exp2(b_g)
         b_gb = b_gk_exp * b_beta[:, None]
         b_dgk *= exp2(b_gn)
         b_dq = b_dq * b_gk_exp * scale
-        b_dk = b_dk * tl.where(m_t[:, None], exp2(b_gn[None, :] - b_g), 0)
+        if ALIGNED:
+            b_dk = b_dk * exp2(b_gn[None, :] - b_g)
+        else:
+            b_dk = b_dk * tl.where(m_t[:, None], exp2(b_gn[None, :] - b_g), 0)
 
         b_kg = b_k * b_gk_exp
 
@@ -343,21 +374,30 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
         p_dq = dq + o_t[:, None] * (HV*K) + o_k[None, :]
         p_dk = dk + o_t[:, None] * (HV*K) + o_k[None, :]
         p_dg = dg + o_t[:, None] * (HV*K) + o_k[None, :]
-        tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_tk)
-        tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_tk)
-        tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_tk)
+        if ALIGNED_K:
+            tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty))
+            tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty))
+            tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty))
+        else:
+            tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_tk)
+            tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_tk)
+            tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_tk)
 
-    m_A = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t)
+    m_A = (o_t[:, None] > o_t[None, :]) if ALIGNED else (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t)
     b_dA = tl.where(m_A, b_dA * b_beta[None, :], 0)
     b_dA = tl.dot(b_dA.to(b_A.dtype), b_A)
     b_dA = tl.dot(b_A, b_dA.to(b_A.dtype))
     b_dA = tl.where(m_A, -b_dA, 0)
 
-    m_dA = m_t[:, None] & (o_A[None, :] < BT)
     p_dA = dA + o_t[:, None] * (HV * BT) + o_A[None, :]
     p_db = db + o_t * HV
-    tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty), mask=m_dA)
-    tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_t)
+    if ALIGNED:
+        tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty))
+        tl.store(p_db, b_db.to(p_db.dtype.element_ty))
+    else:
+        m_dA = m_t[:, None] & (o_A[None, :] < BT)
+        tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty), mask=m_dA)
+        tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_t)
 
 
 @dispatch('kda')
@@ -464,6 +504,10 @@ def chunk_kda_bwd_wy_dqkg_fused(
         db = torch.empty_like(beta, dtype=torch.float)
         dA = torch.empty_like(A, dtype=torch.float)
 
+    # the kernel can drop its row predicates when every chunk is full; this was only measured
+    # on M890P, so other platforms keep the masked path
+    aligned = IS_PPU_M890 and cu_seqlens is None and T % BT == 0
+
     grid = (NT, B * HV)
     chunk_kda_bwd_kernel_wy_dqkg_fused[grid](
         q=q,
@@ -495,6 +539,7 @@ def chunk_kda_bwd_wy_dqkg_fused(
         STATE_V_FIRST=state_v_first,
         USE_GRAPH=use_graph,
         M890_DQKG=m890_dqkg,
+        ALIGNED=aligned,
     )
     dv = dv2
     return dq, dk, dv, db, dg, dA
