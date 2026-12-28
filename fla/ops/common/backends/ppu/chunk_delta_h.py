@@ -1139,6 +1139,6 @@ def chunk_gated_delta_rule_bwd_dhu_ppu(
         BT=BT,
         STATE_V_FIRST=state_v_first,
         USE_AIU=_aiu_enabled_for(k),
-        AIU_QW=_m890_aiu_qw(q, cu_seqlens, BT),
+        AIU_QW=_m890_aiu_qw(q, cu_seqlens, BT) and _aiu_enabled_for(q, w),
     )
     return dh, dh0, dv2
