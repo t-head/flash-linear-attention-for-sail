@@ -8,6 +8,10 @@ on:
         description: Merge base of the PR head and the target branch
         required: true
         type: string
+    outputs:
+      measured_attempt:
+        description: Attempt that produced the report, retained when only publication is retried
+        value: ${{ jobs.gate.outputs.measured_attempt }}
 
 permissions:
   contents: read
@@ -15,6 +19,8 @@ permissions:
 jobs:
   gate:
     name: KDA training (ZW-M890P)
+    outputs:
+      measured_attempt: ${{ steps.pair.outputs.attempt }}
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -39,6 +45,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$PR_HEAD"
           test "$(git merge-base "$TARGET" HEAD)" = "$MERGE_BASE"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
 
       - name: Compare KDA training on one PPU

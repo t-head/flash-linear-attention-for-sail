@@ -142,7 +142,7 @@ DEFAULT_OPT_REPO = "/cpfs/share/murong/rebase_fla_to_0.5.2"
 DEFAULT_BASE_REPO = "/cpfs/share/murong/fla_v052_base"
 
 FLA_MARKERS = ("chunk_gated", "chunk_fwd", "chunk_bwd", "chunk_local_cumsum",
-               "chunk_kda", "kda_gate", "chunk_gla_fwd_kernel_o",
+               "chunk_kda", "kda_gate", "chunk_gla_fwd_kernel_o", "fused_beta_sigmoid_", "l2norm_fwd_kernel", "l2norm_bwd_kernel",
                "recompute_w_u", "prepare_wy", "gdn_gate", "merge_fwd_bwd",
                "pre_process", "solve_tril", "chunk_scaled_dot", "causal_conv",
                # v0.6.0 split the CP pre-process into chunk_cp_fwd_kernel_h /
@@ -426,7 +426,7 @@ def _make_fns(d, gdr_fn):
 
 
 def _make_kda_fns(T, H, chunk_kda):
-    """Dense operator training with scaled Q/K, raw per-channel gates and pre-activated FP32 beta."""
+    """Exercise the in-kernel Q/K normalization and beta activation used by KimiDeltaAttention."""
     import torch
 
     torch.manual_seed(42)
@@ -435,9 +435,8 @@ def _make_kda_fns(T, H, chunk_kda):
         return torch.randn(*shape, device="cuda", dtype=torch.float32)
 
     shape = (B, T, H, HEAD_DIM)
-    q, k = [(rand(*shape) / HEAD_DIM ** 0.5).bfloat16() for _ in range(2)]
-    v, g, do = [rand(*shape).bfloat16() for _ in range(3)]
-    beta = rand(B, T, H).sigmoid()
+    q, k, v, g, do = [rand(*shape).bfloat16() for _ in range(5)]
+    beta = rand(B, T, H).bfloat16()
     A_log = rand(H) * 0.1
     dt_bias = rand(H * HEAD_DIM) * 0.07 - 1
     params = (q, k, v, g, beta, A_log, dt_bias)
@@ -453,8 +452,8 @@ def _make_kda_fns(T, H, chunk_kda):
             beta=beta,
             A_log=A_log,
             dt_bias=dt_bias,
-            use_qk_l2norm_in_kernel=False,
-            use_beta_sigmoid_in_kernel=False,
+            use_qk_l2norm_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
             use_gate_in_kernel=True,
             safe_gate=True,
             lower_bound=-5.0,
@@ -947,6 +946,8 @@ def cmd_bench(args):
                 heads=sorted({h for h, _ in shapes}),
                 shapes=[[h, hv] for h, hv in shapes],
                 seqlens=seqlens, time=time.strftime("%F %T"))
+    if args.operator == "kda":
+        meta["kda_in_kernel_qk_beta"] = True
     if args.cp:
         # What this arm can do, as opposed to what was asked for: a baseline
         # without fla/ops/cp is skipped by the gate, not reported as infra.
@@ -3385,6 +3386,8 @@ def run_gate(args):
         problems.append("cannot compare sweeps from different operators")
     if args.operator == "kda" and operator != "kda":
         problems.append("the requested KDA campaign did not produce KDA timings")
+    if operator == "kda" and len({m.get("kda_in_kernel_qk_beta", False) for m in mb + mo if not m.get("unreadable")}) > 1:
+        problems.append("cannot compare KDA sweeps with different Q/K normalization and beta activation settings")
     if n < 2:
         problems.append(f"only {n} usable sweep(s); need >=2 for a stable median")
     fb, fo = mb0.get("fla_file"), mo0.get("fla_file")
@@ -3761,8 +3764,10 @@ def run_gate(args):
     lines.append(f"- opt: {_meta_ident(mo0)}")
     lines.append(f"- base: {_meta_ident(mb0)}")
     if operator == "kda":
+        activation = ("raw BF16 beta logits, in-kernel Q/K normalization and beta sigmoid"
+                      if mo0.get("kda_in_kernel_qk_beta") else "pre-activated FP32 beta, no in-kernel Q/K normalization")
         lines.append(f"- dense BF16 chunk_kda training, B={B}, D={HEAD_DIM}, raw gates, safe gate bound -5, "
-                     "pre-activated FP32 beta, no in-kernel Q/K normalization, recompute enabled, CP off")
+                     f"{activation}, recompute enabled, CP off")
     # Say out loud when the paired count is smaller than the files on disk, so
     # "used=3 (dropped 0 of 4 pairs)" is not read as an arithmetic mistake.
     unread = sum(1 for x in hb + ho if x)

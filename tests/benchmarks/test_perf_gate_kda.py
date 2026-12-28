@@ -80,6 +80,23 @@ def test_kda_case_selection(tmp_path):
     assert select("import os\n" + source) == [f"python -m pytest -v {module} --durations=10"]
 
 
+def test_kda_training_inputs(monkeypatch):
+    from unittest.mock import MagicMock
+
+    torch = MagicMock()
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    beta = MagicMock()
+    torch.randn.side_effect = lambda *shape, **kwargs: beta if shape == (gate.B, 64, 2) else MagicMock()
+    op = MagicMock()
+    fwd, bwd = gate._make_kda_fns(64, 2, op)
+    fwd()
+    bwd()
+    kwargs = op.call_args.kwargs
+    assert kwargs["use_qk_l2norm_in_kernel"] and kwargs["use_beta_sigmoid_in_kernel"]
+    assert kwargs["beta"] is beta.bfloat16.return_value
+    assert torch.autograd.grad.call_args.args[1][4] is kwargs["beta"]
+
+
 def test_kda_worker_uses_the_same_operator_for_confirm(monkeypatch):
     args = gate.build_parser().parse_args(["--operator", "kda", "--no-cp", "--shapes", "96,48", "--seq-lens", "8192"])
     assert gate.resolve_shapes(args) == [(48, 48), (96, 96)]
@@ -127,11 +144,12 @@ def test_kda_verdict_matches_the_provisioned_checkouts(tmp_path):
 
 
 @pytest.mark.parametrize(("scenario", "expected"), [
-    ("stable", 0), ("slow", 2), ("empty", 3), ("partial", 3), ("zero", 3),
+    ("stable", 0), ("slow", 2), ("empty", 3), ("partial", 3), ("zero", 3), ("mixed", 3),
 ])
 def test_kda_kernel_regression_with_unchanged_total(tmp_path, scenario, expected):
     for arm in ("base", "opt"):
         meta = dict(operator="kda", shapes=[[48, 48], [96, 96]], seqlens=[8192], profile_iters=50)
+        meta["kda_in_kernel_qk_beta"] = scenario != "mixed" or arm == "opt"
         kernel = "chunk_kda_bwd_kernel_intra" + ("_safe_gate" if arm == "opt" else "")
         rows = []
         for h in (48, 96):
@@ -164,7 +182,11 @@ def test_kda_kernel_regression_with_unchanged_total(tmp_path, scenario, expected
     assert len(result["kernel_gain"]["units"]) == 3
     assert [r["H"] for r in result["kernel_gain"]["regressions"]] == ([48] if expected == 2 else [])
     if expected == 3:
-        kind = "inconsistent" if scenario == "partial" else "missing"
-        assert any(f"{kind} KDA bwd kernel profile" in p for p in result["problems"])
+        if scenario == "mixed":
+            assert any("different Q/K normalization" in p for p in result["problems"])
+        else:
+            kind = "inconsistent" if scenario == "partial" else "missing"
+            assert any(f"{kind} KDA bwd kernel profile" in p for p in result["problems"])
     assert "KDA performance gate" in (tmp_path / "gate.md").read_text()
+    assert "raw BF16 beta logits" in (tmp_path / "gate.md").read_text()
     assert "KDA" in (tmp_path / "tables.md").read_text()
