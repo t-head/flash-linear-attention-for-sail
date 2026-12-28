@@ -1760,3 +1760,419 @@ def test_flash_qla_chunk_forward_only(B, T, H, HV, D, dtype, monkeypatch):
     assert torch.isfinite(tri_o).all() and torch.isfinite(tri_ht).all()
     assert_close("  o", ref_o, tri_o, _FLASH_QLA_RTOL)
     assert_close(" ht", ref_ht, tri_ht.to(ref_ht.dtype), _FLASH_QLA_RTOL)
+
+
+@pytest.fixture
+def ppu_gdn(monkeypatch):
+    from fla import backends
+    from fla.ops.gated_delta_rule.backends.ppu import PPUGDNBackend
+
+    if backends._DISPATCH_DISABLED:
+        pytest.skip('dispatch was disabled before the entry points were imported')
+    if not PPUGDNBackend.is_available() or not torch.cuda.is_available():
+        pytest.skip('requires PPU Gluon support')
+    if 'M890P' not in torch.cuda.get_device_name():
+        pytest.skip('requires M890P')
+    monkeypatch.setenv('FLA_PPU_GDN', '1')
+    monkeypatch.setenv('PPU_ENABLE_FP32_MMA', '1')
+    threads = torch.get_num_threads()
+    torch.set_num_threads(4)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(threads)
+
+
+def _ppu_inputs(B, T, distribution, HV=48):
+    if distribution == 'strong':
+        q = torch.rand(B, T, 16, 128, device=device, dtype=torch.bfloat16)
+        k = torch.rand_like(q)
+        v = torch.rand(B, T, HV, 128, device=device, dtype=torch.bfloat16)
+        g = F.logsigmoid(torch.rand(B, T, HV, device=device))
+        beta = torch.rand_like(g).sigmoid()
+    else:
+        q = torch.randn(B, T, 16, 128, device=device, dtype=torch.bfloat16) * 0.1
+        k = torch.randn_like(q) * 0.1
+        v = torch.randn(B, T, HV, 128, device=device, dtype=torch.bfloat16) * 0.1
+        g = F.logsigmoid(torch.randn(B, T, HV, device=device)) / 16
+        g[:, :, torch.randperm(HV, device=device)[:HV // 4]] = 0
+        beta = torch.randn_like(g).sigmoid()
+    return tuple(x.requires_grad_() for x in (q, k, v, g, beta))
+
+
+def _ppu_reference(inputs, h0, final=True, scale=None):
+    q, k, v, g, beta = inputs
+    group_size = v.shape[2] // q.shape[2]
+    return naive_recurrent_gated_delta_rule(
+        q=F.normalize(q.float(), p=2, dim=-1).bfloat16().repeat_interleave(group_size, dim=2),
+        k=F.normalize(k.float(), p=2, dim=-1).bfloat16().repeat_interleave(group_size, dim=2),
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=h0,
+        output_final_state=final,
+        scale=scale,
+    )
+
+
+def test_chunk_ppu_state_span(ppu_gdn):
+    from fla.ops.gated_delta_rule.backends.ppu.chunk import chunk_gated_delta_rule as ppu_chunk
+
+    # Every key satisfies k[0] = k[1] + k[4]. Weak decay exposes drift out of that subspace.
+    T = 8192
+    q = torch.zeros(1, T, 16, 128, device=device, dtype=torch.bfloat16)
+    q[..., 0] = 1
+    k = torch.zeros_like(q)
+    k[..., 7] = 1
+    k[:, 0::32, :, 7] = k[:, 1::32, :, 7] = k[:, 2::32, :, 7] = 0
+    k[:, 0::32, :, :4] = k[:, 2::32, :, :4] = 0.5
+    k[:, 1::32, :, 0] = k[:, 1::32, :, 4:7] = 0.5
+    v = q.new_zeros((1, T, 32, 128))
+    v[:, 0::32] = 1
+    v[:, 2::32] = -1
+    g = F.logsigmoid(torch.full((1, T, 32), 12., device=device))
+    beta = torch.ones_like(g).sigmoid()
+    o, ht = ppu_chunk(q.requires_grad_(), k, v, g, beta, output_final_state=True)
+    assert torch.isfinite(o).all() and torch.isfinite(ht).all()
+    assert_close('ht', ht[:, :, 0], ht[:, :, 1] + ht[:, :, 4], 0.005)
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+@pytest.mark.parametrize('T', [17, 32])
+@torch.no_grad()
+def test_chunk_ppu_wy_gate_shift(ppu_gdn, HV, T):
+    from fla.ops.gated_delta_rule.backends.ppu import chunk
+
+    # with dW = 0, a uniform shift of all cumulative gates must have zero derivative
+    torch.manual_seed(914)
+    q, k, v, g, beta = _ppu_inputs(2, T, 'weak', HV)
+    q, _, k, _, g = chunk.preprocess(q, k, g)
+    grid = (1, 2 * HV)
+    a = q.new_empty((2, T, HV, 32))
+    chunk._coefficients_kernel[grid](
+        q=q, k=k, beta=beta, gp=g, scores=q.new_empty((2, HV, 1, 32, 32)), a=a, v=v,
+        w=torch.empty_like(v), u=torch.empty_like(v), T=T, H=16, HV=HV, num_warps=1, num_stages=2,
+    )
+    dg = torch.full_like(g, float('nan'))
+    chunk._wy_bwd_kernel[grid](
+        k=k, v=v, beta=beta, g=g, A=a, dw=torch.zeros_like(v), du=torch.randn_like(v),
+        dk=torch.empty_like(v), dv=torch.empty_like(v), db=torch.empty_like(g), dg=dg,
+        T=T, H=16, HV=HV, num_warps=4, num_stages=2,
+    )
+    dg = dg.cpu().double()
+    assert dg.isfinite().all() and dg.abs().max() > 0
+    assert (dg.sum(dim=1).abs() <= 2e-6 * dg.abs().sum(dim=1) + 1e-7).all()
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+@pytest.mark.parametrize('T', [1, 17, 32, 33, 63, 65])
+@torch.no_grad()
+def test_chunk_ppu_fused_wy(ppu_gdn, HV, T):
+    from fla.ops.gated_delta_rule.backends.ppu import chunk
+
+    torch.manual_seed(73)
+    q, k, v, g, beta = _ppu_inputs(2, T, 'weak', HV)
+    q, _, k, _, g = chunk.preprocess(q, k, g)
+    nt = (T + 31) // 32
+    grid = (nt, 2 * HV)
+    scores = q.new_full((2, HV, nt, 32, 32), float('nan'))
+    a = q.new_full((2, T, HV, 32), float('nan'))
+    w, u = torch.full_like(v, float('nan')), torch.full_like(v, float('nan'))
+    chunk._coefficients_kernel[grid](
+        q=q, k=k, beta=beta, gp=g, scores=scores, a=a, v=v, w=w, u=u,
+        T=T, H=16, HV=HV, num_warps=1, num_stages=2,
+    )
+    # backward reconstructs W and U from the saved BF16 inverse
+    expected_w, expected_u = torch.empty_like(w), torch.empty_like(u)
+    chunk._prepare_wy_kernel[(nt * HV, 2)](
+        q=q, k=k, v=v, g=g, beta=beta, A=a, do=torch.randn_like(v),
+        w=expected_w, u=expected_u, dv=torch.empty_like(v), scale=128 ** -0.5,
+        T=T, H=16, HV=HV, num_warps=4, num_stages=2,
+    )
+    for actual, expected in ((w, expected_w), (u, expected_u)):
+        assert torch.isfinite(actual).all()
+        assert torch.equal(actual, expected)
+    assert torch.isfinite(a).all()
+    assert torch.isfinite(scores).all()
+    assert torch.count_nonzero(scores.triu(1)) == 0
+    for start in range(0, T, 32):
+        end = min(start + 32, T)
+        n = end - start
+        # solve (I + L) A = I independently in FP64 on CPU
+        keys = k[:, start:end].cpu().double().transpose(1, 2).repeat_interleave(HV // 16, 1)
+        prefix = g[:, start:end].cpu().double().transpose(1, 2)
+        gain = beta[:, start:end].cpu().double().transpose(1, 2)
+        decay = torch.exp2(prefix[..., :, None] - prefix[..., None, :])
+        lower = ((keys @ keys.transpose(-1, -2)) * decay * gain[..., :, None]).tril(-1)
+        eye = torch.eye(n, dtype=torch.float64).expand_as(lower)
+        expected = torch.linalg.solve_triangular(eye + lower, eye, upper=False)
+        actual = a[:, start:end].cpu().double().transpose(1, 2)
+        torch.testing.assert_close(actual[..., :n], expected, rtol=0.004, atol=2e-6)
+        assert torch.count_nonzero(actual[..., n:]) == 0
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+def test_chunk_ppu_bf16_residual_rounding(ppu_gdn, HV, monkeypatch):
+    from fla.ops.gated_delta_rule.backends.ppu.chunk import chunk_gated_delta_rule as ppu_chunk
+
+    # folding the BF16 products can erase the loss and all input gradients
+    q = torch.zeros(1, 2, 16, 128, device=device, dtype=torch.bfloat16)
+    q[:, 0, :, 4] = q[:, 1, :, 0] = 1
+    k = torch.zeros_like(q)
+    k[:, 0, :, 0] = 1
+    k[:, 1, :, [0, 1, 2, 3, 5]] = k.new_tensor([9, 13, 2, 1, 1]) / 16
+    v = q.new_full((1, 2, HV, 128), 2.)
+    v[:, 1] = -1.5
+    g = F.logsigmoid(torch.zeros(1, 2, HV, device=device))
+    beta = torch.full_like(g, 0.5)
+    inputs = tuple(x.requires_grad_() for x in (q, k, v, g, beta))
+
+    with monkeypatch.context() as m:
+        m.setenv('FLA_PPU_GDN', '0')
+        ref, ref_ht = chunk_gated_delta_rule(*inputs, output_final_state=True, use_qk_l2norm_in_kernel=True)
+        ref_grads = torch.autograd.grad(ref.float().square().sum() / 2, inputs)
+    assert torch.count_nonzero(ref[:, 1]) == ref[:, 1].numel()
+    out, ht = ppu_chunk(*inputs, output_final_state=True)
+    grads = torch.autograd.grad(out.float().square().sum() / 2, inputs)
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+    torch.testing.assert_close(ht, ref_ht, atol=0, rtol=0)
+    for grad, expected in zip(grads, ref_grads):
+        assert expected.norm() > 0
+        torch.testing.assert_close(grad, expected, atol=0, rtol=0)
+
+
+def test_chunk_ppu_output_cancellation(ppu_gdn):
+    from fla.ops.gated_delta_rule.backends.ppu.chunk import chunk_gated_delta_rule as ppu_chunk
+
+    q = torch.zeros(1, 2, 16, 128, device=device, dtype=torch.bfloat16)
+    q[:, 0, :, 4] = q[:, 1, :, 0] = 1
+    k = torch.zeros_like(q)
+    k[:, 0, :, 0] = 1
+    k[:, 1, :, :4] = 0.5
+    v = q.new_full((1, 2, 48, 128), 2.)
+    v[:, 1] = -1.7421875
+    g = F.logsigmoid(torch.zeros(1, 2, 48, device=device))
+    beta = torch.full_like(g, 0.5)
+    inputs = (q.requires_grad_(), k, v, g, beta)
+    actual = ppu_chunk(*inputs, output_final_state=True)
+    expected = _ppu_reference(tuple(x.detach().cpu() for x in inputs), None)
+    for name, ref, value in zip(('o', 'ht'), expected, actual):
+        assert torch.isfinite(value).all()
+        assert_close(name, ref, value.float().cpu(), 0.005)
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+@pytest.mark.parametrize(
+    ('B', 'T', 'distribution', 'seed', 'zero_state'),
+    [
+        pytest.param(B, T, distribution, seed, zero, id=f'B{B}-T{T}-{distribution}-seed{seed}-zero{zero}')
+        for B, T, zero in [(1, T, False) for T in (1, 17, 31, 33, 65, 128)] + [(2, 17, False), (2, 33, False), (2, 79, False)]
+        for distribution in ('strong', 'weak')
+        for seed in (0, 42)
+    ] + [
+        pytest.param(1, T, 'strong', 42, True, id=f'B1-T{T}-zero-state')
+        for T in (1, 33)
+    ],
+)
+def test_chunk_ppu(ppu_gdn, HV, B, T, distribution, seed, zero_state):
+    torch.manual_seed(seed)
+    inputs = _ppu_inputs(B, T, distribution, HV)
+    h0 = (torch.randn(B, HV, 128, 128, device=device) * (0.0 if zero_state else 0.02)).requires_grad_()
+    actual = chunk_gated_delta_rule(*inputs, initial_state=h0, output_final_state=True, use_qk_l2norm_in_kernel=True)
+    do, dht = torch.randn_like(actual[0]), torch.randn_like(h0)
+    grads = torch.autograd.grad(actual, (*inputs, h0), (do, dht))
+    cpu = tuple(x.detach().cpu().requires_grad_() for x in inputs)
+    cpu_h0 = h0.detach().cpu().requires_grad_()
+    expected = _ppu_reference(cpu, cpu_h0)
+    references = torch.autograd.grad(expected, (*cpu, cpu_h0), (do.cpu(), dht.cpu()))
+    for name, ref, actual_tensor in zip(('o', 'ht'), expected, actual):
+        assert torch.isfinite(actual_tensor).all()
+        assert_close(name, ref, actual_tensor.float().cpu(), 0.005)
+    for name, ref, actual_tensor, tolerance in zip(
+        ('dq', 'dk', 'dv', 'dg', 'dbeta', 'dh0'), references, grads, (0.008, 0.008, 0.008, 0.02, 0.02, 0.008),
+    ):
+        assert torch.isfinite(actual_tensor).all()
+        assert_close(name, ref, actual_tensor.float().cpu(), tolerance)
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+@pytest.mark.parametrize(
+    ('has_state', 'final', 'h0_grad_only'),
+    [
+        pytest.param(False, False, False, id='no-state-no-final'),
+        pytest.param(False, True, False, id='no-state-final'),
+        pytest.param(True, False, False, id='state-no-final'),
+        pytest.param(True, True, True, id='only-initial-state-grad'),
+    ],
+)
+def test_chunk_ppu_optional_state(ppu_gdn, HV, has_state, final, h0_grad_only):
+    torch.manual_seed(42)
+    inputs = _ppu_inputs(1, 33, 'strong', HV)
+    if h0_grad_only:
+        inputs = tuple(x.detach() for x in inputs)
+    h0 = (torch.randn(1, HV, 128, 128, device=device) * 0.02).requires_grad_() if has_state else None
+    actual = chunk_gated_delta_rule(
+        *inputs, scale=0.125, initial_state=h0, output_final_state=final, use_qk_l2norm_in_kernel=True,
+    )
+    do = torch.randn_like(actual[0])
+    dht = torch.randn(1, HV, 128, 128, device=device) if final else None
+    variables = (h0,) if h0_grad_only else inputs + (() if h0 is None else (h0,))
+    grads = torch.autograd.grad(actual if final else actual[:1], variables, (do, dht) if final else (do,))
+    cpu = tuple(x.detach().cpu().requires_grad_(not h0_grad_only) for x in inputs)
+    cpu_h0 = h0.detach().cpu().requires_grad_() if has_state else None
+    expected = _ppu_reference(cpu, cpu_h0, final=final, scale=0.125)
+    cpu_variables = (cpu_h0,) if h0_grad_only else cpu + (() if cpu_h0 is None else (cpu_h0,))
+    references = torch.autograd.grad(
+        expected if final else expected[:1], cpu_variables, (do.cpu(), dht.cpu()) if final else (do.cpu(),),
+    )
+    assert_close('o', expected[0], actual[0].float().cpu(), 0.005)
+    if final:
+        assert_close('ht', expected[1], actual[1].cpu(), 0.005)
+    else:
+        assert actual[1] is None
+    names = ('dh0',) if h0_grad_only else ('dq', 'dk', 'dv', 'dg', 'dbeta') + (() if h0 is None else ('dh0',))
+    for name, ref, actual_grad in zip(names, references, grads):
+        assert torch.isfinite(actual_grad).all()
+        assert_close(name, ref, actual_grad.float().cpu(), 0.02 if name in ('dg', 'dbeta') else 0.008)
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+@pytest.mark.parametrize('T', [1, 33, 64])
+def test_chunk_ppu_final_state_loss(ppu_gdn, HV, T):
+    torch.manual_seed(42)
+    inputs = _ppu_inputs(1, T, 'weak', HV)
+    h0 = (torch.randn(1, HV, 128, 128, device=device) * 0.02).requires_grad_()
+    _, ht = chunk_gated_delta_rule(*inputs, initial_state=h0, output_final_state=True, use_qk_l2norm_in_kernel=True)
+    dht = torch.randn_like(ht)
+    dq, *grads = torch.autograd.grad(ht, (*inputs, h0), dht)
+
+    cpu = tuple(x.detach().cpu().requires_grad_() for x in inputs)
+    cpu_h0 = h0.detach().cpu().requires_grad_()
+    _, ref_ht = _ppu_reference(cpu, cpu_h0)
+    # The recurrence uses Q only to read out token outputs, so a state-only loss has zero dQ.
+    assert torch.count_nonzero(dq) == 0
+    references = torch.autograd.grad(ref_ht, (*cpu[1:], cpu_h0), dht.cpu())
+    assert_close('ht', ref_ht, ht.cpu(), 0.005)
+    for name, ref, grad in zip(('dk', 'dv', 'dg', 'dbeta', 'dh0'), references, grads, strict=True):
+        assert torch.isfinite(grad).all()
+        assert_close(name, ref, grad.float().cpu(), 0.02 if name in ('dg', 'dbeta') else 0.008)
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+@pytest.mark.parametrize('T', [67, 1024, 1025])
+def test_chunk_ppu_backward_graph(ppu_gdn, HV, T):
+    torch.manual_seed(42)
+    inputs = _ppu_inputs(1, T, 'weak', HV)
+    h0 = (torch.randn(1, HV, 128, 128, device=device) * 0.02).requires_grad_()
+    do, dht = torch.randn_like(inputs[2]), torch.randn_like(h0)
+
+    def run():
+        out, ht = chunk_gated_delta_rule(
+            *inputs, initial_state=h0, output_final_state=True, use_qk_l2norm_in_kernel=True,
+        )
+        grads = torch.autograd.grad((out, ht), (*inputs, h0), (do, dht))
+        return out.detach(), ht.detach(), *grads
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = run()
+
+    # Change both scans' inputs in place so stale state or gradients cannot pass on replay.
+    for _ in range(2):
+        with torch.no_grad():
+            inputs[2].normal_(std=0.1)
+            h0.normal_(std=0.02)
+            do.normal_()
+            dht.normal_()
+        expected = run()
+        graph.replay()
+        for actual, ref in zip(captured, expected, strict=True):
+            assert torch.isfinite(actual).all()
+            assert torch.equal(actual, ref)
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+def test_chunk_ppu_preprocess(ppu_gdn, HV):
+    from fla.ops.gated_delta_rule.backends.ppu.coefficients import preprocess
+
+    torch.manual_seed(42)
+    q, k, _, g, _ = _ppu_inputs(2, 65, 'weak', HV)
+    qn, qr, kn, kr, gp = preprocess(q, k, g)
+    qr, kr = qr.view(q.shape[:-1]), kr.view(k.shape[:-1])
+    for source, normalized, inverse in ((q, qn, qr), (k, kn, kr)):
+        values = source.detach().float().cpu()
+        expected_inverse = (values.square().sum(-1) + 1e-6).rsqrt()
+        torch.testing.assert_close(inverse.cpu(), expected_inverse, rtol=1e-6, atol=1e-6)
+        assert_close('normalized', (values * expected_inverse[..., None]).bfloat16(), normalized.cpu(), 0.005)
+    expected_g = torch.cat([g.detach().cpu()[:, start:start + 32].cumsum(1) for start in range(0, 65, 32)], 1)
+    torch.testing.assert_close(gp.cpu(), expected_g * 1.4426950408889634, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+def test_chunk_ppu_packed_backward_fallback(ppu_gdn, HV, monkeypatch):
+    from fla.ops.gated_delta_rule.backends.ppu import chunk as ppu
+
+    torch.manual_seed(42)
+    x = _ppu_inputs(1, 67, 'weak', HV)
+    h = (torch.randn(2, HV, 128, 128, device=device) * 0.02).requires_grad_()
+    cu = torch.tensor([0, 33, 67], device=device, dtype=torch.int32)
+    monkeypatch.setattr(ppu, '_forward', lambda *a, **kw: pytest.fail('packed training requires the portable backward'))
+    do, dh = torch.randn_like(x[2]), torch.randn_like(h)
+
+    def run(enabled):
+        monkeypatch.setenv('FLA_PPU_GDN', enabled)
+        y = chunk_gated_delta_rule(
+            *x, initial_state=h, output_final_state=True, use_qk_l2norm_in_kernel=True, cu_seqlens=cu,
+        )
+        return (*y, *torch.autograd.grad(y, (*x, h), (do, dh)))
+
+    for actual, expected in zip(run('1'), run('0')):
+        assert torch.isfinite(actual).all()
+        assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+def test_chunk_ppu_large_dense_batch(ppu_gdn, HV):
+    torch.manual_seed(42)
+    limit = 65535 // HV
+    x = _ppu_inputs(limit + 1, 1, 'weak', HV)
+    rows = [0, limit - 1, limit]
+    expected, _ = chunk_gated_delta_rule(*(t[rows] for t in x), use_qk_l2norm_in_kernel=True)
+    output, ht = chunk_gated_delta_rule(*x, use_qk_l2norm_in_kernel=True)
+    assert ht is None
+    assert torch.equal(output[rows], expected)
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+def test_chunk_ppu_training_dispatch(ppu_gdn, HV, monkeypatch):
+    from fla.ops.gated_delta_rule.backends.ppu import chunk
+
+    torch.manual_seed(42)
+    inputs = _ppu_inputs(1, 33, 'weak', HV)
+    forward = chunk._forward
+    calls = []
+
+    def track(*args, **kwargs):
+        calls.append(True)
+        return forward(*args, **kwargs)
+
+    monkeypatch.setattr(chunk, '_forward', track)
+    out, _ = chunk_gated_delta_rule(*inputs, use_qk_l2norm_in_kernel=True)
+    assert out.requires_grad and len(calls) == 1
+
+    monkeypatch.setattr(chunk, '_forward', lambda *a, **kw: pytest.fail('inference must bypass the training backend'))
+    with torch.no_grad():
+        eager, _ = chunk_gated_delta_rule(*inputs, use_qk_l2norm_in_kernel=True)
+    detached, _ = chunk_gated_delta_rule(*(x.detach() for x in inputs), use_qk_l2norm_in_kernel=True)
+    with torch.inference_mode():
+        inference, _ = chunk_gated_delta_rule(*inputs, use_qk_l2norm_in_kernel=True)
+    monkeypatch.setenv('FLA_PPU_GDN', '0')
+    with torch.no_grad():
+        reference, _ = chunk_gated_delta_rule(*inputs, use_qk_l2norm_in_kernel=True)
+    for actual in (eager, detached, inference):
+        assert torch.equal(actual, reference)
