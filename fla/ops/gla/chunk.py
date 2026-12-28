@@ -1065,6 +1065,7 @@ def chunk_gla_fwd_o_gk(
     else:
         # Please ensure zeros, since vllm will use padding v
         o = torch.zeros_like(v)
+
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * HV)
     chunk_gla_fwd_kernel_o[grid](
         q=q,
