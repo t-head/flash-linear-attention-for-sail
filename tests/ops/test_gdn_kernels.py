@@ -763,16 +763,15 @@ def chunk_gated_delta_rule_fwd_h_ref(
     Recurrence over chunks (state_v_first=False, USE_G, USE_GK=False). For each
     chunk [s, e) with last gate g_last = g[e-1]:
         h[it]          = h_state                         (state at chunk start)
-        v_new[t]       = (u[t] - w[t] @ h_state) * exp2(g_last - g[t])
-        h_state        = h_state * exp2(g_last) + k^T @ v_new
+        v_new[t]       = u[t] - w[t] @ h_state
+        h_state        = h_state * exp2(g_last) + k^T @ (v_new * exp2(g_last - g))
     The final `h_state` is the returned final state (fp32).
     """
     B, T, H, K = k.shape
     HV = u.shape[2]
     V = u.shape[3]
     BT = chunk_size
-    assert T % BT == 0
-    NT = T // BT
+    NT = triton.cdiv(T, BT)
 
     if HV != H:
         k_hv = k.repeat_interleave(HV // H, dim=2)
@@ -787,7 +786,7 @@ def chunk_gated_delta_rule_fwd_h_ref(
         h_state = torch.zeros(B, HV, K, V, device=k.device)
 
     for it in range(NT):
-        s, e = it * BT, (it + 1) * BT
+        s, e = it * BT, min((it + 1) * BT, T)
         h_all[:, it] = h_state.to(k.dtype)
         w_c = w[:, s:e].float()       # [B, BT, HV, K]
         u_c = u[:, s:e].float()       # [B, BT, HV, V]
@@ -873,6 +872,19 @@ def test_chunk_gated_delta_rule_fwd_h_prune_configs(m890, hv, allow_wide, monkey
     assert prune(configs, {'K': 160, 'HV': hv}) == expected
 
 
+def test_fwd_h_narrow_prefetch_pruning(monkeypatch):
+    from fla.ops.common.backends.ppu import chunk_delta_h
+
+    monkeypatch.setattr(chunk_delta_h, 'IS_PPU_M890', True)
+    plain = triton.Config({'BK': 128, 'BV': 16}, num_warps=8, num_stages=4)
+    prefetch = triton.Config({'BK': 128, 'BV': 16, 'PREFETCH_NARROW_G': True}, num_warps=4, num_stages=3)
+    prune = chunk_delta_h._prune_fwd_h_configs
+    configs = [plain, prefetch]
+    assert prune(configs, {}, K=128, V=128, HV=4) == [plain]
+    assert prune(configs, {}, K=128, V=128, HV=6) == configs
+    assert prune([prefetch], {}, K=128, V=128, HV=4) == [prefetch]
+
+
 @pytest.mark.skipif(not (IS_PPU_810E or IS_PPU_M890), reason='PPU narrow forward tiles')
 @pytest.mark.parametrize('empty_position', ['leading', 'trailing'])
 @pytest.mark.parametrize('K', [128, 160], ids=['aligned', 'partial'])
@@ -918,8 +930,8 @@ def test_chunk_gated_delta_rule_fwd_h_empty_sequence(K, input_scale, empty_posit
 
 @pytest.mark.skipif(not IS_PPU_M890, reason='M890P grouped-state tiles')
 @pytest.mark.parametrize('output_final_state', [False, True], ids=['no-final-state', 'final-state'])
-@pytest.mark.parametrize('varlen', [False, True], ids=['dense', 'varlen'])
-def test_chunk_gated_delta_rule_fwd_h_grouped_state_tiles(varlen, output_final_state, monkeypatch):
+@pytest.mark.parametrize('bounds', [None, [0, 0, 128, 192], [0, 0, 96, 173]], ids=['dense', 'varlen', 'partial'])
+def test_chunk_gated_delta_rule_fwd_h_grouped_state_tiles(bounds, output_final_state, monkeypatch):
     """The grouped-state tiles need H < HV with K = V = 128 and a narrow tile.
 
     HV=4 at V=64 never reaches them: REPLAY_NARROW / STAGE_RECOMPUTE / STAGGER_STATE ask
@@ -933,10 +945,9 @@ def test_chunk_gated_delta_rule_fwd_h_grouped_state_tiles(varlen, output_final_s
 
     torch.manual_seed(42)
     BT, H, HV, K, V = 64, 2, 6, 128, 128
-    if varlen:
-        # an empty sequence plus two chunk-aligned ones, so the per-sequence baseline applies
-        cu_seqlens = torch.tensor([0, 0, 128, 192], dtype=torch.long, device=device)
-        T = 192
+    if bounds is not None:
+        cu_seqlens = torch.tensor(bounds, dtype=torch.long, device=device)
+        T = bounds[-1]
     else:
         cu_seqlens, T = None, 128
     N = 1 if cu_seqlens is None else len(cu_seqlens) - 1
@@ -1370,6 +1381,25 @@ def test_chunk_bwd_dqkwg_fp32_gate_cancellation(q_delta: float, k_delta: float):
     # with dS = I / 8, both terms of the gate gradient are exactly representable and cancel
     assert torch.equal(dq, k / 8)
     assert torch.equal(dk, q / 8)
+    assert torch.equal(dg, torch.zeros_like(g))
+
+
+@pytest.mark.skipif(not IS_PPU_810E, reason='810E gated backward reduction')
+def test_chunk_bwd_dqkwg_finite_opposite_products():
+    q = torch.zeros(1, 64, 1, 64, dtype=torch.float32, device=device)
+    q[0, 0, 0, :2] = 2.**63
+    v, do = torch.zeros_like(q), torch.zeros_like(q)
+    v[0, 0, 0, 1] = do[0, 0, 0, 0] = 1
+    h = q.new_zeros((1, 1, 1, 64, 64))
+    dh = torch.zeros_like(h)
+    h[0, 0, 0, 0, 0], h[0, 0, 0, 1, 0] = 2.**64, -(2.**64)
+    dh[..., 1] = -h[..., 0]
+    g = q.new_zeros((1, 64, 1))
+
+    # dS is zero. q*dq and k*dk each sum to zero, but their difference reaches 2**128.
+    dq, dk, _, dg = chunk_bwd_dqkwg(q=q, k=q, v=v, do=do, h=h, dh=dh, g=g, scale=1.)
+    assert torch.equal(dq[0, 0, 0], h[0, 0, 0, :, 0])
+    assert torch.equal(dk, -dq)
     assert torch.equal(dg, torch.zeros_like(g))
 
 

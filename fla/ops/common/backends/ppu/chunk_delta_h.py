@@ -61,11 +61,16 @@ if IS_PPU_810E:
 
 def _prune_fwd_h_configs(configs, named_args, **kwargs):
     """Validate external cache entries as well as the built-in tiles."""
-    hv = {**named_args, **kwargs}.get('HV')
+    args = {**named_args, **kwargs}
+    hv = args.get('HV')
     # Four K blocks must cover every supported head (K <= 256). Legacy entries
     # omit BK and use the kernel default. Only small M890P grids use BK=128.
     allowed_bk = (64, 128) if IS_PPU_M890 and (hv is None or hv <= 12) else (64,)
-    return [c for c in configs if c.kwargs.get('BK', 64) in allowed_bk]
+    configs = [c for c in configs if c.kwargs.get('BK', 64) in allowed_bk]
+    # At four value heads the narrow prefetch tile loses to the plain 8-warp tiles.
+    if IS_PPU_M890 and hv == 4 and args.get('K') == 128 and args.get('V') == 128:
+        return [c for c in configs if not c.kwargs.get('PREFETCH_NARROW_G')] or configs
+    return configs
 
 
 def _m890_fwd_h_bench(fn, quantiles=None, **kwargs):
@@ -258,7 +263,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         and w.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
     )
     DEFER_VALUE: tl.constexpr = (REPLAY_NARROW and HV >= 8) or (
-        _ON_M890 and GROUPED_STATE and STORE_FINAL_STATE
+        _ON_M890 and GROUPED_STATE and STORE_FINAL_STATE and HV > 4
         and ((BK == 128 and BV == 16 and HV <= 8) or (BK == 64 and BV == 32 and HV <= 20))
     )
     DENSE_PREFETCH: tl.constexpr = (
@@ -312,7 +317,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     PAIR_STATE: tl.constexpr = DENSE_PREFETCH or SHORT_PANEL or (
         _ON_810E and GROUPED_STATE and BK == 64 and USE_G and not USE_GK and h.dtype.element_ty == tl.bfloat16
         and (
-            (BV == 16 and not PREPARE_DECAY and HV > 4 and HV <= 8 and (STORE_FINAL_STATE or HV == 8 or PAIR_REPLAY))
+            (BV == 16 and not PREPARE_DECAY and HV > 4 and HV <= 8 and (STORE_FINAL_STATE or PAIR_REPLAY))
             or (BV == 16 and PREPARE_DECAY and HV > 8 and HV <= 16)
             or (BV == V and HV > 16 and HV <= 32)
         )
@@ -324,7 +329,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         and (BV == 16 or (BV == 128 and not STORE_FINAL_STATE))
     )
     DEFER_GATE_READ: tl.constexpr = (DENSE_PREFETCH and not STORE_FINAL_STATE) or (
-        _ON_810E and GROUPED_STATE and BK == 64 and HV <= 32 and not STORE_FINAL_STATE
+        _ON_810E and GROUPED_STATE and BK == 64 and HV <= 32 and HV != 8 and not STORE_FINAL_STATE
         and CARRY_V and BV == 16 and USE_G and not USE_GK
     )
 
