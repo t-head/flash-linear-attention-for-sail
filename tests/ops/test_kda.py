@@ -20,7 +20,7 @@ from fla.ops.kda.fused_recurrent import fused_recurrent_kda_fwd
 from fla.ops.kda.gate import fused_kda_gate, naive_kda_gate, naive_kda_lowerbound_gate
 from fla.ops.kda.naive import naive_chunk_kda, naive_recurrent_kda
 from fla.ops.utils.cache import FLA_CACHE_MODE
-from fla.utils import IS_INTEL_ALCHEMIST, IS_NPU, IS_NVIDIA, assert_close, device
+from fla.utils import IS_INTEL_ALCHEMIST, IS_NPU, IS_NVIDIA, IS_PPU_M890, assert_close, device
 
 
 @pytest.mark.parametrize(
@@ -574,6 +574,7 @@ def test_fused_recurrent_vllm_decode(
         )
         for test in [
             (1, 63, 1, 1, 64, 1, 1, 0, False, False, torch.float16, True, False, 64),
+            (1, 64, 2, 2, 60, 1, 1, 0, False, True, torch.bfloat16, True, False, 64),
             (2, 500, 3, 3, 60, 1, 1, 0, False, False, torch.float16, True, True, 64),
             (2, 1000, 3, 3, 64, 0.1, 1, 0.5, False, False, torch.float16, False, True, 64),
             (3, 1024, 4, 4, 100, 1, 0.1, 0, False, False, torch.float16, False, False, 64),
@@ -692,6 +693,96 @@ def test_chunk(
         assert_close("dA", ref_dA, tri_dA, 0.003, warning=True)
         assert_close("dbias", ref_dbias, tri_dbias, 0.008)
     assert_close("dh0", ref_dh0, tri_dh0, 0.008)
+
+
+@pytest.mark.skipif(not IS_PPU_M890, reason="M890P dense KDA training route")
+def test_chunk_m890_dense_capture():
+    """Capture the ordinary dense call after warmup, without opting into static varlen buffers."""
+    torch.manual_seed(42)
+    shape = (1, 1024, 16, 128)
+    q, k, v, g, do = [torch.randn(shape, device=device, dtype=torch.bfloat16) for _ in range(5)]
+    beta = torch.randn(shape[:-1], device=device, dtype=torch.bfloat16)
+    A_log = torch.randn(shape[2], device=device) * 0.1
+    dt_bias = torch.randn(shape[2] * shape[3], device=device) * 0.07 - 1
+    inputs = (q, k, v, g, beta, A_log, dt_bias)
+    for x in inputs:
+        x.requires_grad_()
+
+    def step():
+        out, _ = chunk_kda(
+            q=q, k=k, v=v, g=g, beta=beta, A_log=A_log, dt_bias=dt_bias,
+            use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True,
+            use_gate_in_kernel=True, safe_gate=True, lower_bound=-5.,
+        )
+        return (out.detach(), *torch.autograd.grad(out, inputs, do))
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            expected = step()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = step()
+    graph.replay()
+    torch.cuda.synchronize()
+    for name, ref, got in zip(("o", "dq", "dk", "dv", "dg", "db", "dA", "dbias"), expected, actual):
+        assert_close(name, ref, got, 2e-3)
+
+
+@pytest.mark.skipif(not IS_PPU_M890, reason="M890P dense KDA training route")
+@pytest.mark.parametrize("heads", [48, 96])
+def test_chunk_m890_training(heads):
+    """Repeat two independent heads to exercise the full TP grids with a bounded reference."""
+    torch.manual_seed(42)
+    T, D = 8192, 128
+
+    def rand(*shape):
+        return torch.randn(*shape, device=device, dtype=torch.bfloat16)
+
+    q, k = [F.normalize(rand(1, T, 2, D).float(), dim=-1).bfloat16() for _ in range(2)]
+    v, g, do = [rand(1, T, 2, D) for _ in range(3)]
+    beta = torch.sigmoid(rand(1, T, 2).float())
+    A_log = torch.randn(2, device=device) * 0.1
+    dt_bias = torch.randn(2 * D, device=device) * 0.07 - 1
+    h0 = torch.randn(1, 2, D, D, device=device)
+    dht = torch.randn_like(h0)
+    inputs = (q, k, v, g, beta, A_log, dt_bias, h0)
+    for x in inputs:
+        x.requires_grad_()
+
+    # Bound the cost of differentiating through the reference's per-token output writes.
+    decay = naive_kda_lowerbound_gate(g, A_log, dt_bias, lower_bound=-5.)
+    outputs, state = [], h0
+    for start in range(0, T, 128):
+        s = slice(start, start + 128)
+        out, state = naive_recurrent_kda(
+            q=q[:, s], k=k[:, s], v=v[:, s], g=decay[:, s], beta=beta[:, s],
+            initial_state=state, output_final_state=True,
+        )
+        outputs.append(out)
+    ref = torch.cat(outputs, dim=1)
+    grads = torch.autograd.grad((ref, state), inputs, (do, dht))
+
+    def repeat(x, axis):
+        reps = [1] * x.ndim
+        reps[axis] = heads // 2
+        return x.detach().repeat(*reps)
+
+    axes = (2, 2, 2, 2, 2, 0, 0, 1)
+    full = tuple(repeat(x, axis).requires_grad_() for x, axis in zip(inputs, axes))
+    tri, ht = chunk_kda(
+        q=full[0], k=full[1], v=full[2], g=full[3], beta=full[4], A_log=full[5], dt_bias=full[6],
+        initial_state=full[7], output_final_state=True, use_gate_in_kernel=True, safe_gate=True, lower_bound=-5.,
+    )
+    actual = torch.autograd.grad((tri, ht), full, (repeat(do, 2), repeat(dht, 1)))
+    assert_close("o", repeat(ref, 2), tri, 0.005)
+    assert_close("ht", repeat(state, 1), ht, 0.005)
+    names = ("dq", "dk", "dv", "dg", "db", "dA", "dbias", "dh0")
+    tolerances = (0.008, 0.008, 0.008, 0.02, 0.02, 0.003, 0.008, 0.008)
+    for name, axis, expected, value, tol in zip(names, axes, grads, actual, tolerances):
+        assert_close(name, repeat(expected, axis), value, tol)
 
 
 @pytest.mark.parametrize(

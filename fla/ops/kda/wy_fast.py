@@ -20,7 +20,7 @@ def _m890_wy_fwd(k, v, gk, cu_seqlens, chunk_indices, use_graph, BT):
     """Whether the M890P adjacent-head order applies to this call.
 
     The remap flattens both grid axes into one running index, so it needs a single sequence
-    whose length tiles into whole chunks, no varlen or graph launch, and value heads that
+    whose length tiles into whole chunks, no varlen or static graph buffers, and value heads that
     tile the flat index exactly. Every block still does the same work; only the block-to-tile
     assignment changes.
     """
@@ -31,7 +31,6 @@ def _m890_wy_fwd(k, v, gk, cu_seqlens, chunk_indices, use_graph, BT):
     return (
         B == 1 and T > 0 and T % BT == 0
         and H == HV and (K, V) == (128, 128)
-        and not torch.cuda.is_current_stream_capturing()
     )
 
 

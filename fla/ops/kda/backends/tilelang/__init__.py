@@ -38,7 +38,6 @@ def _ppu_prefers_triton_dqkg(
         and T >= 1024
         and T % 64 == 0
         and q.dtype == torch.bfloat16
-        and not torch.cuda.is_current_stream_capturing()
     )
 
 

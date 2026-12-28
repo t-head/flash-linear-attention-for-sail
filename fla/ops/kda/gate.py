@@ -26,7 +26,6 @@ from fla.utils import (
     autocast_custom_fwd,
     autotune_cache_kwargs,
     check_shared_mem,
-    device_torch_lib,
     input_guard,
 )
 
@@ -484,9 +483,7 @@ def _aligned_gate_scan(
     # in-chunk offsets must stay inside int32
     if chunk_size * H * S >= 2**31:
         return False
-    if g.dtype != torch.bfloat16 or o.dtype != torch.float32:
-        return False
-    return not device_torch_lib.is_current_stream_capturing()
+    return g.dtype == torch.bfloat16 and o.dtype == torch.float32
 
 
 def _prune_aligned_scan(configs, named_args, **kwargs):

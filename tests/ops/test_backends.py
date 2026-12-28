@@ -300,6 +300,49 @@ def test_kda_tilelang_backend_dispatch(monkeypatch, kda_bwd_inputs):
     implementation.assert_called_once()
 
 
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+@pytest.mark.parametrize(
+    ('m890', 'T', 'dtype', 'varlen', 'use_graph', 'triton_route'),
+    [
+        (True, 960, torch.bfloat16, False, False, False),
+        (True, 1024, torch.bfloat16, False, False, True),
+        (True, 1025, torch.bfloat16, False, False, False),
+        (True, 8192, torch.bfloat16, False, False, True),
+        (True, 1024, torch.float16, False, False, False),
+        (False, 1024, torch.bfloat16, False, False, False),
+        (True, 1024, torch.bfloat16, True, False, False),
+        (True, 960, torch.bfloat16, False, True, True),
+    ],
+)
+def test_kda_dqkg_route_across_capture(monkeypatch, kda_bwd_inputs, m890, T, dtype, varlen, use_graph, triton_route):
+    from fla.ops.kda import chunk_bwd
+    from fla.ops.kda.backends.triton_ascend import TritonAscendKDABackend
+
+    monkeypatch.setattr(utils, 'IS_PPU_M890', m890)
+    monkeypatch.setattr(TritonAscendKDABackend, 'is_available', classmethod(lambda cls: False))
+    backend = kda_tilelang_backend.KDATileLangBackend
+    monkeypatch.setattr(backend, 'is_available', classmethod(lambda cls: True))
+    monkeypatch.setenv('FLA_TILELANG', '1')
+    tilelang = create_autospec(backend.chunk_kda_bwd_wy_dqkg_fused)
+    monkeypatch.setattr(backend, 'chunk_kda_bwd_wy_dqkg_fused', tilelang)
+
+    # Stop at the first Triton launch decision, before allocating device buffers.
+    class TritonRoute(Exception):
+        pass
+
+    probe = create_autospec(chunk_bwd._m890_dqkg_hoist, side_effect=TritonRoute)
+    monkeypatch.setattr(chunk_bwd, '_m890_dqkg_hoist', probe)
+    x = SimpleNamespace(shape=(1, T, 48, 128), dtype=dtype)
+    kda_bwd_inputs.update(q=x, k=x, v=x, cu_seqlens=object() if varlen else None, use_graph=use_graph)
+    for capture in (False, True):
+        monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda capture=capture: capture)
+        if triton_route:
+            with pytest.raises(TritonRoute):
+                chunk_bwd.chunk_kda_bwd_wy_dqkg_fused(**kda_bwd_inputs)
+        else:
+            assert chunk_bwd.chunk_kda_bwd_wy_dqkg_fused(**kda_bwd_inputs) is tilelang.return_value
+
+
 @pytest.mark.parametrize(
     ('use_graph', 'accepted', 'reason'),
     [

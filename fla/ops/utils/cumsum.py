@@ -17,7 +17,6 @@ from fla.utils import (
     IS_PPU_V900P,
     autotune_cache_kwargs,
     check_shared_mem,
-    device_torch_lib,
     input_guard,
 )
 
@@ -104,9 +103,7 @@ def _aligned_vector_scan(
     if T <= 0 or T % chunk_size != 0 or S % _ALIGNED_SCAN_BS != 0:
         return False
     # in-chunk offsets must stay inside int32
-    if chunk_size * H * S >= 2**31:
-        return False
-    return not device_torch_lib.is_current_stream_capturing()
+    return chunk_size * H * S < 2**31
 
 
 def _prune_aligned_vector_scan(configs, named_args, **kwargs):

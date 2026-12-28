@@ -38,7 +38,7 @@ def _m890_dqkg_hoist(v, cu_seqlens, chunk_indices, use_graph):
     """
     if not IS_PPU_M890 or cu_seqlens is not None or chunk_indices is not None or use_graph:
         return False
-    return v.shape[-1] == 128 and not torch.cuda.is_current_stream_capturing()
+    return v.shape[-1] == 128
 
 
 def _m890_aiu_h(h, dh, cu_seqlens):

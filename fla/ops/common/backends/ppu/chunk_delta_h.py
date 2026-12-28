@@ -63,8 +63,8 @@ def _m890_state(k, w, u, g, gk, h, v_new, cu_seqlens, BT, state_v_first):
 
     They need the Kimi-K3 chunked shape: one batch, no varlen, a 128-wide head that tiles
     into two 64-wide groups, and a fp32 per-channel gate with no scalar gate alongside it.
-    Every path they take is a reordering of the same loads and stores, so the guard only
-    has to pin down the shape the reordering was derived for.
+    M890_STATE is an autotune key. Warmup and capture must select the same key because
+    the benchmark synchronizes the device.
     """
     if not IS_PPU_M890 or state_v_first or cu_seqlens is not None:
         return False
@@ -75,7 +75,6 @@ def _m890_state(k, w, u, g, gk, h, v_new, cu_seqlens, BT, state_v_first):
         and H == HV and T > 0 and T % BT == 0
         and g is None and gk is not None and gk.dtype == torch.float32
         and all(t is not None and t.dtype == torch.bfloat16 for t in (k, w, u, v_new, h))
-        and not torch.cuda.is_current_stream_capturing()
     )
 
 
