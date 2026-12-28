@@ -82,6 +82,11 @@ class FlashQLABackend(BaseBackend):
             # `chunk_size` is not forwarded to FlashQLA, which always runs chunk 64.
             if kwargs.get("chunk_size", 64) != 64:
                 return False, f"FlashQLA on PPU requires chunk_size=64, got {kwargs['chunk_size']}"
+            # The PPU wrapper replaces a zero scale with the default inverse square root.
+            if scale == 0:
+                return False, "FlashQLA on PPU does not preserve scale=0"
+            if g.dtype != torch.float32 and _needs_backward(q, k, v, g, beta, initial_state):
+                return False, "FlashQLA backward on PPU requires float32 gates"
         elif not (IS_NVIDIA_HOPPER or IS_NVIDIA_SM100 or IS_NVIDIA_SM120):
             return False, "FlashQLA requires NVIDIA SM90, SM100/SM103 or SM120"
         if IS_NVIDIA_SM120 and _needs_backward(q, k, v, g, beta, initial_state):

@@ -1764,6 +1764,31 @@ def test_flash_qla_verifier_ppu_is_opt_in(monkeypatch):
     passed, reason = be.chunk_gated_delta_rule_verifier(**_ppu_verifier_kwargs(), chunk_size=32)
     assert not passed and "chunk_size" in reason
 
+    passed, reason = be.chunk_gated_delta_rule_verifier(**_ppu_verifier_kwargs(), scale=0.0)
+    assert not passed and "scale" in reason
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_flash_qla_verifier_ppu_gate_dtype(dtype, monkeypatch):
+    from fla.ops.gated_delta_rule.backends import flash_qla
+
+    _patch_ppu(monkeypatch, flash_qla, m890=True)
+    monkeypatch.setenv("FLA_FLASH_QLA", "1")
+    verify = flash_qla.FlashQLABackend().chunk_gated_delta_rule_verifier
+    inputs = _ppu_verifier_kwargs()
+    inputs["g"] = inputs["g"].to(dtype)
+    assert verify(**inputs) == (True, None)
+
+    # FlashQLA computes dg even when only q needs a gradient.
+    inputs["q"].requires_grad_()
+    passed, reason = verify(**inputs)
+    if dtype == torch.float32:
+        assert passed and reason is None
+    else:
+        assert not passed and "float32" in reason
+    with torch.no_grad():
+        assert verify(**inputs) == (True, None)
+
 
 def test_flash_qla_verifier_ppu_rejects_other_boards(monkeypatch):
     """FlashQLA raises at import on the other PPU boards, so they must never dispatch."""
