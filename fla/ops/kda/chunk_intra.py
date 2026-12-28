@@ -40,6 +40,9 @@ SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if TRITON_ABOVE_3_6_0 and not IS
 # hand it an uninitialized buffer instead of paying for a separate device fill of the tile.
 WRITE_FULL_AKK = IS_PPU_V900P
 
+# Grid axes 1 and 2 hold at most 65535 blocks; axis 0 is not limited.
+_GRID_AXIS_MAX = 65535
+
 ################################################################################
 # Fused inter + solve_tril kernel: compute off-diagonal Akk and solve in one pass
 ################################################################################
@@ -1004,12 +1007,12 @@ def chunk_kda_fwd_intra(
     # contiguous token range of q/k/g instead of one head's whole column, so their loads
     # and stores walk memory in address order. That pays off from HV = 48 up, which covers
     # TP=1 and TP=2 on the M890P; below that the grid no longer fills the machine either way.
-    head_major = IS_PPU_V900P and cu_seqlens is None and HV >= 48
+    head_major = IS_PPU_V900P and cu_seqlens is None and HV >= 48 and NT <= _GRID_AXIS_MAX
 
     if safe_gate:
         # The sub-chunk tiles are much smaller than the inter-solve ones, so they take the
         # head-major order at every head count.
-        sub_chunk_head_major = IS_PPU_V900P and cu_seqlens is None
+        sub_chunk_head_major = IS_PPU_V900P and cu_seqlens is None and NT <= _GRID_AXIS_MAX
         grid = (B * HV, NC, NT) if sub_chunk_head_major else (NT, NC, B * HV)
         BK = triton.next_power_of_2(K)
         if IS_PPU_V900P and K % 16 == 0:
@@ -1024,10 +1027,11 @@ def chunk_kda_fwd_intra(
         # Staging the read-once q/k/g tiles through the AIU is only safe when every
         # sub-chunk is full (aiu_load clamps rows but has no row mask) and the BK-wide
         # column block stays inside this head's slice of the row.
-        use_aiu = _aiu_enabled_for(q, k, gk) and cu_seqlens is None and T % BT == 0 and K % BK == 0
+        use_aiu = IS_PPU_V900P and _aiu_enabled_for(q, k, gk) and cu_seqlens is None and T % BT == 0 and K % BK == 0
         # A chunk-aligned sequence has no partial sub-chunk, so the row masks are all true
-        # and the forward substitution's trip count is the constant BC.
-        full = IS_PPU_V900P and cu_seqlens is None and T % BT == 0
+        # and the forward substitution's trip count is the constant BC. The column masks go
+        # with them, so a K that does not tile into BK has to stay on the masked loads.
+        full = IS_PPU_V900P and cu_seqlens is None and T % BT == 0 and K % BK == 0
         chunk_kda_fwd_kernel_intra_sub_chunk[grid](
             q=q,
             k=k,
@@ -1166,7 +1170,7 @@ def chunk_kda_bwd_intra(
         db2 = beta.new_empty(NK, *beta.shape, dtype=torch.float)
         dg2 = torch.empty_like(dg, dtype=torch.float)
     tile_swap = IS_PPU_V900P and cu_seqlens is None and not use_graph and HV % 16 == 0
-    head_fast = IS_PPU_V900P and cu_seqlens is None and not use_graph and not tile_swap
+    head_fast = IS_PPU_V900P and cu_seqlens is None and not use_graph and not tile_swap and NT <= _GRID_AXIS_MAX
     grid = (B * HV, NK * NC, NT) if head_fast else (NK * NC * NT, B * HV)
     chunk_kda_bwd_kernel_intra[grid](
         q=q,
