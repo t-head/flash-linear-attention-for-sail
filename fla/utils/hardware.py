@@ -97,6 +97,8 @@ IS_NPU = (device_platform == 'npu')
 IS_ASCEND_950 = (IS_NPU and get_device_arch().lower().startswith(('ascend950', 'ascend910_95')))
 
 IS_NVIDIA = (device_platform == 'cuda')
+IS_PPU_M890 = IS_NVIDIA and 'ZW-M890P' in torch.cuda.get_device_name(0)
+IS_PPU_810E = IS_NVIDIA and 'ZW810E' in torch.cuda.get_device_name(0)
 IS_NVIDIA_HOPPER = (
     IS_NVIDIA and (
         'NVIDIA H' in torch.cuda.get_device_name(0)
