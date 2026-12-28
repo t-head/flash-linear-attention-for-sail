@@ -72,7 +72,7 @@ def _m890_state(k, w, u, g, gk, h, v_new, cu_seqlens, BT, state_v_first):
     HV, V = u.shape[2], u.shape[3]
     return (
         (B, K, V, BT) == (1, 128, 128, 64)
-        and H == HV and T > 0
+        and H == HV and T > 0 and T % BT == 0
         and g is None and gk is not None and gk.dtype == torch.float32
         and all(t is not None and t.dtype == torch.bfloat16 for t in (k, w, u, v_new, h))
         and not torch.cuda.is_current_stream_capturing()
@@ -83,7 +83,7 @@ def _m890_aiu_qw(q, cu_seqlens, BT):
     """Whether the M890P may stage the dhu q/w blocks through the AIU.
 
     A staged block is unmasked, so the sequence has to tile into whole chunks; varlen
-    stays on the plain path. The kernel still checks the whole-BK head tiling per tile.
+    stays on the plain path.
     """
     if not IS_PPU_M890 or cu_seqlens is not None:
         return False
@@ -477,7 +477,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         # in, and per-dot casts avoid a full-tile conversion of an already-loaded value.
         if fast_state:
             # Stack the two independent state rows so one matrix commit updates both.
-            # The reduction still runs over BT in the same order, only M grows.
             state_k = tl.arange(0, K)
             if USE_AIU:
                 pair_k = tl.aiu_load(k, (0, t_aiu), (K, BT), (H*K, T), DT_K, (0, 1))

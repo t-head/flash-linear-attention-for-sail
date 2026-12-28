@@ -79,9 +79,8 @@ def chunk_local_cumsum_scalar_kernel(
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t)
 
 
-# The scan lowers to a different floating-point association for every panel width, so this width
-# is pinned rather than autotuned: it is what the general path autotunes to on the training
-# shapes, so the fast path keeps its numbers.
+# The scan lowers to a different floating-point association for every panel width and warp count,
+# so both are pinned rather than autotuned; these are the values the fast path was measured with.
 _ALIGNED_SCAN_BS = 32
 _ALIGNED_SCAN_WARPS = 1
 
@@ -95,9 +94,9 @@ def _aligned_vector_scan(
     """Whether the chunk-local vector cumsum can run on the mask-free, local-offset scan path.
 
     The path drops the row and column masks, so it only covers dense inputs whose T divides into
-    whole chunks and whose S into whole panels. It scans a transposed tile, which at a given panel
-    width produces the same prefix sums as the general path unless ``flip_reverse`` is set, in
-    which case a reverse scan runs over reversed rows and reassociates the sums.
+    whole chunks and whose S into whole panels. It scans a transposed tile at a pinned panel width
+    and warp count, so its prefix sums can differ from the general path's in the last bits, and
+    ``flip_reverse`` reassociates a reverse scan further.
     """
     if not IS_PPU_V900P or cu_seqlens is not None or use_graph:
         return False
@@ -152,9 +151,8 @@ def chunk_local_cumsum_vector_kernel(
 ):
     if ALIGNED_SCAN:
         # Whole chunks and whole feature panels, so no masking is needed. The tile is transposed
-        # so the scan runs along its last axis, which at a given panel width produces the same
-        # prefix sums as the general path and is cheaper here. The 64-bit part of the address is
-        # the chunk base only; every in-chunk offset stays 32-bit.
+        # so the scan runs along its last axis, which is cheaper here. The 64-bit part of the
+        # address is the chunk base only; every in-chunk offset stays 32-bit.
         panel = tl.program_id(0)
         i_t = panel // (H * (S // BS))
         panel = panel - i_t * (H * (S // BS))

@@ -51,10 +51,8 @@ WRITE_FULL_AKK = IS_PPU_V900P
 @fla_cache_autotune(
     configs=[
         triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
-        # A 16-wide K tile is only worth offering once the sub-chunk guards are gone: it
-        # keeps the pipelined tile buffers small enough that a single warp holds the whole
-        # program without spilling, where a 32-wide tile spills and a 64-wide one triples
-        # the register cost.
+        # A 16-wide K tile keeps the pipelined tile buffers small enough that a single warp holds
+        # the whole program without spilling.
         for BK in ([16, 32, 64] if IS_PPU_V900P else [32, 64])
         for num_warps in [1, 2, 4]
         # The K loop is short and load bound, so let the pipeliner look for a depth that
@@ -502,8 +500,7 @@ def chunk_kda_bwd_kernel_intra(
 ):
     if HEAD_FAST:
         # The head axis is the inner stride of q/k/g, so walking it fastest keeps the
-        # programs that are resident together inside one contiguous token range. It only
-        # moves which program owns which tile, so no output element changes.
+        # programs that are resident together inside one contiguous token range.
         i_bh = tl.program_id(0).to(tl.int64)
         i_kc = tl.program_id(1).to(tl.int64)
         i_t = tl.program_id(2).to(tl.int64)
@@ -908,8 +905,7 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     tl.debug_barrier()
 
     # The substitution reads this tile back a row at a time, so it is stored already negated
-    # and with +0.0 above the diagonal: that is exactly the row the loop used to rebuild with
-    # a negation and a column mask on every iteration.
+    # and with +0.0 above the diagonal.
     b_Ai = -b_Akk
     if FULL:
         # Every sub-chunk is full, so the bound is BC and the substitution unrolls; the
@@ -1011,8 +1007,8 @@ def chunk_kda_fwd_intra(
     head_major = IS_PPU_V900P and cu_seqlens is None and HV >= 48
 
     if safe_gate:
-        # The sub-chunk tiles are much smaller than the inter-solve ones, so they profit from
-        # the head-major order at every head count that reaches the M890P, not just HV >= 64.
+        # The sub-chunk tiles are much smaller than the inter-solve ones, so they take the
+        # head-major order at every head count.
         sub_chunk_head_major = IS_PPU_V900P and cu_seqlens is None
         grid = (B * HV, NC, NT) if sub_chunk_head_major else (NT, NC, B * HV)
         BK = triton.next_power_of_2(K)
@@ -1022,8 +1018,8 @@ def chunk_kda_fwd_intra(
             BK = min(BK, 16)
         if IS_PPU_M890 and K % 32 == 0 and K >= 32:
             # A 16-wide K tile leaves only 32 bytes in each row of a staged sub-chunk tile,
-            # below the granularity the AIU issues at; two K tiles per row fill a 64-byte
-            # request without growing the tile past what a single warp holds.
+            # below the granularity the AIU issues at; a 32-wide one fills a 64-byte request
+            # without growing the tile past what a single warp holds.
             BK = 32
         # Staging the read-once q/k/g tiles through the AIU is only safe when every
         # sub-chunk is full (aiu_load clamps rows but has no row mask) and the BK-wide

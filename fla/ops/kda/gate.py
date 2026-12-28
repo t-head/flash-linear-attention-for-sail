@@ -447,13 +447,10 @@ def fused_kda_gate(
 
 
 # The scan lowers to a different association for every tile width and warp count, so a wider panel
-# or a single warp changes the last bits of the prefix sums. This panel width and warp count are
-# what the general path autotunes to on the training shapes, so they keep its numbers.
+# or a different warp count changes the last bits of the prefix sums; both are pinned to the values
+# the fast path was measured with.
 _ALIGNED_SCAN_BS = 32
 _ALIGNED_SCAN_WARPS = 2
-# one panel per program; with the cheaper activation this measured fastest on M890P at both
-# tensor-parallel widths
-_ALIGNED_SCAN_PANELS = 1
 
 # `tl.sigmoid` lowers through `tl.exp`, whose denormal fixup adds instructions this scan never
 # needs, so the panel path takes log2(e) as a compile-time constant and uses `exp2` directly.
@@ -474,8 +471,8 @@ def _aligned_gate_scan(
     """Whether the gate cumsum can run on the mask-free, local-offset scan path.
 
     The path drops the row and column masks, so it only covers dense inputs whose T divides into
-    whole chunks and whose S into whole panels. It evaluates the same expression as the general
-    path and, at the pinned panel width, produces the same bits.
+    whole chunks and whose S into whole panels. It evaluates the same gate through ``exp2`` at a
+    pinned panel width, so its prefix sums can differ from the general path's in the last bits.
     """
     if not IS_PPU_V900P or cu_seqlens is not None or use_graph:
         return False
@@ -538,26 +535,23 @@ def kda_gate_chunk_cumsum_vector_kernel(
     USE_LOWER_BOUND: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
     ALIGNED_SCAN: tl.constexpr = False,
-    SCAN_PANELS: tl.constexpr = 1,
 ):
     if ALIGNED_SCAN:
         # Whole chunks and whole feature panels, so no masking is needed. The 64-bit part of the
         # address is the chunk base only; every in-chunk offset stays 32-bit.
         rows = tl.arange(0, BT) * (H * S)
-        first = tl.program_id(0) * SCAN_PANELS
-        for i_p in tl.static_range(SCAN_PANELS):
-            panel = first + i_p
-            i_t = panel // (H * (S // BS))
-            panel = panel - i_t * (H * (S // BS))
-            i_h = panel // (S // BS)
-            base = i_t.to(tl.int64) * (BT * H * S)
-            cols = panel * BS + tl.arange(0, BS)
-            off = rows[:, None] + cols[None, :]
-            b_s = tl.load(s + base + off).to(tl.float32)
-            b_bias = tl.load(dt_bias + cols).to(tl.float32)
-            b_x = exp(tl.load(A_log + i_h).to(tl.float32)) * (b_s + b_bias[None, :])
-            b_gate = lower_bound / (1.0 + tl.exp2(-b_x * _LOG2E))
-            tl.store(o + base + off, (tl.cumsum(b_gate, axis=0) * scale).to(o.dtype.element_ty))
+        panel = tl.program_id(0)
+        i_t = panel // (H * (S // BS))
+        panel = panel - i_t * (H * (S // BS))
+        i_h = panel // (S // BS)
+        base = i_t.to(tl.int64) * (BT * H * S)
+        cols = panel * BS + tl.arange(0, BS)
+        off = rows[:, None] + cols[None, :]
+        b_s = tl.load(s + base + off).to(tl.float32)
+        b_bias = tl.load(dt_bias + cols).to(tl.float32)
+        b_x = exp(tl.load(A_log + i_h).to(tl.float32)) * (b_s + b_bias[None, :])
+        b_gate = lower_bound / (1.0 + tl.exp2(-b_x * _LOG2E))
+        tl.store(o + base + off, (tl.cumsum(b_gate, axis=0) * scale).to(o.dtype.element_ty))
         return
 
     i_s, i_t = unflatten_program_id(tl.cdiv(S, BS))
@@ -644,11 +638,10 @@ def kda_gate_chunk_cumsum(
     )
 
     n_panel = S // _ALIGNED_SCAN_BS * NT * B * H
-    scan_panels = _ALIGNED_SCAN_PANELS if n_panel % _ALIGNED_SCAN_PANELS == 0 else 1
 
     def grid(meta):
         if aligned_scan:
-            return (n_panel // scan_panels,)
+            return (n_panel,)
         return (triton.cdiv(meta['S'], meta['BS']) * NT, B * H)
 
     kda_gate_chunk_cumsum_vector_kernel[grid](
@@ -667,6 +660,5 @@ def kda_gate_chunk_cumsum(
         REVERSE=False,
         USE_GRAPH=use_graph,
         ALIGNED_SCAN=aligned_scan,
-        SCAN_PANELS=scan_panels,
     )
     return o

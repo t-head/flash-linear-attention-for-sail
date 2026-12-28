@@ -77,11 +77,6 @@ def _env_flag(name: str) -> bool:
 # Off by default; intended for test/CI runs only.
 FLA_AUTOTUNE_FAST: bool = _env_flag("FLA_AUTOTUNE_FAST")
 
-# CachedAutotuner.run only reads the FLA autotune key to look up a config file or to pin a
-# config for the fast path. With no config file mode and no fast pinning there is nothing to
-# read, so the per-launch key construction is skipped entirely.
-_FLA_KEY_NEEDED: bool = FLA_CACHE_MODE is not FlaCacheMode.DISABLED or FLA_AUTOTUNE_FAST
-
 
 def sanitize_gpu_name(gpu_name: str) -> str:
     sanitized = re.sub(r"[^0-9A-Za-z]+", "_", gpu_name)
@@ -392,7 +387,7 @@ class CachedAutotuner(Autotuner):
         return key.autotune_key not in self.cache
 
     def run(self, *args, **kwargs):
-        if not _FLA_KEY_NEEDED:
+        if FLA_CACHE_MODE is FlaCacheMode.DISABLED and not FLA_AUTOTUNE_FAST:
             # Nothing below consults the FLA key in this configuration, and building it
             # rescans every kernel argument against the signature on every launch.
             return super().run(*args, **kwargs)

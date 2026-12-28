@@ -1058,7 +1058,7 @@ def chunk_gla_fwd_o_gk(
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
-    if IS_PPU_V900P and cu_seqlens is None:
+    if IS_PPU_V900P and cu_seqlens is None and v.shape[1] == T:
         # every program owns one (chunk, V tile) of one head and stores the whole [BT, BV]
         # block, so no element of o is left for a fill to initialize
         o = torch.empty_like(v)

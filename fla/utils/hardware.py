@@ -115,7 +115,9 @@ IS_PPU = (IS_NVIDIA and 'ZW' in torch.cuda.get_device_name(0))
 # them ((8, 0) vs (8, 9)); both tests keep IS_PPU so a real NVIDIA card never matches.
 IS_PPU_810E = (IS_PPU and torch.cuda.get_device_capability() == (8, 0))
 IS_PPU_M890 = (IS_PPU and torch.cuda.get_device_capability() == (8, 9))
-IS_PPU_V900P = (IS_PPU and torch.cuda.get_device_name(0) in ('ZW-V900P', 'ZW-M890P'))
+# The KDA fast paths were tuned on the V900P family, which the capability tuple alone does not
+# separate from every other ZW part, so match the model name.
+IS_PPU_V900P = (IS_PPU and any(m in torch.cuda.get_device_name(0) for m in ('ZW-V900P', 'ZW-M890P')))
 
 # Nvidia Ampere or newer, haven't check AMD and intel yet.
 IS_TF32_SUPPORTED = (IS_NVIDIA and torch.cuda.get_device_capability(0)[0] >= 8)

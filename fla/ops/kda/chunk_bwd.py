@@ -33,9 +33,8 @@ def _m890_dqkg_hoist(v, cu_seqlens, chunk_indices, use_graph):
     """Whether the dv2 block of the WY backward may run ahead of the key loop.
 
     Moving it out of the loop drops the warp-wide barrier that otherwise sits between the
-    key-tile dots and their epilogue, so it is only worth taking where that barrier costs
-    occupancy headroom. It is a reordering of the same loads, dots and stores, and the
-    kernel itself still decides whether the value axis fits one tile.
+    key-tile dots and their epilogue. It reorders the fp32 db reduction, so db can move in the
+    last bits. The kernel itself still decides whether the value axis fits one tile.
     """
     if not IS_PPU_M890 or cu_seqlens is not None or chunk_indices is not None or use_graph:
         return False

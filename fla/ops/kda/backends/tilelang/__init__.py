@@ -20,14 +20,14 @@ def _ppu_prefers_triton_dqkg(
     cu_seqlens: torch.LongTensor | None,
     use_graph: bool,
 ) -> bool:
-    """Whether the Triton dqkg kernel is the faster path for this call on PPU.
+    """Whether the Triton dqkg kernel is the faster path for this call on the M890P.
 
     Measured on ZW-M890P at T=8192, B=1, bf16, K=V=128: the TileLang kernel costs about five
     times the Triton one. Short sequences keep TileLang, whose dA stays closer to the
     reference there.
     """
-    from fla.utils import IS_PPU
-    if not IS_PPU or use_graph or cu_seqlens is not None:
+    from fla.utils import IS_PPU_M890
+    if not IS_PPU_M890 or use_graph or cu_seqlens is not None:
         return False
     B, T, H, K = q.shape
     HV, V = v.shape[2], v.shape[3]
