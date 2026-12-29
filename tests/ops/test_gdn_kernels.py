@@ -885,6 +885,62 @@ def test_fwd_h_narrow_prefetch_pruning(monkeypatch):
     assert prune([prefetch], {}, K=128, V=128, HV=4) == [prefetch]
 
 
+def test_fwd_h_grouped_prefetch_pruning(monkeypatch):
+    from fla.ops.common.backends.ppu import chunk_delta_h
+
+    monkeypatch.setattr(chunk_delta_h, 'IS_PPU_M890', True)
+    plain = triton.Config({'BK': 128, 'BV': 16}, num_warps=8, num_stages=3)
+    prefetch = triton.Config({'BK': 128, 'BV': 16, 'PREFETCH_NARROW_G': True}, num_warps=4, num_stages=3)
+    configs = [plain, prefetch]
+    prune = chunk_delta_h._prune_fwd_h_configs
+    args = dict(H=2, HV=4, K=128, V=128, BT=64, STATE_V_FIRST=False, USE_G=True, USE_GK=False, STORE_FINAL_STATE=True)
+    assert prune(configs, args) == configs
+    assert prune(configs, args, STORE_FINAL_STATE=False) == [plain]
+    assert prune(configs, args, H=4) == [plain]
+    assert prune(configs, args, STATE_V_FIRST=True) == [plain]
+    assert prune(configs, args, BT=32) == [plain]
+    assert prune(configs, args, USE_G=False, USE_GK=True) == [plain]
+
+
+@pytest.mark.skipif(not IS_PPU_M890, reason='M890P grouped-state tiles')
+@pytest.mark.parametrize(('H', 'HV', 'BV'), [(2, 4, 16), (16, 32, 32)], ids=['narrow', 'split-k'])
+@pytest.mark.parametrize('use_h0', [False, True], ids=['zero', 'initial'])
+def test_fwd_h_grouped_empty_sequences(H, HV, BV, use_h0, monkeypatch):
+    from fla.ops.common.backends.ppu.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
+
+    torch.manual_seed(42)
+    T, D = 95, 128
+    k = torch.randn(1, T, H, D, dtype=torch.bfloat16, device=device) * 0.05
+    w = torch.randn(1, T, HV, D, dtype=torch.bfloat16, device=device) * 0.05
+    u = torch.randn(1, T, HV, D, dtype=torch.bfloat16, device=device)
+    g = _make_gate(1, T, HV)
+    bounds = torch.tensor([0, 0, T, T], dtype=torch.int32, device=device)
+    h0 = torch.randn(3, HV, D, D, dtype=torch.float32, device=device) if use_h0 else None
+    h_ref, vn_ref, fs_ref = chunk_gated_delta_rule_fwd_h_ref(k, w, u, g, h0[1:2] if use_h0 else None)
+
+    tuner = chunk_gated_delta_rule_fwd_kernel_h_blockdim64.fn
+    tile = {'BV': 16, 'BK': 128, 'PREFETCH_NARROW_G': True} if BV == 16 else {'BV': 32}
+    stages = 3 if BV == 16 else 2
+    config = next(c for c in tuner.configs if c.kwargs == tile and c.num_warps == 4 and c.num_stages == stages)
+    monkeypatch.setattr(tuner, 'configs', [config])
+    monkeypatch.setattr(tuner, 'cache', {})
+    h, vn, fs = chunk_gated_delta_rule_fwd_h(
+        k=k,
+        w=w,
+        u=u,
+        g=g,
+        initial_state=h0,
+        output_final_state=True,
+        cu_seqlens=bounds,
+    )
+    assert tuner.best_config is config
+    for i in (0, 2):
+        torch.testing.assert_close(fs[i], h0[i] if use_h0 else torch.zeros_like(fs[i]), rtol=0, atol=0)
+    assert_close('h', h_ref, h, 0.005)
+    assert_close('v_new', vn_ref, vn, 0.005)
+    assert_close('final_state', fs_ref, fs[1:2], 0.005)
+
+
 @pytest.mark.skipif(not (IS_PPU_810E or IS_PPU_M890), reason='PPU narrow forward tiles')
 @pytest.mark.parametrize('empty_position', ['leading', 'trailing'])
 @pytest.mark.parametrize('K', [128, 160], ids=['aligned', 'partial'])

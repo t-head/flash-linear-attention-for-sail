@@ -67,9 +67,11 @@ def _prune_fwd_h_configs(configs, named_args, **kwargs):
     # omit BK and use the kernel default. Only small M890P grids use BK=128.
     allowed_bk = (64, 128) if IS_PPU_M890 and (hv is None or hv <= 12) else (64,)
     configs = [c for c in configs if c.kwargs.get('BK', 64) in allowed_bk]
-    # At four value heads the narrow prefetch tile loses to the plain 8-warp tiles.
+    # keep the narrow gate prefetch for grouped scans that save the final state
     if IS_PPU_M890 and hv == 4 and args.get('K') == 128 and args.get('V') == 128:
-        return [c for c in configs if not c.kwargs.get('PREFETCH_NARROW_G')] or configs
+        grouped = args.get('H', hv) < hv and not args.get('STATE_V_FIRST') and args.get('BT') == 64
+        if not (grouped and args.get('STORE_FINAL_STATE') and args.get('USE_G') and not args.get('USE_GK')):
+            return [c for c in configs if not c.kwargs.get('PREFETCH_NARROW_G')] or configs
     return configs
 
 
@@ -121,7 +123,8 @@ def _m890_fwd_h_bench(fn, quantiles=None, **kwargs):
 })
 @fla_cache_autotune(
     configs=_FWD_H_CONFIGS,
-    key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
+    # h0 and ht can have the same dtype, so the tensor dtypes alone cannot distinguish replay
+    key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'] + (['STORE_FINAL_STATE', 'USE_G', 'USE_GK'] if IS_PPU_M890 else []),
     do_bench=_m890_fwd_h_bench if IS_PPU_M890 else None,
     prune_configs_by={'early_config_prune': _prune_fwd_h_configs},
     **autotune_cache_kwargs,
@@ -172,6 +175,23 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         bos, eos = i_n * T, i_n * T + T
         NT = tl.cdiv(T, BT)
         boh = i_n * NT
+
+    GROUPED_STATE: tl.constexpr = (
+        H < HV and not STATE_V_FIRST and K == 128 and V == 128 and BT == 64 and k.dtype.element_ty == tl.bfloat16
+    )
+    # keep the pipelined scan out of a branch that merges live state tiles at the final store
+    EARLY_EMPTY: tl.constexpr = (
+        _ON_M890 and GROUPED_STATE and STORE_FINAL_STATE and USE_G and not USE_GK and (BV == 16 or BV == 32)
+    )
+    if EARLY_EMPTY:
+        if NT == 0:
+            # the value tiles partition the entire state, so each program can copy a contiguous slice
+            offsets = i_nh * (K * V) + i_v * (K * BV) + tl.arange(0, K * BV).to(tl.int64)
+            if USE_INITIAL_STATE:
+                tl.store(ht + offsets, tl.load(h0 + offsets).to(tl.float32))
+            else:
+                tl.store(ht + offsets, tl.full((K * BV,), 0.0, tl.float32))
+            return
 
     if STATE_V_FIRST:
         b_h1 = tl.zeros([BV, BK], dtype=tl.float32)
@@ -253,9 +273,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 m_h0_4 = m_k4[:, None] & m_v[None, :]
             b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
 
-    GROUPED_STATE: tl.constexpr = (
-        H < HV and not STATE_V_FIRST and K == 128 and V == 128 and BT == 64 and k.dtype.element_ty == tl.bfloat16
-    )
     # narrow tiles leave room to prefetch the next gate across the state update
     REPLAY_NARROW: tl.constexpr = (
         _ON_M890 and GROUPED_STATE and not STORE_FINAL_STATE and USE_G and not USE_GK and USE_AIU
@@ -263,7 +280,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         and w.dtype.element_ty == tl.bfloat16 and v.dtype.element_ty == tl.bfloat16
     )
     DEFER_VALUE: tl.constexpr = (REPLAY_NARROW and HV >= 8) or (
-        _ON_M890 and GROUPED_STATE and STORE_FINAL_STATE and HV > 4
+        _ON_M890 and GROUPED_STATE and STORE_FINAL_STATE
+        and (HV > 4 or (HV == 4 and PREFETCH_NARROW_G and USE_G and not USE_GK))
         and ((BK == 128 and BV == 16 and HV <= 8) or (BK == 64 and BV == 32 and HV <= 20))
     )
     DENSE_PREFETCH: tl.constexpr = (
@@ -353,9 +371,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     )
     if LOCAL_ROWS:
         tail = (T - (NT - 1) * BT).to(tl.int32)
-    # Empty sequences can start one past the last token, so skip the loop
-    # before its pipelined prologue issues loads past the buffer.
-    if NT > 0:
+    # empty sequences must skip the pipelined prologue even when they end the packed buffer
+    if EARLY_EMPTY or NT > 0:
         for i_t in range(NT):
             i_t_int64 = i_t.to(tl.int64)
             # aiu_load takes 32-bit offsets, while the varlen loop index is int64
