@@ -81,13 +81,13 @@ def recompute_w_u_fwd_ref(
         w[t] = sum_s A[t, s] * (k[s] * beta[s] [* exp2(g[s])])
 
     where `s` indexes the position within the chunk. For GVA (HV > H), each key
-    head is shared by `HV // H` value heads.
+    head is shared by `HV // H` value heads. A tail shorter than BT keeps the
+    columns it owns.
     """
     B, T, H, K = k.shape
     HV = v.shape[2]
     V = v.shape[3]
     BT = A.shape[-1]
-    assert T % BT == 0, "the reference only supports T divisible by BT"
 
     if HV != H:
         k_hv = k.repeat_interleave(HV // H, dim=2)
@@ -101,20 +101,21 @@ def recompute_w_u_fwd_ref(
     g_f = torch.exp2(g.float()) if g is not None else None
 
     for it in range(0, T, BT):
-        s, e = it, it + BT
-        # [B, BT, HV, BT] -> [B, HV, BT, BT]
-        A_c = A[:, s:e].permute(0, 2, 1, 3).float()
+        s, e = it, min(it + BT, T)
+        n = e - s
+        # [B, n, HV, n] -> [B, HV, n, n]
+        A_c = A[:, s:e, :, :n].permute(0, 2, 1, 3).float()
 
         v_c = v[:, s:e].float() * beta_f[:, s:e, :, None]
-        v_c = v_c.permute(0, 2, 1, 3)  # [B, HV, BT, V]
-        u_c = torch.matmul(A_c, v_c)  # [B, HV, BT, V]
+        v_c = v_c.permute(0, 2, 1, 3)  # [B, HV, n, V]
+        u_c = torch.matmul(A_c, v_c)  # [B, HV, n, V]
         u[:, s:e] = u_c.permute(0, 2, 1, 3).to(v.dtype)
 
         k_c = k_hv[:, s:e].float() * beta_f[:, s:e, :, None]
         if g_f is not None:
             k_c = k_c * g_f[:, s:e, :, None]
-        k_c = k_c.permute(0, 2, 1, 3)  # [B, HV, BT, K]
-        w_c = torch.matmul(A_c, k_c)  # [B, HV, BT, K]
+        k_c = k_c.permute(0, 2, 1, 3)  # [B, HV, n, K]
+        w_c = torch.matmul(A_c, k_c)  # [B, HV, n, K]
         w[:, s:e] = w_c.permute(0, 2, 1, 3).to(k.dtype)
 
     return w, u
@@ -151,23 +152,26 @@ def prepare_wy_repr_bwd_varlen_ref(
     g: torch.Tensor | None,
     cu_seqlens: torch.LongTensor,
     chunk_size: int = 64,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Per-sequence torch baseline for varlen `prepare_wy_repr_bwd`."""
     assert k.shape[0] == 1
     dk = k.new_zeros(k.shape)
     dv = torch.zeros_like(v)
     db = torch.zeros_like(beta)
+    dg = None if g is None else torch.zeros_like(g)
     for i in range(len(cu_seqlens) - 1):
         s, e = cu_seqlens[i].item(), cu_seqlens[i + 1].item()
         g_seq = g[:, s:e] if g is not None else None
-        dk_seq, dv_seq, db_seq, _ = prepare_wy_repr_bwd_ref(
+        dk_seq, dv_seq, db_seq, dg_seq = prepare_wy_repr_bwd_ref(
             k[:, s:e], v[:, s:e], beta[:, s:e], A[:, s:e],
             dw[:, s:e], du[:, s:e], g_seq, chunk_size,
         )
         dk[:, s:e] = dk_seq
         dv[:, s:e] = dv_seq
         db[:, s:e] = db_seq
-    return dk, dv, db
+        if dg is not None:
+            dg[:, s:e] = dg_seq
+    return dk, dv, db, dg
 
 
 @pytest.mark.parametrize(
@@ -220,11 +224,14 @@ def test_recompute_w_u_fwd(
             (2, 4, 64, True, False),    # varlen D=64 GVA, ungated
         ]
     ] + [
-        # M890P head-group tiles: LOCAL_ROWS at HV <= 6 on the BK=BV=128 tile, PAIRED_COLUMNS
-        # at HV in (6, 32] on the BK=BV=64 tile. Neither exists on the other boards.
+        # Grouped BF16 D=128 shapes reach the head-group tiles on both PPU boards: M890P's
+        # LOCAL_ROWS at HV <= 6 on the BK=BV=128 tile and PAIRED_COLUMNS at HV in (6, 32] on
+        # the BK=BV=64 tile; 810E's AIU inverse load on the BK=BV=64 tile (when AIU staging
+        # is on) and EARLY_GATE on the BV=128 tile.
         pytest.param(H, HV, 128, varlen, True,
                      id=f"H{H}-HV{HV}-D128-{'varlen' if varlen else 'dense'}-use_gTrue",
-                     marks=pytest.mark.skipif(not IS_PPU_M890, reason='M890P head-group tiles'))
+                     marks=pytest.mark.skipif(not (IS_PPU_M890 or IS_PPU_810E),
+                                              reason='PPU head-group tiles'))
         for (H, HV, varlen) in [
             (2, 6, False), (2, 8, False), (4, 16, False),
             (2, 6, True), (2, 8, True), (4, 16, True),
@@ -296,11 +303,12 @@ def chunk_kkt_solve_ref(
         L[i, j] = beta[i] * <k[i], k[j]> * exp2(g[i] - g[j])   (i > j)
         L[i, j] = 0                                              (i <= j)
         A = (I + L)^{-1}
+
+    A tail shorter than `chunk_size` is inverted over the rows it owns.
     """
     B, T, H, K = k.shape
     HV = beta.shape[2]
     BT = chunk_size
-    assert T % BT == 0
 
     if HV != H:
         k_hv = k.repeat_interleave(HV // H, dim=2)
@@ -309,28 +317,30 @@ def chunk_kkt_solve_ref(
 
     A_out = torch.zeros(B, T, HV, BT, dtype=k.dtype, device=k.device)
     m = torch.tril(torch.ones(BT, BT, device=k.device), diagonal=-1)
-    I = torch.eye(BT, device=k.device, dtype=torch.float32)
 
     for it in range(0, T, BT):
-        s, e = it, it + BT
-        k_c = k_hv[:, s:e].float().permute(0, 2, 1, 3)  # [B, HV, BT, K]
-        kkt = torch.matmul(k_c, k_c.transpose(-1, -2))  # [B, HV, BT, BT]
+        s, e = it, min(it + BT, T)
+        n = e - s
+        m_c = m[:n, :n]
+        I = torch.eye(n, device=k.device, dtype=torch.float32)
+        k_c = k_hv[:, s:e].float().permute(0, 2, 1, 3)  # [B, HV, n, K]
+        kkt = torch.matmul(k_c, k_c.transpose(-1, -2))  # [B, HV, n, n]
 
         if g is not None:
-            g_c = g[:, s:e].float().permute(0, 2, 1)  # [B, HV, BT]
-            gdiff = g_c[:, :, :, None] - g_c[:, :, None, :]  # [B, HV, BT, BT]
+            g_c = g[:, s:e].float().permute(0, 2, 1)  # [B, HV, n]
+            gdiff = g_c[:, :, :, None] - g_c[:, :, None, :]  # [B, HV, n, n]
             # strictly mask the upper-triangular part to 0 *before* exp2, so that
             # exp2 never sees a large positive value (which would overflow to inf
             # and turn into NaN after the zero mask is applied).
-            gate = torch.exp2(gdiff.masked_fill(~m.bool(), 0.0)) if use_exp2 \
-                else torch.exp(gdiff.masked_fill(~m.bool(), 0.0))
+            gate = torch.exp2(gdiff.masked_fill(~m_c.bool(), 0.0)) if use_exp2 \
+                else torch.exp(gdiff.masked_fill(~m_c.bool(), 0.0))
         else:
             gate = 1.0
 
-        beta_c = beta[:, s:e].float().permute(0, 2, 1)  # [B, HV, BT]
-        L = kkt * gate * beta_c[:, :, :, None] * m
-        A_c = torch.linalg.inv(I + L)  # [B, HV, BT, BT]
-        A_out[:, s:e] = A_c.permute(0, 2, 1, 3).to(k.dtype)
+        beta_c = beta[:, s:e].float().permute(0, 2, 1)  # [B, HV, n]
+        L = kkt * gate * beta_c[:, :, :, None] * m_c
+        A_c = torch.linalg.inv(I + L)  # [B, HV, n, n]
+        A_out[:, s:e, :, :n] = A_c.permute(0, 2, 1, 3).to(k.dtype)
 
     return A_out
 
@@ -709,6 +719,66 @@ def chunk_fwd_o_ref(
     return o
 
 
+def chunk_fwd_o_varlen_ref(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    h: torch.Tensor,
+    g: torch.Tensor | None,
+    scale: float,
+    cu_seqlens: torch.Tensor,
+    chunk_size: int = 64,
+) -> torch.Tensor:
+    """Torch baseline for `chunk_fwd_kernel_o` under `cu_seqlens`.
+
+    Same per-chunk math as `chunk_fwd_o_ref`, walked over the flat
+    (sequence, intra-sequence chunk) list the kernel reads from `chunk_indices`,
+    with `h` indexed by that global chunk position. A ragged tail is sliced to
+    its valid token count instead of padded.
+    """
+    _, T, H, K = q.shape
+    HV = v.shape[2]
+    BT = chunk_size
+    assert cu_seqlens[-1].item() == T
+
+    if HV != H:
+        q_hv = q.repeat_interleave(HV // H, dim=2)
+        k_hv = k.repeat_interleave(HV // H, dim=2)
+    else:
+        q_hv, k_hv = q, k
+
+    o = torch.empty_like(v)
+    bounds = cu_seqlens.tolist()
+    i_tg = 0
+    for i_n in range(len(bounds) - 1):
+        bos, eos = bounds[i_n], bounds[i_n + 1]
+        for i_t in range(triton.cdiv(eos - bos, BT)):
+            s, e = bos + i_t * BT, min(bos + (i_t + 1) * BT, eos)
+            q_c = q_hv[:, s:e].float()
+            k_c = k_hv[:, s:e].float()
+            v_c = v[:, s:e].float()
+            h_c = h[:, i_tg].float()
+            m = torch.tril(torch.ones(e - s, e - s, device=v.device))
+
+            o_inter = torch.einsum('bthk,bhkv->bthv', q_c, h_c)
+            if g is not None:
+                o_inter = o_inter * torch.exp2(g[:, s:e].float())[:, :, :, None]
+
+            scores = torch.matmul(q_c.permute(0, 2, 1, 3), k_c.permute(0, 2, 1, 3).transpose(-1, -2))
+            if g is not None:
+                g_ch = g[:, s:e].float().permute(0, 2, 1)
+                gdiff = g_ch[:, :, :, None] - g_ch[:, :, None, :]
+                scores = scores * torch.exp2(gdiff.masked_fill(~m.bool(), 0.0))
+            scores = scores * m
+
+            o_intra = torch.matmul(scores, v_c.permute(0, 2, 1, 3))
+            o_c = (o_inter.permute(0, 2, 1, 3) + o_intra) * scale
+            o[:, s:e] = o_c.permute(0, 2, 1, 3).to(v.dtype)
+            i_tg += 1
+
+    return o
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HV', 'D', 'use_g', 'dtype'),
     [
@@ -719,6 +789,17 @@ def chunk_fwd_o_ref(
             (2, 128, 2, 4, 64, True, torch.bfloat16),
             (1, 256, 4, 4, 32, True, torch.float16),
             (2, 128, 2, 2, 64, False, torch.bfloat16),
+            # D=128 is the head width the 8K training shapes use and no param above reaches it; HV spans the
+            # grouped head counts and outside, and fp16 covers the non-bf16 path.
+            (1, 256, 2, 2, 128, True, torch.bfloat16),
+            (1, 256, 2, 4, 128, True, torch.bfloat16),
+            (1, 256, 2, 6, 128, True, torch.bfloat16),
+            (1, 256, 8, 8, 128, True, torch.bfloat16),
+            (1, 256, 16, 16, 128, True, torch.bfloat16),
+            (1, 256, 8, 32, 128, True, torch.bfloat16),
+            (1, 256, 16, 48, 128, True, torch.bfloat16),
+            (1, 256, 2, 2, 128, False, torch.bfloat16),
+            (1, 256, 8, 8, 128, True, torch.float16),
         ]
     ],
 )
@@ -740,6 +821,46 @@ def test_chunk_fwd_o(B: int, T: int, H: int, HV: int, D: int, use_g: bool, dtype
     assert_close('o', ref, tri, 0.005)
 
 
+@pytest.mark.parametrize(
+    ('cu_seqlens', 'H', 'HV', 'D', 'use_g', 'dtype'),
+    [
+        pytest.param(cu, H, HV, D, use_g, dtype,
+                     id=f"cu{'-'.join(map(str, cu))}-H{H}-HV{HV}-D{D}-use_g{use_g}-{dtype}")
+        for (cu, H, HV, D, use_g, dtype) in [
+            # Ragged tails, a sequence shorter than one chunk and a four-sequence case exercise the
+            # chunk_indices walk; fp16 and use_g=False keep the dtype and gate paths that stay off bf16.
+            ([0, 256], 2, 2, 128, True, torch.bfloat16),
+            ([0, 128, 500], 2, 6, 128, True, torch.bfloat16),
+            ([0, 300, 512], 8, 8, 128, True, torch.bfloat16),
+            ([0, 64, 448], 8, 32, 128, True, torch.bfloat16),
+            ([0, 7, 320], 16, 48, 128, True, torch.bfloat16),
+            ([0, 200], 2, 2, 128, False, torch.bfloat16),
+            ([0, 200], 8, 8, 128, True, torch.float16),
+            ([0, 1, 65, 130, 448], 4, 16, 128, True, torch.bfloat16),
+        ]
+    ],
+)
+def test_chunk_fwd_o_varlen(cu_seqlens: list[int], H: int, HV: int, D: int, use_g: bool, dtype: torch.dtype):
+    from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
+
+    torch.manual_seed(42)
+    BT = 64
+    T = cu_seqlens[-1]
+    scale = D ** -0.5
+    cu = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+    q = torch.randn(1, T, H, D, dtype=dtype, device=device)
+    k = torch.randn(1, T, H, D, dtype=dtype, device=device)
+    v = torch.randn(1, T, HV, D, dtype=dtype, device=device)
+    h = torch.randn(1, len(prepare_chunk_indices(cu, BT)), HV, D, D, dtype=dtype, device=device)
+    g = chunk_local_cumsum(-torch.rand(1, T, HV, dtype=torch.float32, device=device),
+                           chunk_size=BT, cu_seqlens=cu) if use_g else None
+
+    ref = chunk_fwd_o_varlen_ref(q, k, v, h, g, scale, cu, BT)
+    tri = chunk_fwd_o(q=q, k=k, v=v, h=h, g=g, scale=scale, cu_seqlens=cu, chunk_size=BT)
+
+    assert_close('o', ref, tri, 0.005)
+
+
 def chunk_gated_delta_rule_fwd_h_ref(
     k: torch.Tensor,
     w: torch.Tensor,
@@ -753,16 +874,15 @@ def chunk_gated_delta_rule_fwd_h_ref(
     Recurrence over chunks (state_v_first=False, USE_G, USE_GK=False). For each
     chunk [s, e) with last gate g_last = g[e-1]:
         h[it]          = h_state                         (state at chunk start)
-        v_new[t]       = (u[t] - w[t] @ h_state) * exp2(g_last - g[t])
-        h_state        = h_state * exp2(g_last) + k^T @ v_new
+        v_new[t]       = u[t] - w[t] @ h_state
+        h_state        = h_state * exp2(g_last) + k^T @ (v_new * exp2(g_last - g))
     The final `h_state` is the returned final state (fp32).
     """
     B, T, H, K = k.shape
     HV = u.shape[2]
     V = u.shape[3]
     BT = chunk_size
-    assert T % BT == 0
-    NT = T // BT
+    NT = triton.cdiv(T, BT)
 
     if HV != H:
         k_hv = k.repeat_interleave(HV // H, dim=2)
@@ -777,7 +897,7 @@ def chunk_gated_delta_rule_fwd_h_ref(
         h_state = torch.zeros(B, HV, K, V, device=k.device)
 
     for it in range(NT):
-        s, e = it * BT, (it + 1) * BT
+        s, e = it * BT, min((it + 1) * BT, T)
         h_all[:, it] = h_state.to(k.dtype)
         w_c = w[:, s:e].float()       # [B, BT, HV, K]
         u_c = u[:, s:e].float()       # [B, BT, HV, V]
@@ -863,10 +983,80 @@ def test_chunk_gated_delta_rule_fwd_h_prune_configs(m890, hv, allow_wide, monkey
     assert prune(configs, {'K': 160, 'HV': hv}) == expected
 
 
+def test_fwd_h_narrow_prefetch_pruning(monkeypatch):
+    from fla.ops.common.backends.ppu import chunk_delta_h
+
+    monkeypatch.setattr(chunk_delta_h, 'IS_PPU_M890', True)
+    plain = triton.Config({'BK': 128, 'BV': 16}, num_warps=8, num_stages=4)
+    prefetch = triton.Config({'BK': 128, 'BV': 16, 'PREFETCH_NARROW_G': True}, num_warps=4, num_stages=3)
+    prune = chunk_delta_h._prune_fwd_h_configs
+    configs = [plain, prefetch]
+    assert prune(configs, {}, K=128, V=128, HV=4) == [plain]
+    assert prune(configs, {}, K=128, V=128, HV=6) == configs
+    assert prune([prefetch], {}, K=128, V=128, HV=4) == [prefetch]
+
+
+def test_fwd_h_grouped_prefetch_pruning(monkeypatch):
+    from fla.ops.common.backends.ppu import chunk_delta_h
+
+    monkeypatch.setattr(chunk_delta_h, 'IS_PPU_M890', True)
+    plain = triton.Config({'BK': 128, 'BV': 16}, num_warps=8, num_stages=3)
+    prefetch = triton.Config({'BK': 128, 'BV': 16, 'PREFETCH_NARROW_G': True}, num_warps=4, num_stages=3)
+    configs = [plain, prefetch]
+    prune = chunk_delta_h._prune_fwd_h_configs
+    args = dict(H=2, HV=4, K=128, V=128, BT=64, STATE_V_FIRST=False, USE_G=True, USE_GK=False, STORE_FINAL_STATE=True)
+    assert prune(configs, args) == configs
+    assert prune(configs, args, STORE_FINAL_STATE=False) == [plain]
+    assert prune(configs, args, H=4) == [plain]
+    assert prune(configs, args, STATE_V_FIRST=True) == [plain]
+    assert prune(configs, args, BT=32) == [plain]
+    assert prune(configs, args, USE_G=False, USE_GK=True) == [plain]
+
+
+@pytest.mark.skipif(not IS_PPU_M890, reason='M890P grouped-state tiles')
+@pytest.mark.parametrize(('H', 'HV', 'BV'), [(2, 4, 16), (16, 32, 32)], ids=['narrow', 'split-k'])
+@pytest.mark.parametrize('use_h0', [False, True], ids=['zero', 'initial'])
+def test_fwd_h_grouped_empty_sequences(H, HV, BV, use_h0, monkeypatch):
+    from fla.ops.common.backends.ppu.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
+
+    torch.manual_seed(42)
+    T, D = 95, 128
+    k = torch.randn(1, T, H, D, dtype=torch.bfloat16, device=device) * 0.05
+    w = torch.randn(1, T, HV, D, dtype=torch.bfloat16, device=device) * 0.05
+    u = torch.randn(1, T, HV, D, dtype=torch.bfloat16, device=device)
+    g = _make_gate(1, T, HV)
+    bounds = torch.tensor([0, 0, T, T], dtype=torch.int32, device=device)
+    h0 = torch.randn(3, HV, D, D, dtype=torch.float32, device=device) if use_h0 else None
+    h_ref, vn_ref, fs_ref = chunk_gated_delta_rule_fwd_h_ref(k, w, u, g, h0[1:2] if use_h0 else None)
+
+    tuner = chunk_gated_delta_rule_fwd_kernel_h_blockdim64.fn
+    tile = {'BV': 16, 'BK': 128, 'PREFETCH_NARROW_G': True} if BV == 16 else {'BV': 32}
+    stages = 3 if BV == 16 else 2
+    config = next(c for c in tuner.configs if c.kwargs == tile and c.num_warps == 4 and c.num_stages == stages)
+    monkeypatch.setattr(tuner, 'configs', [config])
+    monkeypatch.setattr(tuner, 'cache', {})
+    h, vn, fs = chunk_gated_delta_rule_fwd_h(
+        k=k,
+        w=w,
+        u=u,
+        g=g,
+        initial_state=h0,
+        output_final_state=True,
+        cu_seqlens=bounds,
+    )
+    assert tuner.best_config is config
+    for i in (0, 2):
+        torch.testing.assert_close(fs[i], h0[i] if use_h0 else torch.zeros_like(fs[i]), rtol=0, atol=0)
+    assert_close('h', h_ref, h, 0.005)
+    assert_close('v_new', vn_ref, vn, 0.005)
+    assert_close('final_state', fs_ref, fs[1:2], 0.005)
+
+
 @pytest.mark.skipif(not (IS_PPU_810E or IS_PPU_M890), reason='PPU narrow forward tiles')
+@pytest.mark.parametrize('empty_position', ['leading', 'trailing'])
 @pytest.mark.parametrize('K', [128, 160], ids=['aligned', 'partial'])
 @pytest.mark.parametrize('input_scale', [0.05, 1.0], ids=['scaled', 'unscaled'])
-def test_chunk_gated_delta_rule_fwd_h_empty_sequence(K, input_scale, monkeypatch):
+def test_chunk_gated_delta_rule_fwd_h_empty_sequence(K, input_scale, empty_position, monkeypatch):
     from fla.ops.common.backends.ppu.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
 
     torch.manual_seed(42)
@@ -879,8 +1069,13 @@ def test_chunk_gated_delta_rule_fwd_h_empty_sequence(K, input_scale, monkeypatch
     u = torch.randn(1, T, HV, V, dtype=torch.bfloat16, device=device)
     g = _make_gate(1, T, HV)
     h0 = torch.randn(2, HV, K, V, dtype=torch.float32, device=device)
-    cu_seqlens = torch.tensor([0, 0, T], dtype=torch.long, device=device)
-    h_ref, vn_ref, fs_ref = chunk_gated_delta_rule_fwd_h_ref(k, w, u, g, h0[1:])
+    if empty_position == 'leading':
+        cu_seqlens = torch.tensor([0, 0, T], dtype=torch.long, device=device)
+        active, empty = 1, 0
+    else:
+        cu_seqlens = torch.tensor([0, T, T], dtype=torch.long, device=device)
+        active, empty = 0, 1
+    h_ref, vn_ref, fs_ref = chunk_gated_delta_rule_fwd_h_ref(k, w, u, g, h0[active:active + 1])
 
     # Fast autotuning normally skips the 810E gate prefetch and M890P wide K tiles.
     tuner = chunk_gated_delta_rule_fwd_kernel_h_blockdim64.fn
@@ -894,16 +1089,16 @@ def test_chunk_gated_delta_rule_fwd_h_empty_sequence(K, input_scale, monkeypatch
                 k=k, w=w, u=u, g=g, initial_state=h0, output_final_state=True, cu_seqlens=cu_seqlens,
             )
             assert tuner.best_config is config
-        torch.testing.assert_close(fs[0], h0[0], rtol=0, atol=0)
+        torch.testing.assert_close(fs[empty], h0[empty], rtol=0, atol=0)
         assert_close('h', h_ref, h, 0.005)
         assert_close('v_new', vn_ref, vn, 0.005)
-        assert_close('final_state', fs_ref, fs[1:], 0.005)
+        assert_close('final_state', fs_ref, fs[active:active + 1], 0.005)
 
 
 @pytest.mark.skipif(not IS_PPU_M890, reason='M890P grouped-state tiles')
 @pytest.mark.parametrize('output_final_state', [False, True], ids=['no-final-state', 'final-state'])
-@pytest.mark.parametrize('varlen', [False, True], ids=['dense', 'varlen'])
-def test_chunk_gated_delta_rule_fwd_h_grouped_state_tiles(varlen, output_final_state, monkeypatch):
+@pytest.mark.parametrize('bounds', [None, [0, 0, 128, 192], [0, 0, 96, 173]], ids=['dense', 'varlen', 'partial'])
+def test_chunk_gated_delta_rule_fwd_h_grouped_state_tiles(bounds, output_final_state, monkeypatch):
     """The grouped-state tiles need H < HV with K = V = 128 and a narrow tile.
 
     HV=4 at V=64 never reaches them: REPLAY_NARROW / STAGE_RECOMPUTE / STAGGER_STATE ask
@@ -917,10 +1112,9 @@ def test_chunk_gated_delta_rule_fwd_h_grouped_state_tiles(varlen, output_final_s
 
     torch.manual_seed(42)
     BT, H, HV, K, V = 64, 2, 6, 128, 128
-    if varlen:
-        # an empty sequence plus two chunk-aligned ones, so the per-sequence baseline applies
-        cu_seqlens = torch.tensor([0, 0, 128, 192], dtype=torch.long, device=device)
-        T = 192
+    if bounds is not None:
+        cu_seqlens = torch.tensor(bounds, dtype=torch.long, device=device)
+        T = bounds[-1]
     else:
         cu_seqlens, T = None, 128
     N = 1 if cu_seqlens is None else len(cu_seqlens) - 1
@@ -1357,6 +1551,25 @@ def test_chunk_bwd_dqkwg_fp32_gate_cancellation(q_delta: float, k_delta: float):
     assert torch.equal(dg, torch.zeros_like(g))
 
 
+@pytest.mark.skipif(not IS_PPU_810E, reason='810E gated backward reduction')
+def test_chunk_bwd_dqkwg_finite_opposite_products():
+    q = torch.zeros(1, 64, 1, 64, dtype=torch.float32, device=device)
+    q[0, 0, 0, :2] = 2.**63
+    v, do = torch.zeros_like(q), torch.zeros_like(q)
+    v[0, 0, 0, 1] = do[0, 0, 0, 0] = 1
+    h = q.new_zeros((1, 1, 1, 64, 64))
+    dh = torch.zeros_like(h)
+    h[0, 0, 0, 0, 0], h[0, 0, 0, 1, 0] = 2.**64, -(2.**64)
+    dh[..., 1] = -h[..., 0]
+    g = q.new_zeros((1, 64, 1))
+
+    # dS is zero. q*dq and k*dk each sum to zero, but their difference reaches 2**128.
+    dq, dk, _, dg = chunk_bwd_dqkwg(q=q, k=q, v=v, do=do, h=h, dh=dh, g=g, scale=1.)
+    assert torch.equal(dq[0, 0, 0], h[0, 0, 0, :, 0])
+    assert torch.equal(dk, -dq)
+    assert torch.equal(dg, torch.zeros_like(g))
+
+
 @pytest.mark.skipif(not (IS_PPU_810E or IS_PPU_M890), reason='PPU narrow backward tiles')
 @pytest.mark.parametrize(
     ('K', 'V', 'varlen'),
@@ -1627,9 +1840,10 @@ def test_prepare_wy_repr_bwd_narrow_tile(use_g, varlen, monkeypatch):
 
 
 @pytest.mark.skipif(not (IS_PPU_810E or IS_PPU_M890), reason='PPU WY backward BV=16 tile at grouped head counts')
-@pytest.mark.parametrize('HV', [8, 16], ids=['HV8', 'HV16'])
-@pytest.mark.parametrize('varlen', [False, True], ids=['dense', 'varlen'])
-def test_prepare_wy_repr_bwd_narrow_tile_grouped(HV, varlen, monkeypatch):
+@pytest.mark.parametrize('HV', [8, 16, 32], ids=['HV8', 'HV16', 'HV32'])
+@pytest.mark.parametrize('cu_seqlens', [None, [0, 64, 192], [0, 96, 173]],
+                         ids=['dense', 'packed', 'packed-tail'])
+def test_prepare_wy_repr_bwd_narrow_tile_grouped(HV, cu_seqlens, monkeypatch):
     """`SHORT_DK` / `NARROW_DA` only switch on above HV=6, so HV=4 never reaches them.
 
     The BV=16 tile then accumulates dA over a BK=16 key tile once HV > 12 packs the sequence.
@@ -1637,22 +1851,32 @@ def test_prepare_wy_repr_bwd_narrow_tile_grouped(HV, varlen, monkeypatch):
     from fla.ops.gated_delta_rule.backends.ppu.wy_fast import prepare_wy_repr_bwd_kernel
 
     torch.manual_seed(42)
-    T, H, D, BT = 192, 2, 128, 64
-    # The split is on a chunk boundary, so the dense per-chunk inverse and gradients apply to both layouts.
-    cu_seqlens = torch.tensor([0, BT, T], dtype=torch.long, device=device) if varlen else None
+    H, D, BT = 2, 128, 64
+    T = 192 if cu_seqlens is None else cu_seqlens[-1]
+    cu = None if cu_seqlens is None else torch.tensor(cu_seqlens, dtype=torch.long, device=device)
     k = F.normalize(torch.randn(1, T, H, D, dtype=torch.bfloat16, device=device), p=2, dim=-1)
     v = torch.randn(1, T, HV, D, dtype=torch.bfloat16, device=device)
     beta = torch.rand(1, T, HV, dtype=torch.float32, device=device).sigmoid()
     g = torch.randn(1, T, HV, dtype=torch.float32, device=device) * 0.1
-    A = chunk_kkt_solve_ref(k, g, beta, BT)
     dw, du = torch.randn_like(v), torch.randn_like(v)
-    dk_ref, dv_ref, db_ref, dg_ref = prepare_wy_repr_bwd_ref(k, v, beta, A, dw, du, g, BT)
+
+    if cu is None:
+        A = chunk_kkt_solve_ref(k, g, beta, BT)
+        dk_ref, dv_ref, db_ref, dg_ref = prepare_wy_repr_bwd_ref(k, v, beta, A, dw, du, g, BT)
+    else:
+        # the kernel chunks each sequence from its own start, so a boundary off the chunk
+        # grid moves every later chunk; build the inverse and the gradients per sequence
+        A = torch.zeros(1, T, HV, BT, dtype=k.dtype, device=device)
+        for s, e in zip(cu_seqlens[:-1], cu_seqlens[1:]):
+            A[:, s:e] = chunk_kkt_solve_ref(k[:, s:e], g[:, s:e], beta[:, s:e], BT)
+        dk_ref, dv_ref, db_ref, dg_ref = prepare_wy_repr_bwd_varlen_ref(
+            k, v, beta, A, dw, du, g, cu, BT)
 
     tuner = prepare_wy_repr_bwd_kernel.fn
     config, = [c for c in tuner.configs if c.kwargs['BK'] == 32 and c.kwargs['BV'] == 16]
     monkeypatch.setattr(tuner, 'configs', [config])
     monkeypatch.setattr(tuner, 'cache', {})
-    dk, dv, db, dg = prepare_wy_repr_bwd(k=k, v=v, beta=beta, A=A, dw=dw, du=du, g=g, cu_seqlens=cu_seqlens)
+    dk, dv, db, dg = prepare_wy_repr_bwd(k=k, v=v, beta=beta, A=A, dw=dw, du=du, g=g, cu_seqlens=cu)
     assert tuner.best_config is config
     assert_close('dk', dk_ref, dk, 0.006)
     assert_close('dv', dv_ref, dv, 0.006)
@@ -1839,7 +2063,7 @@ def test_prepare_wy_repr_bwd_varlen(
     dw = torch.randn(1, T, HV, D, dtype=dtype, device=device)
     du = torch.randn(1, T, HV, D, dtype=dtype, device=device)
 
-    dk_ref, dv_ref, db_ref = prepare_wy_repr_bwd_varlen_ref(
+    dk_ref, dv_ref, db_ref, _ = prepare_wy_repr_bwd_varlen_ref(
         k, v, beta, A, dw, du, None, cu_seqlens, BT,
     )
     dk_tri, dv_tri, db_tri, dg_tri = prepare_wy_repr_bwd(

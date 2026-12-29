@@ -144,14 +144,14 @@ def chunk_fwd_kernel_o(
             b_h = tl.load(p_h, mask=m_h, other=0.0)
 
         # overlap the independent QK product with the state load
-        if QK_FIRST or DENSE_ROWS:
+        if QK_FIRST:
             b_A = tl.dot(b_q, b_k, b_A)
         # [BT, BK] @ [BK, BV] -> [BT, BV]
         if STATE_V_FIRST:
             b_o = tl.dot(b_q, tl.trans(b_h), b_o)
         else:
             b_o = tl.dot(b_q, b_h, b_o)
-        if not QK_FIRST and not DENSE_ROWS:
+        if not QK_FIRST:
             b_A = tl.dot(b_q, b_k, b_A)
 
     if USE_G:
@@ -596,18 +596,14 @@ def chunk_bwd_kernel_dqkwg(
         b_dq = b_dq * b_g_exp[:, None] * scale + _gated_qk_dot(b_ds, b_k)
         if WIDE_GROUP:
             b_q = tl.load(p_q, mask=m_qk, other=0.0)
-        if not _ON_810E:
-            b_dg = tl.sum(b_q * b_dq, axis=1)
+        # Opposite finite products can overflow if subtracted before each sum cancels.
+        b_dg = tl.sum(b_q * b_dq, axis=1)
 
         if not WIDE_GROUP:
             b_dk = b_dk * tl.where(m_t, exp2(-b_g + b_g_last), 0)[:, None]
             b_dg_last += tl.sum(b_dk * b_k)
         b_dk += _gated_qk_dot(tl.trans(b_ds), b_q)
-        if _ON_810E:
-            # combine the fp32 terms before the cross-warp reduction
-            b_dg = tl.sum(b_q * b_dq - b_k * b_dk, axis=1)
-        else:
-            b_dg -= tl.sum(b_k * b_dk, axis=1)
+        b_dg -= tl.sum(b_k * b_dk, axis=1)
 
         p_dg = dg + o_t * HV
         # reverse cumsum runs in a separate kernel to avoid a Triton compiler issue.
