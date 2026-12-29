@@ -162,6 +162,44 @@ def test_confirm_record_that_times_fewer_kernels_is_not_used(tmp_path):
     assert "does not time every kernel" in notes[0]
 
 
+@pytest.mark.parametrize("change", [
+    "route", "last_sweep", "both_retries", "count", "missing_count", "missing_stage_time",
+])
+def test_confirmation_preserves_the_launches_behind_a_shared_label(tmp_path, change):
+    merged = "pre_process_fwd_kernel_merged"
+    stages = ("pre_process_fwd_stage1_h", "pre_process_fwd_stage2_m")
+
+    def row(arm, sweep, retry):
+        split = (change == "missing_stage_time" or (change == "route" and arm == "opt")
+                 or (change == "last_sweep" and not retry and arm == "opt" and sweep == 3)
+                 or (change == "both_retries" and retry))
+        names = stages if split else (merged,)
+        ms = 1.5 if arm == "opt" and not retry else 1.0
+        profile = {name: dict(ms=ms / len(names), count=1) for name in names}
+        return dict(H=PT[0], HV=PT[1], T=PT[2], cp=dict(fwd=10, profile=dict(fwd=profile)))
+
+    meta = dict(cp=True, profile_iters=50, shapes=[PT[:2]], seqlens=[PT[2]])
+    point = dict(H=PT[0], HV=PT[1], T=PT[2], pinned=[merged, *stages])
+    for arm in ("base", "opt"):
+        point[arm] = [row(arm, i, True) for i in range(4)]
+        for i in range(4):
+            grid = dict(meta=meta, results=[row(arm, i, False)])
+            (tmp_path / f"grid_{arm}_s{i}.json").write_text(json.dumps(grid))
+    last = point["opt"][-1]["cp"]["profile"]["fwd"]
+    if change == "count":
+        last[merged]["count"] = 2
+    if change == "missing_count":
+        del last[merged]["count"]
+    if change == "missing_stage_time":
+        del last[stages[0]]["ms"]
+    (tmp_path / "confirm.json").write_text(json.dumps(dict(points=[point])))
+
+    assert gate.run_gate(_args(tmp_path, "--gate-phase", "cp_fwd")) == 2
+    result = json.loads((tmp_path / "gate.json").read_text())
+    assert result["kernel_gain"]["regressions"][0]["kernel"] == "cp_pre_fwd"
+    assert "launch" in result["confirm"]["notes"][0]
+
+
 def test_no_gate_confirm_keeps_the_measured_verdict(tmp_path):
     _write_grids(tmp_path, 1.5)
     _write_confirm(tmp_path, 1.0, 1.0)
@@ -280,6 +318,16 @@ def test_kernel_that_is_the_same_code_only_in_name(tmp_path):
             kernels={BWD_K: _identity("opt")})
     entry, why = gate._confirm_entry(tmp_path, PT[0], PT[1], PT[2], 1, 0, {BWD_SHORT})
     assert entry is None and "not the same code in both arms" in why
+
+
+def test_changed_candidates_with_the_same_kernel_body_are_refused(tmp_path):
+    for arm, warps in (("base", 4), ("opt", 8)):
+        identity = _identity()
+        identity[0]["candidates"] = [dict(num_warps=warps)]
+        _worker(tmp_path, arm, 0, _row(1.0), applied=_applied(), tags=_tags(),
+                kernels={BWD_K: identity})
+    entry, why = gate._confirm_entry(tmp_path, *PT, 1, 0, {BWD_SHORT})
+    assert entry is None and "not the same code" in why
 
 
 def test_blocked_kernel_left_on_its_own_draw_is_refused(tmp_path):
