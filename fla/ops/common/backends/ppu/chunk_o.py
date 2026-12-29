@@ -459,6 +459,10 @@ def chunk_bwd_kernel_dqkwg(
     )
     WIDE_GROUP: tl.constexpr = _ON_810E and FULL_STATE
     EARLY_STATE: tl.constexpr = WIDE_GROUP and IS_VARLEN and not USE_G_GAMMA
+    EARLY_READS: tl.constexpr = (
+        _M890_AIU and FULL_STATE and QK_EPILOGUE and IS_VARLEN and not USE_G_GAMMA
+        and HV == 32 and H == 16 and h.dtype.element_ty == tl.bfloat16 and dh.dtype.element_ty == tl.bfloat16
+    )
     if IS_VARLEN:
         i_tg = i_t
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -530,15 +534,18 @@ def chunk_bwd_kernel_dqkwg(
             p_h = h + o_v[:, None] + o_k[None, :] * V
             p_dh = dh + o_v[:, None] + o_k[None, :] * V
         m_h = m_v[:, None] & m_k[None, :]
-        # [BT, BV]
-        b_v = tl.load(p_v, mask=m_hv, other=0.0, cache_modifier='.cg')
-        b_do = tl.load(p_do, mask=m_hv, other=0.0, cache_modifier='.cg')
+        if not EARLY_READS:
+            b_v = tl.load(p_v, mask=m_hv, other=0.0, cache_modifier='.cg')
+            b_do = tl.load(p_do, mask=m_hv, other=0.0, cache_modifier='.cg')
         # [BV, BK]
         if EARLY_STATE:
             b_h, b_dh = early_h, early_dh
         else:
             b_h = tl.load(p_h, mask=m_h, other=0.0, cache_modifier='.cg')
             b_dh = tl.load(p_dh, mask=m_h, other=0.0, cache_modifier='.cg')
+        if EARLY_READS:
+            b_v = tl.load(p_v, mask=m_hv, other=0.0, cache_modifier='.cg')
+            b_do = tl.load(p_do, mask=m_hv, other=0.0, cache_modifier='.cg')
         if USE_G:
             if HOIST:
                 b_hd += b_h * b_dh
@@ -558,6 +565,13 @@ def chunk_bwd_kernel_dqkwg(
     if USE_G and HOIST:
         b_dg_last += tl.sum(b_hd)
 
+    if EARLY_READS:
+        g += bos * HV + i_h
+        dg += bos * HV + i_h
+        p_g = g + o_t * HV
+        b_g = tl.load(p_g, mask=m_t, other=0.0)
+        b_g_last = tl.load(g + (min(i_t * BT + BT, T) - 1) * HV)
+
     if QK_EPILOGUE:
         # q/k are only consumed in the gated epilogue. Loading them here keeps
         # their tiles out of the V-loop shared-memory staging, so a wide BV tile
@@ -576,11 +590,12 @@ def chunk_bwd_kernel_dqkwg(
 
     m_A = (o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t)
     if USE_G:
-        g += bos * HV + i_h
-        dg += bos * HV + i_h
-        p_g = g + o_t * HV
-        b_g = tl.load(p_g, mask=m_t, other=0.0)
-        b_g_last = tl.load(g + (min(i_t * BT + BT, T) - 1) * HV)
+        if not EARLY_READS:
+            g += bos * HV + i_h
+            dg += bos * HV + i_h
+            p_g = g + o_t * HV
+            b_g = tl.load(p_g, mask=m_t, other=0.0)
+            b_g_last = tl.load(g + (min(i_t * BT + BT, T) - 1) * HV)
         # precompute exp2 values to eliminate redundant exp2() calls
         b_g_exp = exp2(b_g)
         b_dg_last *= exp2(b_g_last)
