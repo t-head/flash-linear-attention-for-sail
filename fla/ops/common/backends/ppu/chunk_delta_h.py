@@ -70,6 +70,10 @@ def _m890_state(k, w, u, g, gk, h, v_new, cu_seqlens, BT, state_v_first):
         return False
     B, T, H, K = k.shape
     HV, V = u.shape[2], u.shape[3]
+    # At 48 heads and 8K tokens the paired update favors wider V tiles,
+    # leaving fewer independent programs for the sequential chunk loop.
+    if H == 48 and T == 8192:
+        return False
     return (
         (B, K, V, BT) == (1, 128, 128, 64)
         and H == HV and T > 0 and T % BT == 0
