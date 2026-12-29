@@ -58,30 +58,6 @@ if IS_PPU_810E:
     ]
 
 
-def _m890_state(k, w, u, g, gk, h, v_new, cu_seqlens, BT, state_v_first):
-    """Whether the M890P state fast paths apply to this call.
-
-    They need the Kimi-K3 chunked shape: one batch, no varlen, a 128-wide head that tiles
-    into two 64-wide groups, and a fp32 per-channel gate with no scalar gate alongside it.
-    M890_STATE is an autotune key. Warmup and capture must select the same key because
-    the benchmark synchronizes the device.
-    """
-    if not IS_PPU_M890 or state_v_first or cu_seqlens is not None:
-        return False
-    B, T, H, K = k.shape
-    HV, V = u.shape[2], u.shape[3]
-    # At 48 heads and 8K tokens the paired update favors wider V tiles,
-    # leaving fewer independent programs for the sequential chunk loop.
-    if H == 48 and T == 8192:
-        return False
-    return (
-        (B, K, V, BT) == (1, 128, 128, 64)
-        and H == HV and T > 0 and T % BT == 0
-        and g is None and gk is not None and gk.dtype == torch.float32
-        and all(t is not None and t.dtype == torch.bfloat16 for t in (k, w, u, v_new, h))
-    )
-
-
 def _m890_aiu_qw(q, cu_seqlens, BT):
     """Whether the M890P may stage the dhu q/w blocks through the AIU.
 
@@ -150,7 +126,7 @@ def _m890_fwd_h_bench(fn, quantiles=None, **kwargs):
 })
 @fla_cache_autotune(
     configs=_FWD_H_CONFIGS,
-    key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'] + (['M890_STATE'] if IS_PPU_M890 else []),
+    key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
     do_bench=_m890_fwd_h_bench if IS_PPU_M890 else None,
     prune_configs_by={'early_config_prune': _prune_fwd_h_configs},
     **autotune_cache_kwargs,
@@ -185,7 +161,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     IS_VARLEN: tl.constexpr,
     BK: tl.constexpr = 64,
     PREFETCH_V: tl.constexpr = False,
-    M890_STATE: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     NV = tl.cdiv(V, BV)
@@ -281,10 +256,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 m_h0_4 = m_k4[:, None] & m_v[None, :]
             b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
 
-    # The M890P fast paths walk the two 64-wide K groups of the Kimi-K3 head together.
-    # A compile-time constant, so no other shape traces the K-wide tiles they build.
-    fast_state: tl.constexpr = M890_STATE and BK == 64 and K == 128
-
     # The chunk recurrence is sequential, so a cold g/v load inside the loop puts
     # its global latency on the critical path every iteration. On the narrow tiles
     # carry both loads one chunk ahead: the extra registers fit there, while wide
@@ -305,14 +276,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_g0 = g + (bos * HV + i_h).to(tl.int64) + o_t0 * HV
             b_g_reg = tl.load(p_g0, mask=m_t0, other=0.0).to(tl.float32)
 
-    # Carry the last gate row across iterations so its load overlaps the state update.
-    # The first row is loaded on i_t == 0 below.
-    if fast_state:
-        gate_cols = tl.arange(0, K)
-        gate_next = tl.zeros([K], dtype=tl.float32)
-        gate_lo = tl.zeros([64], dtype=tl.float32)
-        gate_hi = tl.zeros([64], dtype=tl.float32)
-
     # main recurrence
     for i_t in range(NT):
         i_t_int64 = i_t.to(tl.int64)
@@ -320,21 +283,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         t_aiu = (i_t * BT).to(tl.int32)
         o_t = i_t_int64 * BT + tl.arange(0, BT)
         m_t = o_t < T
-        if fast_state:
-            if i_t == 0:
-                gate_index0 = min(T.to(tl.int64), BT) - 1
-                gate_raw = tl.load(
-                    gk + (bos + gate_index0) * HV*K + i_h * K + gate_cols,
-                    mask=NT > 0, other=0.0,
-                ).to(tl.float32)
-            else:
-                gate_raw = gate_next
-            gate_index = min((i_t_int64 + 2) * BT, T) - 1
-            gate_next = tl.load(
-                gk + (bos + gate_index) * HV*K + i_h * K + gate_cols,
-                mask=i_t_int64 + 1 < NT, other=0.0,
-            ).to(tl.float32)
-            gate_lo, gate_hi = tl.split(tl.trans(tl.reshape(gate_raw, (2, 64))))
         if STATE_V_FIRST:
             p_h1 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k1[None, :]
             m_h1 = m_v[:, None] & m_k1[None, :]
@@ -448,7 +396,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             if K > 3*BK:
                 b_h4 *= b_g_last
 
-        if USE_GK and not fast_state:
+        if USE_GK:
             o_k1 = tl.arange(0, BK)
             b_gk_last1 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k1, mask=(o_k1 < K), other=0.).to(tl.float32)
             if STATE_V_FIRST:
@@ -478,38 +426,25 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                     b_h4 *= exp2(b_gk_last4)[:, None]
         # Delay the b_v cast into each dot: the aiu path feeds DT_K-typed blocks straight
         # in, and per-dot casts avoid a full-tile conversion of an already-loaded value.
-        if fast_state:
-            # Stack the two independent state rows so one matrix commit updates both.
-            state_k = tl.arange(0, K)
-            if USE_AIU:
-                pair_k = tl.aiu_load(k, (0, t_aiu), (K, BT), (H*K, T), DT_K, (0, 1))
-            else:
-                pair_k = tl.load(k + o_t[None, :] * (H*K) + state_k[:, None], mask=m_t[None, :], other=0.0)
-            decay = tl.join(b_h1 * exp2(gate_lo)[:, None], b_h2 * exp2(gate_hi)[:, None])
-            decay = tl.permute(decay, (2, 0, 1))
-            next_state = tl.dot(pair_k, b_v.to(DT_K), tl.reshape(decay, (K, BV)))
-            state_tile = tl.permute(tl.reshape(next_state, (2, BK, BV)), (1, 2, 0))
-            b_h1, b_h2 = tl.split(state_tile)
+        if USE_AIU and K % BK == 0:
+            b_k = tl.aiu_load(k, (0, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
         else:
+            p_k = k + o_k1[:, None] + o_t[None, :] * (H*K)
+            b_k = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        if STATE_V_FIRST:
+            b_h1 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
+        else:
+            b_h1 = tl.dot(b_k, b_v.to(DT_K), b_h1)
+        if K > BK:
             if USE_AIU and K % BK == 0:
-                b_k = tl.aiu_load(k, (0, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
+                b_k = tl.aiu_load(k, (BK, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
             else:
-                p_k = k + o_k1[:, None] + o_t[None, :] * (H*K)
-                b_k = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+                p_k = k + o_k2[:, None] + o_t[None, :] * (H*K)
+                b_k = tl.load(p_k, mask=m_k2[:, None] & m_t[None, :], other=0.0)
             if STATE_V_FIRST:
-                b_h1 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
+                b_h2 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
             else:
-                b_h1 = tl.dot(b_k, b_v.to(DT_K), b_h1)
-            if K > BK:
-                if USE_AIU and K % BK == 0:
-                    b_k = tl.aiu_load(k, (BK, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
-                else:
-                    p_k = k + o_k2[:, None] + o_t[None, :] * (H*K)
-                    b_k = tl.load(p_k, mask=m_k2[:, None] & m_t[None, :], other=0.0)
-                if STATE_V_FIRST:
-                    b_h2 += tl.trans(tl.dot(b_k, b_v.to(DT_K)))
-                else:
-                    b_h2 = tl.dot(b_k, b_v.to(DT_K), b_h2)
+                b_h2 = tl.dot(b_k, b_v.to(DT_K), b_h2)
         if K > 2*BK:
             if USE_AIU and K % BK == 0:
                 b_k = tl.aiu_load(k, (2*BK, t_aiu), (BK, BT), (H*K, T), DT_K, (0, 1))
@@ -1066,7 +1001,6 @@ def chunk_gated_delta_rule_fwd_h_ppu(
         STATE_V_FIRST=state_v_first,
         USE_AIU=_aiu_enabled_for(k, w),
         PREFETCH_V=IS_PPU_810E and H < HV,
-        M890_STATE=_m890_state(k, w, u, g, gk, h, v_new, cu_seqlens, BT, state_v_first),
     )
     return h, v_new, final_state
 
