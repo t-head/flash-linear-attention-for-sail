@@ -1,0 +1,3 @@
+# Dense training, including BF16 safe gates, output, final state and gradients.
+python -m pytest -v tests/ops/test_kda.py::test_chunk tests/ops/test_kda.py::test_chunk_use_beta_sigmoid_in_kernel --durations=10
+python -m pytest -v tests/ops/test_kda.py::test_gate tests/ops/test_kda.py::test_fused_recurrent --durations=10

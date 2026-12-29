@@ -7,13 +7,11 @@ on:
         required: false
         type: string
         default: '["ZW-M890P", "ZW-810E"]'
-      # Base branch of the pull request, stated by the caller. The suite is
-      # GDN-scoped, so it has to know what to diff against, and an input keeps
-      # that a visible contract in the caller's `with:` block instead of relying
-      # on the caller's event payload reaching a called workflow. No default on
-      # purpose: empty means "no PR" (workflow_dispatch) and runs everything,
-      # while a default of 'main' could scope a manual run against the wrong
-      # branch and skip cases quietly.
+      kda:
+        description: Run the direct KDA operator tests on M890P
+        type: boolean
+        default: false
+      # An empty base means a manual run of all applicable suites.
       base_ref:
         required: false
         type: string
@@ -69,14 +67,18 @@ jobs:
           persist-credentials: false
 
       # The suite is the expensive part (a board per matrix entry, hours each),
-      # so decide first whether this diff can change a GDN result. Not an
+      # so decide first whether this diff can change a test result. Not an
       # on.paths filter: a workflow that never triggers leaves its required
       # check pending forever, while a skipped step still reports a conclusion.
       - name: Decide scope
         id: scope
         shell: bash
+        env:
+          KDA: ${{ inputs.kda }}
+          RUN_KDA: ${{ matrix.runner == 'ZW-M890P' && (inputs.kda || !inputs.base_ref) }}
         run: |
           set -euo pipefail
+          echo "kda=$RUN_KDA" >> "$GITHUB_OUTPUT"
           if [ -z "${{ inputs.base_ref }}" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
             echo "::notice::no PR base ref, so this is a manual run; the whole suite runs"
@@ -99,9 +101,15 @@ jobs:
           # --no-renames so moving a file out of a gated directory still counts.
           changed=$(git diff --name-only --no-renames "$BASE_SHA" HEAD)
           hits=$(printf '%s\n' "$changed" | grep -E "$UT_PATHS" | grep -vE "$UT_EXCLUDE" || true)
-          if [ -n "$hits" ]; then
+          if [[ "$KDA" == true && -z "$(printf '%s\n' "$hits" | grep -v '^fla/ops/kda/' || true)" ]]; then
+            # Only the intracard cache test in the original suite calls KDA.
+            if [[ -n "$hits" || "$RUN_KDA" == true ]]; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+              echo "kda_only=true" >> "$GITHUB_OUTPUT"
+            fi
+          elif [ -n "$hits" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::GDN-related files: $(printf '%s\n' "$hits" | paste -sd' ')"
+            echo "::notice::Running the GDN suite"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "::notice::no GDN-related changes, GDN suite skipped"
@@ -160,12 +168,22 @@ jobs:
             # Archive live to NAS so partial results survive a scheduler kill.
             NAS_RESULT_DIR="/mnt/wl_nas/devops/fla-ci/${{ github.run_id }}/${{ github.run_attempt }}/${{ matrix.runner }}"
             mkdir -p "$NAS_RESULT_DIR"
+            cases=.github/workflows/scripts/casecmd.list
+            selected=$(mktemp)
+            if [[ "${{ steps.scope.outputs.kda_only }}" == true ]]; then
+              grep -F ' tests/cp/test_intracard.py ' "$cases" > "$selected"
+            else
+              cat "$cases" > "$selected"
+            fi
+            if [[ "${{ steps.scope.outputs.kda }}" == true ]]; then
+              python .github/workflows/scripts/kda_cases.py "${{ github.event.pull_request.base.sha }}" >> "$selected"
+            fi
             set +e
             # Test-loop budget is 6h; the worker/job caps above must stay larger
             # than deadline + per-case timeout + build margin so the runner, not
             # the scheduler, always produces the verdict.
             python .github/workflows/scripts/pr-fla-ut.py \
-              --caselist .github/workflows/scripts/casecmd.list \
+              --caselist "$selected" \
               --timeout 4200 --deadline 21600 \
               --output-xml "$NAS_RESULT_DIR/test-results.xml" \
               2>&1 | tee "$NAS_RESULT_DIR/test-output.log"

@@ -17,7 +17,7 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.ops.utils.op import exp2
 from fla.ops.utils.solve_tril import solve_tril
-from fla.utils import IS_PPU_M890, IS_TF32_SUPPORTED, autotune_cache_kwargs
+from fla.utils import IS_PPU_810E, IS_PPU_M890, IS_TF32_SUPPORTED, autotune_cache_kwargs
 
 if IS_TF32_SUPPORTED:
     SOLVE_TRIL_DOT_PRECISION = tl.constexpr('tf32')
@@ -33,8 +33,10 @@ SOLVE_TRIL_DIAG_PRECISION = tl.constexpr('tf32x3' if IS_TF32_SUPPORTED else 'iee
 # fresh process pays for every config of every new (H, HV, K, BC) key before the
 # first call returns, and BK=128 is far more expensive to compile than it is to
 # run: on ZW-810E it turned the chunk_solve UT from 13 s into 211 s. BK=128 and
-# 4 stages never won a measured shape, so the 890P grid keeps the winner
-# (BK=64 / 1 warp / 2 stages) and drops them; other boards keep the upstream one.
+# 4 stages never won a measured 890P shape, so the 890P grid keeps the winner
+# (BK=64 / 1 warp / 2 stages) and drops them; other boards keep the upstream
+# grid, and the 810E adds single-stage variants of its winner.
+_KKT_SOLVE_PRUNE = None
 if IS_PPU_M890:
     _KKT_SOLVE_CONFIGS = [
         triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
@@ -42,12 +44,45 @@ if IS_PPU_M890:
         for num_warps in [1, 2]
         for num_stages in [2, 3]
     ]
+elif IS_PPU_810E:
+    # The k loop runs only K/BK iterations, so there is little load latency to
+    # hide, while extra pipeline stages double-buffer the k tiles in shared
+    # memory and add TSM load conflicts on an already busy memory pipe. Keep
+    # the upstream grid and add single-stage variants of its winner. BK=128
+    # loads each full K row in one transaction instead of two half-row loads.
+    _KKT_SOLVE_CONFIGS = [
+        triton.Config({'BK': BK}, num_warps=num_warps)
+        for BK in [32, 64]
+        for num_warps in [1, 2, 4]
+    ] + [
+        triton.Config({'BK': 64}, num_warps=1, num_stages=1),
+        triton.Config({'BK': 128}, num_warps=1, num_stages=1),
+    ]
+
+    def _prune_kkt_solve_configs(configs, named_args, **kwargs):
+        # The full-width BK=128 tile needs enough value heads per chunk to pay
+        # off; at small HV autotune can pick it on a reading that does not hold
+        # in steady state, so keep it out of the sweep there.
+        hv = named_args.get('HV', kwargs.get('HV', 0))
+        if hv < 8:
+            return [c for c in configs if c.kwargs.get('BK') != 128]
+        return configs
+
+    _KKT_SOLVE_PRUNE = {'early_config_prune': _prune_kkt_solve_configs}
 else:
     _KKT_SOLVE_CONFIGS = [
         triton.Config({'BK': BK}, num_warps=num_warps)
         for BK in [32, 64]
         for num_warps in [1, 2, 4]
     ]
+
+# M890P: heads on the fastest grid axis run the GQA-group heads sharing a k tile
+# back-to-back. The launcher reads this same constant so the grid cannot drift.
+_SWAP_GRID = tl.constexpr(IS_PPU_M890)
+# Grid axes 1 and 2 are limited to 65535 blocks; axis 0 is not. Swapping puts NT on
+# axis 1, so the swap is only legal while NT fits there. Packed varlen inputs can
+# exceed it (one chunk per document), and those must keep NT on axis 0.
+_GRID_AXIS1_MAX = 65535
 
 
 @triton.jit
@@ -109,6 +144,7 @@ def _tril_inverse_neumann(b_A, m_I, BC: tl.constexpr, PRECISION: tl.constexpr):
 @fla_cache_autotune(
     configs=_KKT_SOLVE_CONFIGS,
     key=['H', 'HV', 'K', 'BC'],
+    prune_configs_by=_KKT_SOLVE_PRUNE,
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -128,6 +164,7 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     BK: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    SWAP_GRID: tl.constexpr = False,
 ):
     """
     Fused kernel: compute beta * K @ K^T (lower triangular) + solve_tril (I+A)^{-1} in one pass.
@@ -142,7 +179,10 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     4. Block merge to get full (I+A)^{-1}
     5. Write result to A (output)
     """
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    if SWAP_GRID:
+        i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    else:
+        i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
 
     if IS_VARLEN:
@@ -447,7 +487,12 @@ def chunk_gated_delta_rule_fwd_intra_ppu(
         BC = 16
         NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
         A = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype)
-        chunk_gated_delta_rule_fwd_kkt_solve_kernel[(NT, B * HV)](
+        # Head-major order runs the heads sharing a k tile back to back. It pays at
+        # small chunk counts, and at any chunk count when there is no GQA grouping
+        # or HV is small; past that the order costs more than the reuse it buys.
+        swap = _SWAP_GRID.value and NT <= _GRID_AXIS1_MAX and (H == HV or HV <= 16 or NT <= 128)
+        grid = (B * HV, NT) if swap else (NT, B * HV)
+        chunk_gated_delta_rule_fwd_kkt_solve_kernel[grid](
             k=k,
             g=g,
             beta=beta,
@@ -460,6 +505,7 @@ def chunk_gated_delta_rule_fwd_intra_ppu(
             K=K,
             BT=BT,
             BC=BC,
+            SWAP_GRID=swap,
         )
     else:
         # Step 1: mathematically equivalent unfused kkt + solve_tril

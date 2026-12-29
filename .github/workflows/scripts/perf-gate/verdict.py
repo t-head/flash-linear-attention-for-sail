@@ -5,7 +5,7 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-"""Judge a stored GDN gate result under one policy.
+"""Judge a stored performance gate result under one policy.
 
 Two steps must reach the same verdict: a fresh campaign, and the replay of the
 stored result for a head whose campaign is not rerun (a description edit, an
@@ -18,7 +18,7 @@ at kernel level, each kernel's own allowance), so the stored file is the
 single source of truth and this script only has to enforce it.
 
 Usage:
-  verdict.py <gate.json> <block:true|false>
+  verdict.py <gate.json> <block:true|false> [--expect OPERATOR BASE HEAD]
 
 Exit: 0 pass, 2 fail, 3 infra. ``infra`` means the campaign left no usable
 answer: nothing was measured, or a point is unreadable for a reason other than
@@ -26,6 +26,7 @@ board noise. A breach inside the point's own sweep scatter is reported as
 non-blocking noise, not infra: the paired margin cancels common jitter, so a
 real slowdown reads consistently across sweeps and is named a regression.
 """
+import argparse
 import json
 import statistics
 import sys
@@ -37,8 +38,13 @@ def error(message, code=2):
 
 
 def main():
-    path = sys.argv[1]
-    blocking = sys.argv[2].strip()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("path")
+    parser.add_argument("blocking")
+    parser.add_argument("--expect", nargs=3, metavar=("OPERATOR", "BASE", "HEAD"))
+    args = parser.parse_args()
+    path = args.path
+    blocking = args.blocking.strip()
     try:
         with open(path) as fh:
             d = json.load(fh)
@@ -50,6 +56,17 @@ def main():
         # already understands, instead of a traceback where a verdict belongs.
         error(f"{path} cannot be read ({type(e).__name__}: {e}); no verdict was "
               f"published to judge -- re-run to measure again", 3)
+    if args.expect:
+        operator, base, head = args.expect
+        if not isinstance(d, dict):
+            error(f"{path} does not contain a gate report", 3)
+        if d.get("operator") != operator:
+            error(f"expected a {operator} report, got {d.get('operator')!r}", 3)
+        for arm, expected in (("base", base), ("opt", head)):
+            record = d.get(arm)
+            actual = record.get("commit") if isinstance(record, dict) else None
+            if actual != expected:
+                error(f"{arm} report commit {actual!r} does not match {expected}", 3)
     verdict = d.get("verdict")
     pooled = d.get("pooled") or {}
     cells = d.get("cells") or []

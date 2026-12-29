@@ -15,7 +15,7 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.cumsum import chunk_local_cumsum_vector
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.ops.utils.op import unflatten_program_id
-from fla.utils import autotune_cache_kwargs, input_guard
+from fla.utils import IS_PPU_M890, autotune_cache_kwargs, input_guard
 
 
 @triton.heuristics({
@@ -73,6 +73,67 @@ def chunk_local_cumsum_scalar_kernel(
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t)
 
 
+@triton.heuristics({
+    'HAS_SCALE': lambda args: args['scale'] is not None,
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'HP': lambda args: triton.next_power_of_2(args['H']),
+})
+@fla_cache_autotune(
+    configs=[
+        triton.Config({}, num_warps=num_warps)
+        for num_warps in [1, 2, 4, 8]
+    ],
+    key=['B', 'H', 'BT', 'IS_VARLEN', 'REVERSE'],
+    **autotune_cache_kwargs,
+)
+@triton.jit(do_not_specialize=['T'])
+def chunk_local_cumsum_scalar_kernel_heads(
+    s,
+    o,
+    scale,
+    cu_seqlens,
+    chunk_indices,
+    T,
+    B: tl.constexpr,
+    H: tl.constexpr,
+    HP: tl.constexpr,
+    BT: tl.constexpr,
+    REVERSE: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    USE_GRAPH: tl.constexpr = False,
+):
+    # One program per chunk covers all heads, so the [BT, H] tile is a contiguous
+    # memory block instead of H separate stride-H gathers.
+    i_b, i_t = unflatten_program_id(B)
+    if IS_VARLEN:
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
+        if USE_GRAPH and i_n < 0:
+            return
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T = eos - bos
+    else:
+        bos, eos = i_b * T, i_b * T + T
+
+    o_t = i_t * BT + tl.arange(0, BT)
+    o_h = tl.arange(0, HP)
+    m_t = o_t < T
+    m_h = o_h < H
+    m_th = m_t[:, None] & m_h[None, :]
+    p_s = s + bos*H + o_t[:, None] * H + o_h[None, :]
+    p_o = o + bos*H + o_t[:, None] * H + o_h[None, :]
+    # [BT, HP]
+    b_s = tl.load(p_s, mask=m_th, other=0.0).to(tl.float32)
+    if REVERSE:
+        b_o = tl.cumsum(b_s, axis=0, reverse=True)
+    else:
+        b_o = tl.cumsum(b_s, axis=0)
+    if HAS_SCALE:
+        b_o *= scale
+    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_th)
+
+
 def chunk_local_cumsum_scalar_ppu(
     g: torch.Tensor,
     chunk_size: int,
@@ -99,8 +160,15 @@ def chunk_local_cumsum_scalar_ppu(
         o = torch.zeros_like(g, dtype=output_dtype or g.dtype)
     else:
         o = torch.empty_like(g, dtype=output_dtype or g.dtype)
-    grid = (NT * B * H,)
-    chunk_local_cumsum_scalar_kernel[grid](
+    # M890P: the heads-tile kernel coalesces the stride-H gather; 810E keeps the
+    # per-head kernel it was tuned on.
+    if IS_PPU_M890 and H <= 32:
+        kernel = chunk_local_cumsum_scalar_kernel_heads
+        grid = (NT * B,)
+    else:
+        kernel = chunk_local_cumsum_scalar_kernel
+        grid = (NT * B * H,)
+    kernel[grid](
         s=g,
         o=o,
         scale=scale,
