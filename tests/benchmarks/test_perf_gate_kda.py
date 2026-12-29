@@ -8,6 +8,7 @@
 """Host-only regression tests for the KDA training gate."""
 
 import json
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +19,7 @@ from benchmarks import benchmark_gdn_all as gate
 
 SCOPE = Path(__file__).parents[2] / ".github/workflows/scripts/kda-scope.sh"
 VERDICT = SCOPE.parent / "perf-gate/verdict.py"
+POLICY = runpy.run_path(str(SCOPE.with_name("kda_policy.py")))
 
 
 @pytest.mark.parametrize(("before", "after", "expected"), [
@@ -51,7 +53,66 @@ def test_kda_scope(tmp_path, before, after, expected):
     head = snapshot(after, "-p", base)
     target = snapshot([*before, "fla/ops/kda/target_only.py"], "-p", base)
     result = subprocess.check_output(["bash", SCOPE, target, head], cwd=tmp_path, text=True)
-    assert result.splitlines() == {"perf": [f"base={base}", "ut=true"], "ut": ["ut=true"], "skip": []}[expected]
+    assert result.splitlines() == {
+        "perf": ["perf=true", f"base={base}", "ut=true"],
+        "ut": ["perf=false", "ut=true"],
+        "skip": ["perf=false"],
+    }[expected]
+
+
+@pytest.mark.parametrize(("title", "labels", "subjects", "expected"), [
+    ("[Fix] KDA", [], [], ("advisory", "fast")),
+    ("[Perf] KDA", [], [], ("perf", "full")),
+    ("[REFACTOR] KDA", [], [], ("refactor", "full")),
+    ("[Fix] KDA", [], ["follow-up", "perf(kda): tune"], ("perf", "full")),
+    ("[Fix] KDA", [], ["refactor(kda)!: move"], ("refactor", "full")),
+    ("[Perf:GDN]", ["perf:810e"], ["refactor(gdn): move"], ("advisory", "fast")),
+    ("[Perf:M890P]", [], [], ("perf", "full")),
+    ("[Fix] KDA", ["refactor", "Perf:KDA"], [], ("perf", "full")),
+    ("[Fix] KDA", ["refactor:KDA"], [], ("refactor", "full")),
+    ("[Fix] KDA", ["PERF-FULL"], [], ("advisory", "full")),
+    ("[Fix] KDA", [], ["[perf-full] sample"], ("advisory", "full")),
+    ("[Fix] KDA", ["not perf", "refactor"], [], ("refactor", "full")),
+])
+def test_kda_policy(title, labels, subjects, expected):
+    assert POLICY["policy"](title, labels, subjects) == expected
+
+
+@pytest.mark.parametrize(("change", "reuse"), [
+    ({}, True),
+    ({"POLICY": "perf", "TIER": "full"}, False),
+    ({"TIER": "full"}, False),
+    ({"TARGET": "new"}, False),
+    ({"PR_HEAD": "new"}, False),
+    ({"PR_NUMBER": "2"}, False),
+])
+def test_kda_replay(tmp_path, monkeypatch, change, reuse):
+    cells = [dict(H=48, T=8192, phase=p, base_ms=1, opt_ms=2, speedup=0.5) for p in ("fwd", "bwd", "total")]
+    units = [dict(c, kernel="test", points=1) for c in cells[:2]]
+    data = dict(operator="kda", verdict="fail", base=dict(commit="base"), opt=dict(commit="head"),
+                cells=cells, sweeps=dict(files_base=4, files_opt=4, used=3), kernel_gain=dict(level="kernel", units=units))
+    report = "# KDA performance gate on ZW-M890P: FAIL"
+    (tmp_path / "gate.json").write_text(json.dumps(data))
+    (tmp_path / "gate.md").write_text(report)
+    output = tmp_path / "outputs"
+    for key, value in dict(REPORT_DIR=tmp_path, MERGE_BASE="base", PR_HEAD="head", POLICY="advisory", TIER="fast",
+                           TARGET="target", PR_NUMBER="1", GITHUB_OUTPUT=output).items():
+        monkeypatch.setenv(key, str(value))
+    POLICY["measurement"]("validate")
+    for key, value in change.items():
+        monkeypatch.setenv(key, value)
+    POLICY["measurement"]("replay")
+    assert output.exists() == reuse
+    if reuse:
+        assert output.read_text() == "hit=true\n"
+    with pytest.raises(ValueError, match="grid"):
+        POLICY["check_report"](data, report, "base", "head", "full")
+    for invalid in (dict(verdict="infra"), dict(opt=dict(commit="stale")), dict(operator="gdn"),
+                    dict(cells=[dict(c, HV=96) for c in cells]), dict(cells=[dict(c, base_ms=0) for c in cells]),
+                    dict(sweeps=dict(files_base=4, files_opt=2, used=2)), dict(kernel_gain=dict(level="phase", units=units)),
+                    dict(kernel_gain=dict(level="kernel", units=[]))):
+        with pytest.raises(ValueError):
+            POLICY["check_report"](data | invalid, report, "base", "head", "fast")
 
 
 def test_kda_case_selection(tmp_path):
@@ -100,6 +161,8 @@ def test_kda_training_inputs(monkeypatch):
 def test_kda_worker_uses_the_same_operator_for_confirm(monkeypatch):
     args = gate.build_parser().parse_args(["--operator", "kda", "--no-cp", "--shapes", "96,48", "--seq-lens", "8192"])
     assert gate.resolve_shapes(args) == [(48, 48), (96, 96)]
+    args.shapes = "48"
+    assert gate.resolve_shapes(args) == [(48, 48)]
     commands = []
     monkeypatch.setattr(gate, "_run_logged", lambda cmd, *a, **kw: commands.append(cmd))
     for pins in (None, "pins.json"):
@@ -179,6 +242,9 @@ def test_kda_kernel_regression_with_unchanged_total(tmp_path, scenario, expected
     assert result["operator"] == "kda"
     assert result["sweeps"]["used"] == 3
     assert len(result["cells"]) == 6
+    if scenario == "slow":
+        assert subprocess.run([sys.executable, VERDICT, tmp_path / "gate.json", "false"]).returncode == 0
+        assert subprocess.run([sys.executable, VERDICT, tmp_path / "gate.json", "true"]).returncode == 2
     assert len(result["kernel_gain"]["units"]) == 3
     assert [r["H"] for r in result["kernel_gain"]["regressions"]] == ([48] if expected == 2 else [])
     if expected == 3:
