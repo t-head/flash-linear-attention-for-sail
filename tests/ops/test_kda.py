@@ -689,6 +689,10 @@ def test_chunk_invalid_args():
              True, True, True, False, False, False, False, 64, torch.bfloat16),
             (1, 130, 2, 2, 256, 256, 0.1, 1.0, 0.5, True, True, False, False,
              True, False, False, False, False, False, True, 32, torch.bfloat16),
+            (1, 128, 48, 48, 128, 128, 128 ** -0.5, 1.0, 0.0, True, True, True, True,
+             True, False, True, False, True, True, False, 64, torch.bfloat16),
+            (1, 128, 96, 96, 128, 128, 128 ** -0.5, 1.0, 0.0, True, True, True, True,
+             True, False, True, False, True, True, False, 64, torch.bfloat16),
         ]
     ],
 )
@@ -835,7 +839,7 @@ def test_chunk(
         assert_close('dh0', ref_dh0, tri_dh0, 0.008)
     if A_log is not None:
         assert torch.isfinite(tri_dA).all()
-        assert_close('dA', ref_dA, tri_dA, 0.003, warning=True)
+        assert_close('dA', ref_dA, tri_dA, 0.003, warning=H not in (48, 96))
     if dt_bias is not None:
         assert torch.isfinite(tri_dbias).all()
         assert_close('dbias', ref_dbias, tri_dbias, 0.008)

@@ -1,0 +1,18 @@
+# GDN on PPU. Separate long-running groups to bound each pytest process.
+# This NVIDIA compiler test requests a synthetic SM75 target unsupported by the PPU SDK.
+# Keep the upstream test unchanged and report the exact deselection in the PPU logs.
+python -m pytest -v tests/ops/test_gdn.py -k "not test_chunk" --deselect=tests/ops/test_gdn.py::test_bwd_wy_dqkg_sm75_smem_budget --durations=30
+python -m pytest -v tests/ops/test_gdn.py -k "test_chunk and not varlen and not (bwd or state_v_first)" --durations=30
+python -m pytest -v tests/ops/test_gdn.py -k "test_chunk and not varlen and (bwd or state_v_first)" --durations=30
+python -m pytest -v tests/ops/test_gdn.py -k "test_chunk and varlen" --durations=30
+python -m pytest -v tests/ops/test_gdn_kernels.py -k "not bwd" --durations=30
+python -m pytest -v tests/ops/test_gdn_kernels.py -k bwd --durations=30
+# The CI bootstrap precedes the PPU backend. Require its regressions once either component lands.
+set -- tests/ops/test_backends.py tests/ops/common/test_gate.py tests/ops/test_softplus_stability.py; if [ -f tests/ops/test_gdn_ppu.py ] || [ -e fla/ops/gated_delta_rule/backends/ppu.py ] || [ -d fla/ops/common/backends/ppu ]; then set -- "$@" tests/ops/test_gdn_ppu.py; fi; python -m pytest -v "$@" --durations=30
+python -m pytest -v tests/ops/test_cache.py --durations=30
+python -m pytest -v tests/cp/test_gdn.py tests/cp/test_context.py --durations=30
+python -m pytest -v tests/cp/test_conv.py --durations=30
+python -m pytest -v tests/modules/test_conv.py --durations=30
+python -m pytest -v tests/layers/test_gated_deltanet.py tests/models/test_modeling_gated_deltanet.py --durations=30
+python -m pytest -v tests/cp/test_intracard.py --durations=30
+python -m pytest -v tests/ops/test_gdn_shapes.py --durations=30
