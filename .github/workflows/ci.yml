@@ -71,7 +71,7 @@ jobs:
           python -m pytest -q --noconftest tests/test_pr_fla_ut.py tests/benchmarks/test_perf_gate_*.py
 
   ai-code-review:
-    name: AI Code Review (Copilot Gate)
+    name: AI Code Review
     needs: precheck
     if: ${{ github.event.changes.base != null || !contains(fromJSON('["edited","labeled","unlabeled"]'), github.event.action) }}
     uses: t-head/.github/.github/workflows/ai-code-review.yml@main

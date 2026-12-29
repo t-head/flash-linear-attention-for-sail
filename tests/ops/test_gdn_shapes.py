@@ -4,10 +4,10 @@
 # LICENSE file in the root directory of this source tree.
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
-"""Exercise Qwen GDN shapes, including BF16, packed segment boundaries and wide heads.
+"""Exercise GDN training shapes, including BF16, packed segment boundaries and wide heads.
 
 The chunk oracle is checked against the recurrent reference in FP32.
-Set FLA_TEST_GDN_QWEN_SCOPE=ci to select the CI matrix independently of
+Set FLA_TEST_GDN_SHAPE_SCOPE=ci to select the CI matrix independently of
 FLA_CI_ENV, and FLA_TEST_LONG_SEQ=1 to include the long-sequence tier.
 """
 
@@ -37,39 +37,28 @@ from fla.utils import IS_INTEL_ALCHEMIST, assert_close, device  # noqa: E402
 # Cover the head counts, head dimensions, state flags, layouts and dtypes
 # that affect compilation. Keep the partial-chunk and gate boundary cases.
 # PPU CI selects this subset explicitly so numerical assertions stay strict.
-_SCOPE = (os.getenv('FLA_TEST_GDN_QWEN_SCOPE') or '').strip().lower() or (
+_SCOPE = (os.getenv('FLA_TEST_GDN_SHAPE_SCOPE') or '').strip().lower() or (
     'ci' if os.getenv('FLA_CI_ENV') == '1' else 'full')
 if _SCOPE not in ('ci', 'full'):
-    raise ValueError(f'FLA_TEST_GDN_QWEN_SCOPE must be "ci" or "full", got {_SCOPE!r}')
+    raise ValueError(f'FLA_TEST_GDN_SHAPE_SCOPE must be "ci" or "full", got {_SCOPE!r}')
 
 # ---------------------------------------------------------------------------------------------
-# Qwen GDN config matrix
+# GDN head counts
 # ---------------------------------------------------------------------------------------------
-# Only linear_num_value_heads varies across the family; head dims are 128 (K) / 128 (V).
-# This matrix covers equal heads. The upstream GDN suite also tests grouped heads.
-QWEN_GDN_NUM_V_HEADS = {
-    'Qwen3.5-35B-A3B': 32,
-    'Qwen3.5-122B-A10B': 64,
-    'Qwen3.6-35B-A3B': 32,
-    'Qwen3.6-27B': 48,
-    # The next family generation doubles it again. HV=128 matters for two reasons:
-    # it is the top autotune pruning bucket, and at TP=1 it makes grid = B*H = 128 blocks,
-    # which is the regime where "larger grid is slower" was measured on the serial kernels
-    # (BV=128/32blk 1.90 ms < BV=64/64blk 2.29 < BV=32/128blk 2.78).
-    'Qwen-Next-1': 128,
-    'Qwen-Next-2': 128,
-}
+# At TP=1, 128 heads exercise the top autotune bucket and a 128-block grid.
+# Grouped heads are covered separately in the upstream GDN suite.
+VALUE_HEADS = (32, 48, 64, 128)
 TP_SIZES = (1, 2, 4, 8)
 HEAD_DIM = 128
 
 
 def _local_head_matrix() -> dict[int, list[str]]:
-    """H seen by the kernel on one rank -> which (model, TP) combos produce it."""
+    """H seen by the kernel on one rank -> which (global heads, TP) pairs produce it."""
     matrix: dict[int, list[str]] = {}
-    for name, hv in QWEN_GDN_NUM_V_HEADS.items():
+    for hv in VALUE_HEADS:
         for tp in TP_SIZES:
-            assert hv % tp == 0, f'{name}: HV={hv} not divisible by TP={tp}'
-            matrix.setdefault(hv // tp, []).append(f'{name}/TP{tp}')
+            assert hv % tp == 0, f'HV={hv} not divisible by TP={tp}'
+            matrix.setdefault(hv // tp, []).append(f'HV{hv}/TP{tp}')
     return dict(sorted(matrix.items()))
 
 
@@ -189,10 +178,10 @@ def test_ref_consistency(T: int):
 
 
 # ---------------------------------------------------------------------------------------------
-# Tier 1: Qwen x TP head matrix (the main gap)
+# Tier 1: Head counts under tensor parallelism
 # ---------------------------------------------------------------------------------------------
 def _matrix_cases() -> list:
-    """``(H, T, dtype)`` cases: the full Qwen x TP cross product, or CI's one-per-path subset."""
+    """``(H, T, dtype)`` cases: all head counts and TP sizes, or CI's one-per-path subset."""
     if _SCOPE == 'full':
         return [
             pytest.param(H, T, dtype, id=f'H{H}-{"|".join(LOCAL_HEADS[H])}-T{T}-{tag}')
@@ -201,9 +190,7 @@ def _matrix_cases() -> list:
             for dtype, tag in _DTYPE_IDS
         ]
     return [
-        # One bf16 guard per per-rank HV = HV_global/TP reachable at a realistic TP (see #6);
-        # LOCAL_HEADS[H] lists the (model, TP) each H derives from. 6 is an off-bucket path
-        # probe (sub-bucket code path, unreachable at a realistic TP); 128 is the top bucket.
+        # Cover the non-power-of-two path at 48 heads / TP=8 and the top bucket at 128 heads.
         pytest.param(4, 1000, torch.bfloat16, id='H4-T1000-bf16'),
         pytest.param(6, 1000, torch.bfloat16, id='H6-T1000-bf16-off-bucket'),
         pytest.param(8, 1000, torch.bfloat16, id='H8-T1000-bf16'),
@@ -221,8 +208,8 @@ def _matrix_cases() -> list:
 
 
 @pytest.mark.parametrize(('H', 'T', 'dtype'), _matrix_cases())
-def test_chunk_qwen_tp_matrix(H: int, T: int, dtype: torch.dtype):
-    """H = linear_num_value_heads / TP for every Qwen GDN config x TP in {1,2,4,8}.
+def test_chunk_tp_matrix(H: int, T: int, dtype: torch.dtype):
+    """Test each per-rank head count at TP sizes 1, 2, 4 and 8.
 
     Rationale for varying H at all: grid is B*H, and autotune picks BK/BV/num_warps/num_stages
     per grid size, so H selects the code path. Upstream never goes past H=8. The CI subset keeps
@@ -255,16 +242,16 @@ def test_chunk_qwen_tp_matrix(H: int, T: int, dtype: torch.dtype):
 
 # The recurrent oracle is an O(T) python-side loop -- the most expensive reference in this
 # file. One head is enough to prove the chunk kernel against it, and H=6's odd-head path is
-# still covered by ``test_chunk_qwen_tp_matrix``.
+# still covered by ``test_chunk_tp_matrix``.
 _RECURRENT_HEADS = [6, 32] if _SCOPE == 'full' else [32]
 
 
 @pytest.mark.parametrize('H', _RECURRENT_HEADS)
-def test_chunk_qwen_vs_recurrent(H: int):
+def test_chunk_tp_vs_recurrent(H: int):
     """Strictest per-token check against the O(T) fp32 recurrence, on a partial-chunk length.
 
-    H=6 is Qwen3.6-27B at TP=8 (non-power-of-two, outside every autotune pruning bucket);
-    H=32 is Qwen3.5-35B-A3B at TP=1.
+    H=6 covers 48 heads at TP=8, outside the power-of-two tuning buckets.
+    H=32 covers the unsharded 32-head case.
     """
     B, T, D, dtype, scale = 1, 1000, HEAD_DIM, torch.bfloat16, HEAD_DIM ** -0.5
     q, k, v, beta, g, h0 = _make_inputs(B, T, H, D, dtype)
@@ -445,7 +432,7 @@ def _varlen_cases() -> list:
     os.getenv('SKIP_TEST_CHUNK_VARLEN') == '1',
     reason='Skipping varlen tests because SKIP_TEST_CHUNK_VARLEN is set',
 )
-def test_chunk_varlen_qwen(cu_seqlens: list[int], H: int, use_qk_l2norm_in_kernel: bool):
+def test_chunk_varlen_wide_heads(cu_seqlens: list[int], H: int, use_qk_l2norm_in_kernel: bool):
     """varlen at production shape (D=128, bf16).
 
     This is the highest-risk configuration for the aiu_load migration: ``tl.aiu_load`` has no

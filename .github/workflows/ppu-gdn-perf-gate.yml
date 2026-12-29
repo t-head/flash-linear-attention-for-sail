@@ -511,8 +511,7 @@ jobs:
             echo "::notice::full tier ($why): HVxHg=$shapes at T=$seqlens, pod budget 180 min"
           else
             echo "tier=fast" >> "$GITHUB_OUTPUT"
-            # One GQA point (H=8/HV=16) -- Qwen3.5-35B-A3B at TP2 -- so the fast
-            # report touches the head-group fold; see #31.
+            # The fast grid exercises the head-group fold with H=8 and HV=16 (#31).
             shapes=16x8
             seqlens=16384
             echo "shapes=$shapes" >> "$GITHUB_OUTPUT"

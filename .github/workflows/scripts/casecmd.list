@@ -15,4 +15,4 @@ python -m pytest -v tests/cp/test_conv.py --durations=30
 python -m pytest -v tests/modules/test_conv.py --durations=30
 python -m pytest -v tests/layers/test_gated_deltanet.py tests/models/test_modeling_gated_deltanet.py --durations=30
 python -m pytest -v tests/cp/test_intracard.py --durations=30
-python -m pytest -v tests/ops/test_gdn_qwen.py --durations=30
+python -m pytest -v tests/ops/test_gdn_shapes.py --durations=30

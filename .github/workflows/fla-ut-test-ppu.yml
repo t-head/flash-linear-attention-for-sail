@@ -24,7 +24,7 @@ permissions:
 env:
   SAIL_IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
   # Include the shared kernels, model dependencies, test fixtures and CI runner.
-  UT_PATHS: '^(fla/(__init__\.py|backends\.py|ops/(__init__\.py|(gated_delta_rule|common|utils|cp|kda|gla)/)|models/(gated_deltanet/|(__init__|cache_utils|modeling_utils|configuration_utils|generation_utils)\.py)|layers/(__init__\.py|gated_deltanet\.py|utils\.py)|modules/(__init__\.py|causal_conv1d/|token_shift|norm/(__init__\.py|layernorm\.py|layernorm_gated\.py|l2norm\.py|fused_norm_gate\.py))|utils/)|tests/(ops/common/test_gate\.py|models/(test_modeling_gated_deltanet|utils)\.py|conftest\.py|ops/test_(gdn|gdn_kernels|gdn_qwen|gdn_ppu|cache|backends|softplus_stability)\.py|cp/(conftest\.py|utils\.py|test_(gdn|conv|intracard|context)\.py)|modules/test_conv\.py|layers/test_gated_deltanet\.py)|scripts/build_packages\.py|setup\.py|pyproject\.toml|\.github/workflows/(ci|fla-ut-test-ppu)\.yml|\.github/workflows/scripts/(casecmd\.list|check_ppu\.py|pr-fla-ut\.py))'
+  UT_PATHS: '^(fla/(__init__\.py|backends\.py|ops/(__init__\.py|(gated_delta_rule|common|utils|cp|kda|gla)/)|models/(gated_deltanet/|(__init__|cache_utils|modeling_utils|configuration_utils|generation_utils)\.py)|layers/(__init__\.py|gated_deltanet\.py|utils\.py)|modules/(__init__\.py|causal_conv1d/|token_shift|norm/(__init__\.py|layernorm\.py|layernorm_gated\.py|l2norm\.py|fused_norm_gate\.py))|utils/)|tests/(ops/common/test_gate\.py|models/(test_modeling_gated_deltanet|utils)\.py|conftest\.py|ops/test_(gdn|gdn_kernels|gdn_shapes|gdn_ppu|cache|backends|softplus_stability)\.py|cp/(conftest\.py|utils\.py|test_(gdn|conv|intracard|context)\.py)|modules/test_conv\.py|layers/test_gated_deltanet\.py)|scripts/build_packages\.py|setup\.py|pyproject\.toml|\.github/workflows/(ci|fla-ut-test-ppu)\.yml|\.github/workflows/scripts/(casecmd\.list|check_ppu\.py|pr-fla-ut\.py))'
   # The triton_ascend backends are Huawei NPU kernels: they never run on PPU, so
   # a change confined to them cannot move the results this suite reports.
   UT_EXCLUDE: '(^|/)triton_ascend(/|\.py)|^fla/utils/ascend_ub_manager\.py'
@@ -128,7 +128,7 @@ jobs:
             export OMP_NUM_THREADS=1
             export MKL_NUM_THREADS=1
             export FLA_CI_ENV=0
-            export FLA_TEST_GDN_QWEN_SCOPE=ci
+            export FLA_TEST_GDN_SHAPE_SCOPE=ci
             echo "::notice::PPU excludes only the synthetic SM75 compile target in test_gdn.py"
 
             pip install setuptools wheel junit-xml rich
