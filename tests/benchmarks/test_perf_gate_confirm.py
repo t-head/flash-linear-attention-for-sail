@@ -78,6 +78,50 @@ def test_blocked_point_that_holds_its_speed_at_matched_configs_passes(tmp_path):
     assert f"first pass blocked on kernel {BWD_SHORT} bwd H={PT[0]} HV={PT[1]} T={PT[2]}" in report
 
 
+def test_aggregate_uses_the_same_confirmed_kernel_timings_as_the_gate(tmp_path):
+    _write_grids(tmp_path, 1.5)
+    _write_confirm(tmp_path, 1.0, 1.0)
+    for path in tmp_path.glob("*.json"):
+        data = json.loads(path.read_text())
+        rows = data.get("results")
+        if rows is None:
+            point = data["points"][0]
+            rows = point["base"] + point["opt"]
+        for row in rows:
+            row["e2e"].update(fwd=40, bwd=60)
+        path.write_text(json.dumps(data))
+    for extra, expected, timing in [
+        ([], 0, "1.000->1.000 (1.00x)"),
+        (["--no-gate-confirm"], 2, "1.000->1.500 (0.67x)"),
+    ]:
+        assert gate.run_aggregate(_args(tmp_path, "--gate", *extra)) == expected
+        table = (tmp_path / "tables.md").read_text()
+        assert any(BWD_SHORT in line and timing in line for line in table.splitlines())
+
+
+@pytest.mark.parametrize("phase", ["bwd", "cp_fwd"])
+def test_missing_gdn_profile_invalidates_a_retained_sweep(tmp_path, phase):
+    _write_grids(tmp_path, 1.0)
+    for path in tmp_path.glob("grid_*.json"):
+        data = json.loads(path.read_text())
+        data["meta"]["cp"] = True
+        row = data["results"][0]
+        row["cp"] = dict(fwd=5, bwd=6, profile=dict(
+            fwd={"pre_process_fwd_kernel_merged": dict(ms=1, count=1)},
+            bwd={"pre_process_bwd_kernel_merged": dict(ms=1, count=1)},
+        ))
+        if path.name == "grid_opt_s2.json":
+            if phase == "bwd":
+                del row["profile"]["bwd"]
+            else:
+                del row["cp"]["profile"]["fwd"]
+        path.write_text(json.dumps(data))
+    assert gate.run_gate(_args(tmp_path, "--gate-phase", "total,cp_fwd,cp_bwd")) == 3
+    problems = json.loads((tmp_path / "gate.json").read_text())["problems"]
+    assert any(f"inconsistent GDN {phase} kernel profile" in error for error in problems)
+    assert any(f"missing GDN {phase} kernel profile" in error for error in problems)
+
+
 def test_slowdown_that_survives_matched_configs_still_fails(tmp_path):
     _write_grids(tmp_path, 1.5)
     _write_confirm(tmp_path, 1.0, 1.5)

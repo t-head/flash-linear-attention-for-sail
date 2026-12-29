@@ -7,6 +7,7 @@
 
 """Exercise the actual PPU workflow scope decisions in a disposable release repository."""
 
+import ast
 import os
 import re
 import subprocess
@@ -61,7 +62,7 @@ def scope(repo, name, *, tier='fast', **overrides):
     out.write_text('')
     env = dict(config['env'], PATH=os.environ['PATH'], HOME=str(repo), GITHUB_OUTPUT=str(out),
                BOARD=BOARD, EVENT='pull_request', ACTION='opened', RUN_ATTEMPT='1',
-               BASE_REF=RELEASE, IS_FORK='false')
+               BASE_REF=RELEASE, IS_FORK='false', KDA='false', RUN_KDA='false')
     env.update(overrides)
     body = body.replace("${{ github.event_name }}", env['EVENT']).replace("${{ inputs.tier || 'fast' }}", tier)
     body = body.replace('/wl_nas/devops/fla-ci/perf/heads/', '$HOME/heads/')
@@ -117,6 +118,20 @@ def test_path_scope(tmp_path, path, title, ut, tier):
         assert result['sweeps'] == '4'
         assert result['seqlens'] == '16384'
         assert len(result['shapes'].split(',')) == (1 if tier == 'fast' else 9)
+
+
+def test_kda_training_selection(tmp_path):
+    source = ast.parse((ROOT / 'tests/ops/test_kda.py').read_text())
+    functions = {node.name for node in source.body if isinstance(node, ast.FunctionDef)}
+    cases = (WORKFLOWS / 'scripts/casecmd-kda.list').read_text()
+    targets = set(re.findall(r'tests/ops/test_kda\.py::(\w+)', cases))
+    assert {'test_chunk', 'test_gate', 'test_fused_recurrent'} <= targets <= functions
+    checkout(tmp_path, 'fla/ops/kda/chunk.py')
+    for run in ('true', 'false'):
+        result = scope(tmp_path, UT, KDA='true', RUN_KDA=run)
+        assert result['run'] == result['kda_only'] == 'true'
+        assert result['kda'] == run
+    assert scope(tmp_path, PERF, PR_TITLE='[Perf] KDA training')['run'] == 'false'
 
 
 def test_manual_and_non_release(tmp_path):

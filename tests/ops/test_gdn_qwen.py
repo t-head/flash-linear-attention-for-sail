@@ -77,24 +77,9 @@ LOCAL_HEADS = _local_head_matrix()  # {4,6,8,12,16,24,32,48,64,128}
 
 
 def _tol(dtype: torch.dtype, T: int) -> dict[str, float]:
-    """Relative-error budget. ``assert_close`` compares ||ref-tri||/||ref||, not elementwise.
-
-    fp16 lives in the regime upstream ``test_chunk`` covers (same dtype, T <= 2048), so its
-    budget is upstream's numbers verbatim -- one standard for the shared fp16 domain. bf16
-    has no upstream counterpart (upstream has no bf16 case at all) and keeps the scaled
-    budget: 8 mantissa bits vs fp16's 11 means ~8x the rounding noise at equal shape. Either
-    way, gradients accumulate over T/64 chunks and db/dg go through an extra reduction, so
-    they get progressively more slack; T > 4096 (upstream tops out at 2048) extends the
-    budget 1.5x for gate-cumsum drift. Note the inputs here are randn (signed), a harsher
-    distribution than upstream's rand -- the fp16 numbers still hold empirically.
-    """
-    if dtype == torch.float16:
-        # verbatim from tests/ops/test_gdn.py::test_chunk
-        base = {'o': 0.005, 'ht': 0.005, 'dq': 0.008, 'dk': 0.008,
-                'dv': 0.008, 'dh0': 0.008, 'db': 0.02, 'dg': 0.02}
-    else:
-        base = {'o': 0.02, 'ht': 0.02, 'dq': 0.03, 'dk': 0.03,
-                'dv': 0.03, 'dh0': 0.03, 'db': 0.06, 'dg': 0.06}
+    """Match test_gdn.test_chunk for FP16 and BF16, retaining the long-sequence allowance."""
+    base = {'o': 0.005, 'ht': 0.005, 'dq': 0.008, 'dk': 0.008,
+            'dv': 0.008, 'dh0': 0.008, 'db': 0.02, 'dg': 0.02}
     long_seq = 1.5 if T > 4096 else 1.0
     return {name: v * long_seq for name, v in base.items()}
 
@@ -153,8 +138,10 @@ def _compare_fwd_bwd(ref, ref_ht, tri, tri_ht, ref_grads, tri_grads, tol):
     assert_close('o', ref, tri, tol['o'])
     assert_close('ht', ref_ht, tri_ht, tol['ht'])
     for name, r, t in zip(('dq', 'dk', 'dv', 'db', 'dg', 'dh0'), ref_grads, tri_grads):
-        if r is None or t is None:
+        if r is None:
+            assert t is None, name
             continue
+        assert t is not None, name
         assert_close(name, r, t, tol[name])
 
 
@@ -227,7 +214,6 @@ def _matrix_cases() -> list:
         # also the only case that passes h0 *and* asks for ht *and* backprops dht, i.e. the
         # USE_INITIAL_STATE / STORE_FINAL_STATE / USE_FINAL_STATE_GRADIENT = True specialization
         pytest.param(32, 1000, torch.bfloat16, id='H32-T1000-bf16-partial-chunk'),
-        # fp16 anchor -- the only dtype here with an upstream tolerance to regress against
         pytest.param(32, 1000, torch.float16, id='H32-T1000-fp16'),
         # top bucket; at TP=1 this is the 128-block grid, where bigger grids measured slower
         pytest.param(128, 1000, torch.bfloat16, id='H128-T1000-bf16-top-bucket'),
@@ -414,8 +400,10 @@ def test_chunk_gate_extremes(gate_logit_normalizer: float, mask_p: float, use_h0
     tol = _tol(dtype, T)
     assert_close('o', ref, tri, tol['o'])
     for name, r, t in zip(('dq', 'dk', 'dv', 'db', 'dg', 'dh0'), ref_grads, tri_grads):
-        if r is None or t is None:
+        if r is None:
+            assert t is None, name
             continue
+        assert t is not None, name
         assert_close(name, r, t, tol[name])
 
 

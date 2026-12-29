@@ -5,7 +5,10 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-"""GDN end-to-end + per-kernel benchmark campaign for GDN on FLA v0.6.2.
+"""GDN and KDA end-to-end and per-kernel benchmark campaigns.
+
+For dense BF16 KDA training use ``--operator kda --heads 96,48 --seq-lens 8192``
+with a KDA-capable baseline. CP and standalone launch units are GDN-only.
 
 Single-file merge of three former helpers:
   * bench_kernel_grid.py -- measure one (arm, H, T) grid point with torch.profiler
@@ -137,6 +140,7 @@ DEFAULT_OPT_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_BASE_REPO = ""
 
 FLA_MARKERS = ("chunk_gate_cumsum", "group_heads_sum_kernel", "chunk_gated", "chunk_fwd", "chunk_bwd", "chunk_local_cumsum",
+               "chunk_kda", "kda_gate", "chunk_gla_fwd_kernel_o", "fused_beta_sigmoid_", "l2norm_fwd_kernel", "l2norm_bwd_kernel",
                "recompute_w_u", "prepare_wy", "gdn_gate", "merge_fwd_bwd",
                "pre_process", "solve_tril", "chunk_scaled_dot", "causal_conv",
                # v0.6.0 split the CP pre-process into chunk_cp_fwd_kernel_h /
@@ -149,8 +153,11 @@ FLA_MARKERS = ("chunk_gate_cumsum", "group_heads_sum_kernel", "chunk_gated", "ch
 # ---------------------------------------------------------------------------
 # measurement (worker side; torch is imported lazily so host modes stay light)
 # ---------------------------------------------------------------------------
-def setup_fla():
+def setup_fla(operator="gdn"):
     import fla
+    if operator == "kda":
+        from fla.ops.kda import chunk_kda
+        return chunk_kda, fla.__file__
     from fla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule as gdr
     return gdr, fla.__file__
 
@@ -402,6 +409,49 @@ def _make_fns(d, gdr_fn):
     return fwd, bwd
 
 
+def _make_kda_fns(T, H, chunk_kda):
+    """Exercise the in-kernel Q/K normalization and beta activation used by KimiDeltaAttention."""
+    import torch
+
+    torch.manual_seed(42)
+
+    def rand(*shape):
+        return torch.randn(*shape, device="cuda", dtype=torch.float32)
+
+    shape = (B, T, H, HEAD_DIM)
+    q, k, v, g, do = [rand(*shape).bfloat16() for _ in range(5)]
+    beta = rand(B, T, H).bfloat16()
+    A_log = rand(H) * 0.1
+    dt_bias = rand(H * HEAD_DIM) * 0.07 - 1
+    params = (q, k, v, g, beta, A_log, dt_bias)
+    for x in params:
+        x.requires_grad_(True)
+
+    def fwd():
+        return chunk_kda(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            use_qk_l2norm_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            use_gate_in_kernel=True,
+            safe_gate=True,
+            lower_bound=-5.0,
+            disable_recompute=False,
+        )[0]
+
+    output = fwd()
+
+    def bwd():
+        torch.autograd.grad(output, params, do, retain_graph=True)
+
+    return fwd, bwd
+
+
 def profile_phase(fn, warmup=3, iters=5):
     import torch
     from torch.profiler import ProfilerActivity, profile
@@ -522,6 +572,8 @@ def resolve_shapes(args):
         shapes = [(h, h) for h in (int(x) for x in args.heads.split(",") if x.strip())]
     if not shapes:
         raise SystemExit("no head shapes to measure")
+    if getattr(args, "operator", "gdn") == "kda" and any(h != hv for h, hv in shapes):
+        raise SystemExit("the KDA training grid requires equal key and value heads")
     return sorted(set(shapes))
 
 
@@ -721,14 +773,16 @@ def measure_units(args, units, shapes, seqlens):
     return results
 
 
-def repo_commit(repo):
+def repo_commit(repo, *, full=False):
     """Git HEAD of the fla tree; falls back to the package version, because a
     tree copied out of a release tarball (e.g. fla_v052_base) has no .git."""
     if not repo:
         return "unknown"
     try:
-        r = subprocess.run(["git", "-C", repo, "rev-parse", "--short", "HEAD"],
-                           capture_output=True, text=True, timeout=30)
+        cmd = ["git", "-C", repo, "rev-parse"]
+        if not full:
+            cmd.append("--short")
+        r = subprocess.run([*cmd, "HEAD"], capture_output=True, text=True, timeout=30)
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout.strip()
     except Exception:
@@ -818,12 +872,14 @@ def cmd_bench(args):
     seqlens = [int(x) for x in args.seq_lens.split(",")]
     units = parse_kernels(args.kernels)
     kernel_mode = units != ["all"]
-    gdr_fn, fla_file = setup_fla()
+    op, fla_file = setup_fla(args.operator)
     pin_state = install_pins(args.pin_json) if args.pin_json else None
+    if args.operator == "kda" and args.repo and not os.path.samefile(fla_file, os.path.join(args.repo, "fla", "__init__.py")):
+        raise SystemExit(f"KDA loaded {fla_file} outside the requested checkout {args.repo}")
     if args.repo and not os.path.abspath(fla_file).startswith(os.path.abspath(args.repo) + os.sep):
         raise RuntimeError(f"fla resolved outside --repo: {fla_file}")
-    meta = dict(tag=args.tag or args.arm, arm=args.arm, repo=args.repo,
-                commit=repo_commit(args.repo), fla_file=fla_file,
+    meta = dict(tag=args.tag or args.arm, arm=args.arm, repo=args.repo, operator=args.operator,
+                commit=repo_commit(args.repo, full=args.operator == "kda"), fla_file=fla_file,
                 dirty=repo_dirty(args.repo),
                 mode="kernel" if kernel_mode else "module", kernels=units,
                 torch=torch.__version__, device=torch.cuda.get_device_name(0),
@@ -834,6 +890,8 @@ def cmd_bench(args):
                 heads=sorted({h for h, _ in shapes}),
                 shapes=[[h, hv] for h, hv in shapes],
                 seqlens=seqlens, time=time.strftime("%F %T"))
+    if args.operator == "kda":
+        meta["kda_in_kernel_qk_beta"] = True
     if args.cp:
         # What this arm can do, as opposed to what was asked for: a baseline
         # without fla/ops/cp is skipped by the gate, not reported as infra.
@@ -864,8 +922,12 @@ def cmd_bench(args):
                 pfx = point_prefix(H, HV)
                 rec = dict(H=H, HV=HV, T=T, mode="module")
                 try:
-                    d = prepare_inputs(T, H, HV)
-                    fwd_fn, bwd_fn = _make_fns(d, gdr_fn)
+                    if args.operator == "kda":
+                        d = None
+                        fwd_fn, bwd_fn = _make_kda_fns(T, H, op)
+                    else:
+                        d = prepare_inputs(T, H, HV)
+                        fwd_fn, bwd_fn = _make_fns(d, op)
                     rec["e2e"] = dict(fwd=bench_event(fwd_fn, args.warmup, args.repeats),
                                       bwd=bench_event(bwd_fn, args.warmup, args.repeats))
                     rec["e2e"]["total"] = rec["e2e"]["fwd"] + rec["e2e"]["bwd"]
@@ -896,20 +958,21 @@ def cmd_bench(args):
                     # compute by a different algorithm. Record what those tensors
                     # hold, so a kernel-time difference can be told from a data
                     # difference; k is the control that must come out identical.
-                    try:
-                        from fla.ops.gated_delta_rule.chunk_fwd_intra import chunk_gated_delta_rule_fwd_intra
-                        from fla.ops.utils import chunk_local_cumsum
-                        from fla.ops.utils.constant import RCP_LN2
-                        g_cum = chunk_local_cumsum(d["g"], chunk_size=CHUNK, scale=RCP_LN2,
-                                                   cu_seqlens=d["cu_seqlens"])
-                        _, _, A_mat = chunk_gated_delta_rule_fwd_intra(
-                            k=d["k"], v=d["v"], g=g_cum, beta=d["beta"],
-                            cu_seqlens=d["cu_seqlens"], chunk_size=CHUNK)
-                        rec["inputs"] = {"A": _tensor_stats(A_mat), "g": _tensor_stats(g_cum),
-                                         "k": _tensor_stats(d["k"])}
-                        del g_cum, A_mat
-                    except Exception as e:  # noqa: BLE001 - a diagnostic must not lose the point
-                        rec["inputs_error"] = f"{type(e).__name__}: {e}"
+                    if d is not None:
+                        try:
+                            from fla.ops.gated_delta_rule.chunk_fwd_intra import chunk_gated_delta_rule_fwd_intra
+                            from fla.ops.utils import chunk_local_cumsum
+                            from fla.ops.utils.constant import RCP_LN2
+                            g_cum = chunk_local_cumsum(d["g"], chunk_size=CHUNK, scale=RCP_LN2,
+                                                       cu_seqlens=d["cu_seqlens"])
+                            _, _, A_mat = chunk_gated_delta_rule_fwd_intra(
+                                k=d["k"], v=d["v"], g=g_cum, beta=d["beta"],
+                                cu_seqlens=d["cu_seqlens"], chunk_size=CHUNK)
+                            rec["inputs"] = {"A": _tensor_stats(A_mat), "g": _tensor_stats(g_cum),
+                                             "k": _tensor_stats(d["k"])}
+                            del g_cum, A_mat
+                        except Exception as e:  # noqa: BLE001 - a diagnostic must not lose the point
+                            rec["inputs_error"] = f"{type(e).__name__}: {e}"
                     del d, fwd_fn, bwd_fn
                     print(f"[grid] {pfx} T={T:6d}  e2e_fwd={rec['e2e']['fwd']:.3f} "
                           f"e2e_bwd={rec['e2e']['bwd']:.3f} total={rec['e2e']['total']:.3f} "
@@ -1175,6 +1238,7 @@ def _run_logged(cmd, arm, log_path, cwd=None, env=None):
 def run_worker(args, arm, repo, tag, cache, out_json, shapes_s, seqlens_s,
                log_path=None, pin_json=None):
     worker = [args.python, "-u", os.path.abspath(__file__), "--mode", "bench",
+              "--operator", args.operator,
               "--arm", arm, "--repo", repo, "--tag", tag, "--out", out_json,
               "--shapes", shapes_s, "--seq-lens", seqlens_s,
               "--kernels", args.kernels,
@@ -1653,6 +1717,7 @@ KERNEL_LABELS = (
     ("chunk_gated_delta_rule_fwd_kernel_wy", "recompute_w_u"),
     ("chunk_gated_delta_rule_bwd_kernel_wy_dqkg", "bwd_wy_dqkg"),
     ("group_heads_sum_kernel", "group_heads_sum"),
+    ("chunk_kda_bwd_kernel_intra_safe_gate", "chunk_kda_bwd_kernel_intra"),
     ("chunk_gated_delta_rule_fwd_kernel_h_blockdim64", "fwd_h_blockdim64"),
     ("chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64", "bwd_dhu_blockdim64"),
     ("chunk_gated_delta_rule_fwd_kkt_solve_kernel", "fwd_kkt_solve"),
@@ -2737,6 +2802,12 @@ def run_aggregate(args):
     # campaign with a half-written file does not print tables whose numbers come
     # from a different pairing than the verdict.
     kept_b, kept_o = sb[drop:], so[drop:]
+    if getattr(args, "gate_confirm", True):
+        used, _, _ = _apply_confirm(args.out_dir, kept_b, kept_o)
+        for point in used:
+            pt = pt_key(point)
+            gb[pt] = _combine([s[pt] for s in kept_b])
+            go[pt] = _combine([s[pt] for s in kept_o])
     keep = [(i, j) for i, j in pair_rounds(rid_b, rid_o)
             if not (mb[i].get("unreadable") or mo[j].get("unreadable"))]
     if keep:
@@ -2770,10 +2841,11 @@ def run_aggregate(args):
     dev_o = next((m.get("device") for m in mo
                   if not m.get("unreadable") and m.get("device")), None)
     cmp_mode = getattr(args, "compare_mode", "auto")
+    operator = _last_usable(mo or mb).get("operator", "gdn").upper()
     if cmp_mode == "auto":
         cmp_mode = "device" if (dev_b and dev_o and dev_b != dev_o) else "impl"
     if cmp_mode == "device":
-        w(f"# GDN cross-hardware: {tag_opt} vs {tag_base} — aggregated tables")
+        w(f"# {operator} cross-hardware: {tag_opt} vs {tag_base} — aggregated tables")
         w("")
         w(f"ratio = median of the per-round paired ratios, base/opt = "
           f"{tag_base}_ms / {tag_opt}_ms (> 1 = the '{tag_opt}' arm is faster)"
@@ -2786,7 +2858,7 @@ def run_aggregate(args):
         w("Read the absolute ms columns and the device/commit provenance before")
         w("labelling either arm 'faster'.")
     else:
-        w(f"# GDN: {tag_opt} vs {tag_base} — aggregated tables")
+        w(f"# {operator}: {tag_opt} vs {tag_base} — aggregated tables")
         w("")
         w("speedup = median of the per-sweep paired ratios, base/opt (> 1 = opt faster)"
           if not no_pair else
@@ -3097,7 +3169,7 @@ def _cold_lines(cold):
     return lines
 
 
-def _speedup_lines(cells):
+def _speedup_lines(cells, operator="GDN"):
     """Render the same paired total speedups the gate judges, grouped by sequence length."""
     totals = [c for c in cells if c["phase"] == "total"]
     if not totals:
@@ -3113,7 +3185,7 @@ def _speedup_lines(cells):
             hi = max(1, *values) + 0.05
             lines += ["", "```mermaid", "---", "config:", "  themeVariables:", "    xyChart:",
                       '      plotColorPalette: "#198780, #E48B32"', "---", "xychart-beta",
-                      f'    title "GDN speedup at T = {length}"',
+                      f'    title "{operator} speedup at T = {length}"',
                       f"    x-axis {json.dumps(labels)}",
                       f'    y-axis "Speedup (x)" {lo:.2f} --> {hi:.2f}',
                       "    bar [" + ", ".join(f"{v:.4f}" for v in values) + "]",
@@ -3262,6 +3334,13 @@ def run_gate(args):
     remedy = (f"re-measured {again} round(s) and still unreadable" if again
               else "re-run to measure again")
     mb0, mo0 = _last_usable(mb), _last_usable(mo)
+    operator = (mo0 or mb0).get("operator", "gdn")
+    if any(m.get("operator", "gdn") != operator for m in mb + mo if not m.get("unreadable")):
+        problems.append("cannot compare sweeps from different operators")
+    if args.operator == "kda" and operator != "kda":
+        problems.append("the requested KDA campaign did not produce KDA timings")
+    if operator == "kda" and len({m.get("kda_in_kernel_qk_beta", False) for m in mb + mo if not m.get("unreadable")}) > 1:
+        problems.append("cannot compare KDA sweeps with different Q/K normalization and beta activation settings")
     if n < 2:
         problems.append(f"only {n} usable sweep(s); need >=2 for a stable median")
     fb, fo = mb0.get("fla_file"), mo0.get("fla_file")
@@ -3321,11 +3400,29 @@ def run_gate(args):
     phases += [p for p in gain_request if p not in phases]
     fields = sorted({PHASE_FIELDS[p][0] for p in phases})
 
+    # The gate phases name containers (e2e/cp); the profiles name launch
+    # phases. Map one to the other so a judging phase selects the kernels that
+    # belong to it: a cp-only run judges the pre-process kernels, not nothing.
+    kernel_phases = []
+    if any(PHASE_FIELDS[p][0] == "e2e" for p in phases):
+        kernel_phases += ["fwd", "bwd"]
+    if any(PHASE_FIELDS[p][0] == "cp" for p in phases):
+        kernel_phases += ["cp_fwd", "cp_bwd"]
+
+    def invalid_phases(record):
+        invalid = []
+        for phase in phases:
+            field, key = PHASE_FIELDS[phase]
+            values = record.get(field)
+            if not isinstance(values, dict) or not _usable_ms(values.get(key)):
+                invalid.append(phase)
+        return invalid
+
     # A point that errored (OOM, crash) or produced no e2e timings is a missing
     # measurement. Judging only the surviving points would let a run pass with
     # part of the grid silently unmeasured, so every gap becomes an infra
     # problem and the run is reported as such.
-    ok = [{k for k, r in s.items() if "error" not in r and all(f in r for f in fields)}
+    ok = [{k for k, r in s.items() if "error" not in r and not invalid_phases(r)}
           for s in sb + so]
     nb = len(sb)
     # A sweep whose JSON cannot be read at all (a pod killed mid-write leaves a
@@ -3345,6 +3442,7 @@ def run_gate(args):
             grid |= {(int(h), int(h), int(t)) for h in m["heads"] for t in m["seqlens"]}
     for arm, sw, sets, holes, rids in (("base", sb, ok[:nb], hb, rid_b),
                                        ("opt", so, ok[nb:], ho, rid_o)):
+        profiles = {}
         for i, (s, ks) in enumerate(zip(sw, sets)):
             # Name the round, not the list position: a re-measure can leave one arm
             # a round the other does not have, and then the position says nothing
@@ -3356,11 +3454,22 @@ def run_gate(args):
                 problems.append(f"{label}: {meta['unreadable']} is not readable "
                                 f"({meta['error']})")
                 continue
+            if args.gate_gain_level == "kernel":
+                for pt in sorted(ks):
+                    for phase in kernel_phases:
+                        rows = canon_rows(s[pt], phase)
+                        if not rows or not all(_usable_ms(row["ms"]) for row in rows.values()):
+                            problems.append(f"{label}: {pt_str(*pt)} missing {operator.upper()} {phase} kernel profile")
+                        # Each revision may launch different kernels, but its own sweeps must agree.
+                        changed = profiles.setdefault((pt, phase), set(rows)) ^ rows.keys()
+                        if changed:
+                            problems.append(f"{label}: {pt_str(*pt)} inconsistent {operator.upper()} {phase} kernel "
+                                            f"profile: {sorted(changed)}")
             failed = []
             for (H, HV, T) in sorted(set(s) - ks):
-                miss = [f for f in fields if f not in s[(H, HV, T)]]
+                miss = invalid_phases(s[(H, HV, T)])
                 failed.append((H, HV, T,
-                               s[(H, HV, T)].get("error") or "missing " + "/".join(miss)))
+                               s[(H, HV, T)].get("error") or "missing or invalid " + "/".join(miss)))
             for H, HV, T, err in failed[:6]:
                 problems.append(f"{label}: {pt_str(H, HV, T)} measurement failed ({err})")
             if len(failed) > 6:
@@ -3437,14 +3546,6 @@ def run_gate(args):
     # phase-level bar; a gain requested on a cp phase is backed by the pooled
     # cp number instead.
     kernel_units, kernel_unpaired, kernel_mode = [], [], False
-    # The gate phases name containers (e2e/cp); the profiles name launch
-    # phases. Map one to the other so a judging phase selects the kernels that
-    # belong to it: a cp-only run judges the pre-process kernels, not nothing.
-    kernel_phases = []
-    if any(PHASE_FIELDS[p][0] == "e2e" for p in phases):
-        kernel_phases += ["fwd", "bwd"]
-    if any(PHASE_FIELDS[p][0] == "cp" for p in phases):
-        kernel_phases += ["cp_fwd", "cp_bwd"]
     gain_on_kernel = all(PHASE_FIELDS[p][0] == "e2e" for p in gain_phases)
     iters = [m.get("profile_iters") for m in (mb0, mo0)]
     has_prof = all(isinstance(i, int) and i > 0 for i in iters)
@@ -3567,7 +3668,7 @@ def run_gate(args):
     failing = regressions
     blocked = bool(failing or kernel_regressions or kernel_shortfall or shortfalls)
     verdict = "infra" if problems else ("fail" if blocked else "pass")
-    payload = dict(verdict=verdict, cold=cold,
+    payload = dict(verdict=verdict, cold=cold, operator=operator,
                    thresholds=dict(gate_tol=args.gate_tol, gate_tol_cp=args.gate_tol_cp,
                                    min_speedup=args.min_speedup,
                                    gain_phases=gain_phases,
@@ -3621,10 +3722,15 @@ def run_gate(args):
     board = label or seen
     if label and seen and label != seen:
         board = f"{label} (device {seen})"
-    lines = [f"# GDN performance gate{' on ' + board if board else ''}: "
+    lines = [f"# {operator.upper()} performance gate{' on ' + board if board else ''}: "
              f"{verdict.upper()}", ""]
     lines.append(f"- opt: {_meta_ident(mo0)}")
     lines.append(f"- base: {_meta_ident(mb0)}")
+    if operator == "kda":
+        activation = ("raw BF16 beta logits, in-kernel Q/K normalization and beta sigmoid"
+                      if mo0.get("kda_in_kernel_qk_beta") else "pre-activated FP32 beta, no in-kernel Q/K normalization")
+        lines.append(f"- dense BF16 chunk_kda training, B={B}, D={HEAD_DIM}, raw gates, safe gate bound -5, "
+                     f"{activation}, recompute enabled, CP off")
     # Say out loud when the paired count is smaller than the files on disk, so
     # "used=3 (dropped 0 of 4 pairs)" is not read as an arithmetic mistake.
     unread = sum(1 for x in hb + ho if x)
@@ -3646,7 +3752,7 @@ def run_gate(args):
         lines.append(f"- re-measure: {again} extra sweep round(s) ran after an unstable "
                      f"point; they are paired into the medians below")
     lines.append(f"- thresholds: speedup >= {1.0 - args.gate_tol:.3f} (e2e)"
-                 f", >= {1.0 - args.gate_tol_cp:.3f} (cp)"
+                 + (f", >= {1.0 - args.gate_tol_cp:.3f} (cp)" if "cp" in fields else "")
                  + (f", >= {args.min_speedup:.3f} (min-speedup on the best kernel)"
                     if args.min_speedup > 0 and gain_by_kernel else "")
                  + (f", >= {args.min_speedup:.3f} (min-speedup on "
@@ -3674,7 +3780,7 @@ def run_gate(args):
                     if kernel_mode else "")
                  + (f", {n_noise} noise point(s) (non-blocking)" if n_noise else "")
                  + f", {len(problems)} infra problem(s)")
-    lines += _speedup_lines(cells)
+    lines += _speedup_lines(cells, operator.upper())
     lines += _cold_lines(cold)
     if problems:
         lines += ["", "## Infra problems"] + [f"- {p}" for p in problems]
@@ -3820,7 +3926,8 @@ def run_gate(args):
 def build_parser():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser(
-        description="GDN E2E + per-kernel benchmark campaign for GDN on FLA v0.6.2")
+        description="GDN or KDA E2E and per-kernel benchmark campaign")
+    ap.add_argument("--operator", choices=("gdn", "kda"), default="gdn")
     ap.add_argument("--mode", choices=("all", "bench", "aggregate"), default="all")
     # campaign
     ap.add_argument("--opt-repo", default=DEFAULT_OPT_REPO, help="fla tree of the opt arm")
@@ -3952,6 +4059,10 @@ def build_parser():
 
 def main():
     args = build_parser().parse_args()
+    if args.operator == "kda":
+        if args.list_kernels or args.kernels != "all" or args.include_cp:
+            raise SystemExit("KDA supports only the dense module benchmark and its kernel profiles")
+        args.cp = False
     if args.list_kernels:
         print("selectable units for --kernels (default: all):")
         for unit in KERNEL_UNITS:

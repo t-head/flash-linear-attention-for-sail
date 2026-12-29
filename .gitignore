@@ -6,6 +6,7 @@ data
 
 # bash scripts
 *.sh
+!.github/workflows/scripts/kda-scope.sh
 !.github/workflows/scripts/perf-gate/ci_perf_gate.sh
 
 # docs

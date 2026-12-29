@@ -1012,7 +1012,8 @@ jobs:
                   batch = call("%s/issues/%s/comments?per_page=100&page=%d"
                                % (api, num, page))
                   for item in batch:
-                      if marker in (item.get("body") or ""):
+                      if ((item.get("user") or {}).get("login") == "github-actions[bot]"
+                              and (item.get("body") or "").startswith(marker)):
                           found = item["id"]
                   if len(batch) < 100:
                       break
