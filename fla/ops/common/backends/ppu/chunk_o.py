@@ -75,7 +75,7 @@ def chunk_fwd_kernel_o(
         _M890_AIU and not STATE_V_FIRST and h.dtype.element_ty == tl.bfloat16
         and BT == 64 and K == 128 and BK == 32 and V == 128 and BV == V
     )
-    QK_FIRST: tl.constexpr = AIU_STATE and H < HV and USE_G and q.dtype.element_ty == tl.bfloat16
+    QK_FIRST: tl.constexpr = AIU_STATE and H <= HV and USE_G and q.dtype.element_ty == tl.bfloat16
 
     DENSE_ROWS: tl.constexpr = (
         _ON_810E and H == HV and HV == 16 and K == 128 and V == 128 and BT == 64 and BK == K and BV == V
@@ -172,7 +172,7 @@ def chunk_fwd_kernel_o(
     p_o = o + o_t[:, None] * (HV*V) + o_v[None, :]
 
     if (
-        _M890_AIU and H < HV and HV <= 32 and BK == 32 and V == BV and V == 128
+        _M890_AIU and H <= HV and HV <= 32 and BK == 32 and V == BV and V == 128
         and K == 128 and BT == 64 and v.dtype.element_ty == tl.bfloat16
     ):
         p_rows = v + i_t * BT * (HV*V)
