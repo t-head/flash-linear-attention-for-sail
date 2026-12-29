@@ -828,6 +828,13 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     o_c = i_ti + tl.arange(0, BC)
     m_c = o_c < T
 
+    if USE_AIU:
+        # The descriptor spans full rows. A head-shifted base extends it past the last row.
+        q_base = q + bos * H*K
+        k_base = k + bos * H*K
+        g_base = g + bos * HV*K
+        qk_col = (i_h * K).to(tl.int32)
+        g_col = (i_hv * K).to(tl.int32)
     q = q + (bos * H + i_h) * K
     k = k + (bos * H + i_h) * K
     g = g + (bos * HV + i_hv) * K
@@ -852,9 +859,9 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
             # aiu_load clamps rows only and its BK-wide column block walks the physical row
             # stride, so the caller only enables it for full sub-chunks with K tiling into BK.
             t_aiu = i_ti.to(tl.int32)
-            b_q = tl.aiu_load(q, (t_aiu, i_k * BK), (BC, BK), (T, H*K), q.dtype.element_ty, (1, 0))
-            b_k = tl.aiu_load(k, (t_aiu, i_k * BK), (BC, BK), (T, H*K), k.dtype.element_ty, (1, 0))
-            b_g = tl.aiu_load(g, (t_aiu, i_k * BK), (BC, BK), (T, HV*K), g.dtype.element_ty, (1, 0))
+            b_q = tl.aiu_load(q_base, (t_aiu, qk_col + i_k * BK), (BC, BK), (T, H*K), q.dtype.element_ty, (1, 0))
+            b_k = tl.aiu_load(k_base, (t_aiu, qk_col + i_k * BK), (BC, BK), (T, H*K), k.dtype.element_ty, (1, 0))
+            b_g = tl.aiu_load(g_base, (t_aiu, g_col + i_k * BK), (BC, BK), (T, HV*K), g.dtype.element_ty, (1, 0))
         elif FULL:
             b_q = tl.load(p_q)
             b_k = tl.load(p_k)
@@ -1027,7 +1034,10 @@ def chunk_kda_fwd_intra(
         # Staging the read-once q/k/g tiles through the AIU is only safe when every
         # sub-chunk is full (aiu_load clamps rows but has no row mask) and the BK-wide
         # column block stays inside this head's slice of the row.
-        use_aiu = IS_PPU_V900P and _aiu_enabled_for(q, k, gk) and cu_seqlens is None and T % BT == 0 and K % BK == 0
+        use_aiu = (
+            IS_PPU_V900P and _aiu_enabled_for(q, k, gk) and cu_seqlens is None and T % BT == 0 and K % BK == 0
+            and max(T, H*K, HV*K) < 2**31
+        )
         # A chunk-aligned sequence has no partial sub-chunk, so the row masks are all true
         # and the forward substitution's trip count is the constant BC. The column masks go
         # with them, so a K that does not tile into BK has to stay on the masked loads.
