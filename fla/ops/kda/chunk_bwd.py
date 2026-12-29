@@ -272,8 +272,8 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
     b_dA = tl.zeros([BT, BT], dtype=tl.float32)
     b_db = tl.zeros([BT], dtype=tl.float32)
 
-    NV: tl.constexpr = tl.cdiv(V, BV)
-    if NV == 1:
+    SINGLE_V_TILE: tl.constexpr = V > 0 and V <= BV
+    if SINGLE_V_TILE:
         # a single v tile is independent of the key tile, so load it once instead of once per key tile
         o_v0 = tl.arange(0, BV)
         p_v_new_0 = v_new + o_t[:, None] * (HV*V) + o_v0[None, :]
@@ -331,7 +331,7 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                 p_h = h + o_v[:, None] + o_k[None, :] * V
                 p_dh = dh + o_v[:, None] + o_k[None, :] * V
             # [BT, BV]
-            if NV == 1:
+            if SINGLE_V_TILE:
                 b_v_new, b_do, b_dv = b_v_new_0, b_do_0, b_dv_0
             else:
                 b_v_new = tl.load(v_new + o_t[:, None] * (HV*V) + o_v[None, :], mask=m_tv, other=0.0)
@@ -355,7 +355,7 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
             b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
             b_dw = tl.dot(b_dv.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dw)
             b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
-            if not (M890_DQKG and NV == 1):
+            if not (M890_DQKG and SINGLE_V_TILE):
                 tl.debug_barrier()  # DO NOT REMOVE THIS LINE!
                 if i_k == 0:
                     p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
