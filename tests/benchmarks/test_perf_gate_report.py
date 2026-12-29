@@ -240,3 +240,21 @@ def test_every_sweep_breaching_is_a_regression_not_noise(tmp_path):
     payload = json.loads((tmp_path / "gate.json").read_text())
     assert len(payload["kernel_gain"]["regressions"]) == 1
     assert payload["noise"] == []
+
+
+def test_identical_kernel_text_cannot_clear_a_consistent_breach(tmp_path):
+    _write_kernel_grids(tmp_path, [1.1] * 4, [1.0] * 4)
+    for arm, warps in (("base", 4), ("opt", 8)):
+        repo = tmp_path / arm
+        ops = repo / "fla" / "ops"
+        ops.mkdir(parents=True)
+        (ops / "k.py").write_text(
+            f"def config(): return {warps}\n\n@tune(config())\ndef {_FWD_K}(x): return x + 1\n")
+        for path in tmp_path.glob(f"grid_{arm}_*.json"):
+            grid = json.loads(path.read_text())
+            grid["meta"]["repo"] = str(repo)
+            path.write_text(json.dumps(grid))
+    assert gate.run_gate(_kernel_gate_args(tmp_path)) == 2
+    payload = json.loads((tmp_path / "gate.json").read_text())
+    assert payload["noise"] == []
+    assert payload["kernel_gain"]["regressions"][0]["kernel"] == "fwd_h_blockdim64"

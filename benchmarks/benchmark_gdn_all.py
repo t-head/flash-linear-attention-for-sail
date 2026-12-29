@@ -3252,7 +3252,7 @@ def _speedup_lines(cells, operator="GDN"):
 COLD_ONLY_FIELDS = frozenset(("compile_s", "compile_count"))
 
 
-def _usable_ms(v):
+def _positive_finite(v):
     """A number a verdict can be built on: finite, above zero, and not a flag."""
     return (isinstance(v, (int, float)) and not isinstance(v, bool)
             and math.isfinite(v) and v > 0)
@@ -3275,6 +3275,18 @@ def _judged_values(rec):
     return out
 
 
+def _launch_counts(rec):
+    """Raw FLA symbols and calls per iteration, before folding stages into labels."""
+    counts = {}
+    for phase, symbol in _fla_symbols(rec):
+        row = profile_rows(rec, phase)[symbol]
+        count = row.get("count")
+        if not _positive_finite(count) or not _positive_finite(row.get("ms")):
+            return None
+        counts[phase, symbol] = count
+    return counts
+
+
 def _apply_confirm(out_dir, sb, so):
     """Swap the config-matched re-measurement in for the points it covers.
 
@@ -3282,7 +3294,7 @@ def _apply_confirm(out_dir, sb, so):
     is only replaced when the re-measurement answers the same question: the same
     number of judged sweeps, records carrying at least the fields the sweeps they
     replace carried, records timing every kernel and phase those sweeps timed
-    with a usable number, and a point both arms measured in every sweep.
+    with a usable number, and matching launches in both arms across all sweeps.
     """
     path = os.path.join(out_dir, "confirm.json")
     if not os.path.exists(path):
@@ -3319,13 +3331,13 @@ def _apply_confirm(out_dir, sb, so):
         judged = {}
         for s in sb + so:
             for name, v in _judged_values(s[pt]).items():
-                judged[name] = judged.get(name, False) or _usable_ms(v)
+                judged[name] = judged.get(name, False) or _positive_finite(v)
         thin, unusable = set(), set()
         for r in b + o:
             have = _judged_values(r)
             thin |= set(judged) - set(have)
             unusable |= {n for n in set(judged) & set(have)
-                         if judged[n] and not _usable_ms(have[n])}
+                         if judged[n] and not _positive_finite(have[n])}
         if thin:
             notes.append(f"{tag}: a re-measured record does not time every kernel and "
                          f"phase the judged sweeps timed, so it is not used")
@@ -3333,6 +3345,14 @@ def _apply_confirm(out_dir, sb, so):
         if unusable:
             notes.append(f"{tag}: a re-measured record carries no usable timing for "
                          f"{', '.join(sorted(unusable))}, so it is not used")
+            continue
+        # A merged kernel and its split stages share a label. The replacement
+        # covers the whole point, so every phase must keep the original route.
+        records = [s[pt] for s in sb + so] + b + o
+        launches = _launch_counts(records[0])
+        if not launches or any(_launch_counts(r) != launches for r in records[1:]):
+            notes.append(f"{tag}: incomplete or inconsistent kernel launch profiles "
+                         "across arms or sweeps, so the re-measurement is not used")
             continue
         for i in range(len(sb)):
             sb[i][pt] = b[i]
@@ -3487,7 +3507,7 @@ def run_gate(args):
                 for pt in sorted(ks):
                     for phase in ("fwd", "bwd"):
                         rows = canon_rows(s[pt], phase)
-                        if not rows or not all(_usable_ms(row["ms"]) for row in rows.values()):
+                        if not rows or not all(_positive_finite(row["ms"]) for row in rows.values()):
                             problems.append(f"{label}: {pt_str(*pt)} missing KDA {phase} kernel profile")
                         # Each revision may launch different kernels, but its own sweeps must agree.
                         changed = profiles.setdefault((pt, phase), set(rows)) ^ rows.keys()
