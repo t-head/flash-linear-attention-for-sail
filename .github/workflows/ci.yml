@@ -4,20 +4,24 @@ on:
   workflow_dispatch:
   pull_request:
     branches: ['main', 'v0.6.0']
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
 
 permissions:
   contents: read
   pull-requests: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Policy edits must not cancel the UT suite for the same commit.
+  group: >-
+    ci-${{ github.event.pull_request.number || github.ref }}-${{
+    !github.event.changes.base && contains(fromJSON('["edited","labeled","unlabeled"]'), github.event.action) && 'policy' || 'code' }}
+  cancel-in-progress: >-
+    ${{ github.event.changes.base != null || !contains(fromJSON('["edited","labeled","unlabeled"]'), github.event.action) }}
 
 jobs:
   precheck:
     name: Pre-check
-    if: github.event_name != 'workflow_dispatch' && (github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'v0.6.0')
+    if: github.event_name == 'pull_request'
     uses: t-head/.github/.github/workflows/user-precheck.yml@main
 
   smoke-test:
@@ -27,6 +31,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
+      policy_only: ${{ !github.event.changes.base && contains(fromJSON('["edited","labeled","unlabeled"]'), github.event.action) }}
+      kda_perf: ${{ steps.kda.outputs.perf }}
+      kda_policy: ${{ steps.policy.outputs.policy }}
+      kda_tier: ${{ steps.policy.outputs.tier }}
       kda_base: ${{ steps.kda.outputs.base }}
       kda_ut: ${{ steps.kda.outputs.ut }}
     steps:
@@ -41,6 +49,13 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bash .github/workflows/scripts/kda-scope.sh "$BASE" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+      - name: Select KDA training grid
+        id: policy
+        if: steps.kda.outputs.perf == 'true'
+        env:
+          BASE: ${{ steps.kda.outputs.base }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/workflows/scripts/kda_policy.py "$BASE" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v6.2.0
         with:
           python-version: '3.12'
@@ -58,13 +73,18 @@ jobs:
   ai-code-review:
     name: AI Code Review (Copilot Gate)
     needs: precheck
+    if: ${{ github.event.changes.base != null || !contains(fromJSON('["edited","labeled","unlabeled"]'), github.event.action) }}
     uses: t-head/.github/.github/workflows/ai-code-review.yml@main
     secrets: inherit
 
   human-review:
     name: Human Review Gate
     needs: [smoke-test, ai-code-review]
-    if: ${{ !cancelled() && needs.smoke-test.result == 'success' && (needs.ai-code-review.result == 'success' || needs.ai-code-review.result == 'skipped' || (needs.ai-code-review.result == 'failure' && github.event.pull_request.base.ref != 'main')) }}
+    if: >-
+      !cancelled() && needs.smoke-test.result == 'success' &&
+      (needs.smoke-test.outputs.kda_perf == 'true' || needs.smoke-test.outputs.policy_only != 'true') &&
+      (needs.ai-code-review.result == 'success' || needs.ai-code-review.result == 'skipped' ||
+       (needs.ai-code-review.result == 'failure' && github.event.pull_request.base.ref != 'main'))
     uses: t-head/.github/.github/workflows/human-review.yml@main
     secrets: inherit
 
@@ -115,6 +135,7 @@ jobs:
     name: FLA UT Tests PPU
     needs: [smoke-test, human-review, kda-approval]
     if: >-
+      needs.smoke-test.outputs.policy_only != 'true' &&
       !cancelled() && needs.smoke-test.result == 'success' &&
       (github.event_name == 'workflow_dispatch' || needs.human-review.result == 'success') &&
       (needs.smoke-test.outputs.kda_ut != 'true' ||
@@ -131,9 +152,56 @@ jobs:
       !cancelled() && needs.smoke-test.result == 'success' && needs.human-review.result == 'success' &&
       needs.smoke-test.outputs.kda_base != '' &&
       (github.event.pull_request.head.repo.full_name == github.repository || needs.kda-approval.result == 'success')
+    permissions:
+      actions: read
+      contents: read
     uses: ./.github/workflows/ppu-kda-perf-gate.yml
     with:
       base_sha: ${{ needs.smoke-test.outputs.kda_base }}
+      policy: ${{ needs.smoke-test.outputs.kda_policy }}
+      tier: ${{ needs.smoke-test.outputs.kda_tier }}
+
+  # A skipped reusable workflow and a running one expose different check names.
+  kda-check:
+    name: KDA performance check (ZW-M890P)
+    needs: [smoke-test, ppu-kda-perf-gate]
+    if: always() && github.event_name == 'pull_request' && github.base_ref == 'v0.6.0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Reject stale KDA policy inputs
+        if: needs.smoke-test.outputs.kda_perf == 'true'
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const { data: current } = await github.rest.pulls.get({ ...context.repo, pull_number: pr.number });
+            const labels = p => JSON.stringify(p.labels.map(l => l.name).sort());
+            if (current.state !== 'open' || current.head.sha !== pr.head.sha || current.base.ref !== pr.base.ref ||
+                current.title !== pr.title || labels(current) !== labels(pr)) {
+              core.setFailed('The PR changed. Use the run for its current head, target, title and labels.');
+            }
+      - name: Verify KDA gate result
+        env:
+          SMOKE: ${{ needs.smoke-test.result }}
+          PERF: ${{ needs.smoke-test.outputs.kda_perf }}
+          BASE: ${{ needs.smoke-test.outputs.kda_base }}
+          GATE: ${{ needs.ppu-kda-perf-gate.result }}
+        run: |
+          if [[ "$SMOKE" != success ]]; then
+            echo "::error::KDA scope was not verified."
+            exit 1
+          fi
+          if [[ "$PERF" == false && -z "$BASE" && "$GATE" == skipped ]]; then
+            echo "No KDA operator changes. No PPU measurement required."
+          elif [[ "$PERF" == true && -n "$BASE" && "$GATE" == success ]]; then
+            echo "KDA measurement completed under the selected policy."
+          else
+            echo "::error::Unexpected KDA gate result ($GATE)."
+            exit 1
+          fi
 
   kda-report:
     name: Publish KDA report (ZW-M890P)
@@ -159,6 +227,8 @@ jobs:
       - uses: actions/github-script@v9.0.0
         env:
           MERGE_BASE: ${{ needs.smoke-test.outputs.kda_base }}
+          POLICY: ${{ needs.smoke-test.outputs.kda_policy }}
+          TIER: ${{ needs.smoke-test.outputs.kda_tier }}
         with:
           script: |
             const fs = require('node:fs');
@@ -174,14 +244,20 @@ jobs:
             const marker = '<!-- ppu-kda-gate:ZW-M890P -->';
             const run = process.env.GITHUB_SERVER_URL + '/' + process.env.GITHUB_REPOSITORY +
               '/actions/runs/' + context.runId + '/attempts/' + process.env.MEASURED_ATTEMPT;
+            const rule = process.env.POLICY === 'advisory' ? 'report only' : 'blocking';
             const body = [marker, report.slice(0, 60000), '',
-              'Head `' + pr.head.sha + '` · [Run and full report](' + run + ')'].join('\n');
+              'Policy: ' + process.env.POLICY + ' (' + rule + ') · Grid: ' + process.env.TIER,
+              'Head `' + pr.head.sha + '` · [Run and report](' + run + ')'].join('\n');
             const params = { ...context.repo, issue_number: pr.number };
             const comments = await github.paginate(github.rest.issues.listComments, { ...params, per_page: 100 });
             const previous = comments.find(c => c.user?.login === 'github-actions[bot]' && c.body?.startsWith(marker));
             const { data: current } = await github.rest.pulls.get({ ...context.repo, pull_number: pr.number });
             if (current.state !== 'open' || current.head.sha !== pr.head.sha || current.base.ref !== pr.base.ref) {
               return core.notice('The PR has changed since this measurement.');
+            }
+            const labels = p => JSON.stringify(p.labels.map(l => l.name).sort());
+            if (current.title !== pr.title || labels(current) !== labels(pr)) {
+              return core.notice('A newer title or label event will publish the current policy.');
             }
             if (previous) {
               await github.rest.issues.updateComment({ ...context.repo, comment_id: previous.id, body });

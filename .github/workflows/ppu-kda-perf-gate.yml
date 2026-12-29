@@ -8,17 +8,27 @@ on:
         description: Merge base of the PR head and the target branch
         required: true
         type: string
+      policy:
+        required: true
+        type: string
+      tier:
+        required: true
+        type: string
     outputs:
       measured_attempt:
         description: Attempt that produced the report, retained when only publication is retried
         value: ${{ jobs.gate.outputs.measured_attempt }}
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
   gate:
     name: KDA training (ZW-M890P)
+    concurrency:
+      group: kda-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     outputs:
       measured_attempt: ${{ steps.pair.outputs.attempt }}
     runs-on: k8s-runner-group-cpu-thead
@@ -27,28 +37,78 @@ jobs:
     timeout-minutes: 135
     env:
       PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      TARGET: ${{ github.event.pull_request.base.sha }}
       MERGE_BASE: ${{ inputs.base_sha }}
+      POLICY: ${{ inputs.policy }}
+      TIER: ${{ inputs.tier }}
       NAS_OUT: /wl_nas/devops/fla-ci/perf/${{ github.run_id }}/${{ github.run_attempt }}/kda
     steps:
       - uses: actions/checkout@v7.0.0
         with:
-          ref: ${{ env.PR_HEAD }}
           persist-credentials: false
           fetch-depth: 0
 
       - name: Verify comparison commits
         id: pair
         shell: bash
-        env:
-          TARGET: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          # An older PR head may predate the policy helper in the merge ref.
+          cp .github/workflows/scripts/kda_policy.py "$RUNNER_TEMP/kda_policy.py"
+          git checkout --detach "$PR_HEAD"
           test "$(git rev-parse HEAD)" = "$PR_HEAD"
           test "$(git merge-base "$TARGET" HEAD)" = "$MERGE_BASE"
+          case "$POLICY/$TIER" in
+            advisory/fast) echo "shapes=48" >> "$GITHUB_OUTPUT" ;;
+            advisory/full|perf/full|refactor/full) echo "shapes=96,48" >> "$GITHUB_OUTPUT" ;;
+            *) exit 1 ;;
+          esac
           echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
 
+      # Only the newest run attempt for this head can supply evidence. A cancelled
+      # retry with no artifact must not fall back to an earlier successful run.
+      - name: Find the previous CI attempt
+        id: prior
+        if: github.run_attempt == 1 && contains(fromJSON('["edited","labeled","unlabeled","reopened"]'), github.event.action)
+        uses: actions/github-script@v9.0.0
+        continue-on-error: true
+        with:
+          script: |
+            const { data } = await github.rest.actions.listWorkflowRuns({
+              ...context.repo, workflow_id: 'ci.yml', event: 'pull_request', head_sha: process.env.PR_HEAD, per_page: 100
+            });
+            if (data.total_count > data.workflow_runs.length) return;
+            const runs = data.workflow_runs.filter(r => r.id !== context.runId);
+            runs.sort((a, b) => b.run_started_at.localeCompare(a.run_started_at) || b.id - a.id);
+            const last = runs[0];
+            if (!last || last.conclusion === 'cancelled' || last.head_sha !== process.env.PR_HEAD) return;
+            core.setOutput('run', String(last.id));
+            core.setOutput('attempt', String(last.run_attempt));
+
+      - name: Download the previous KDA measurement
+        id: download
+        if: steps.prior.outputs.run != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v8.0.1
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.prior.outputs.run }}
+          name: ppu-kda-gate-${{ steps.prior.outputs.run }}-${{ steps.prior.outputs.attempt }}
+          path: ${{ runner.temp }}/kda-previous
+
+      - name: Check for a matching measurement
+        id: reuse
+        if: steps.download.outcome == 'success'
+        shell: bash
+        env:
+          REPORT_DIR: ${{ runner.temp }}/kda-previous
+        run: python3 "$RUNNER_TEMP/kda_policy.py" replay
+
       - name: Compare KDA training on one PPU
+        id: measure
+        if: steps.reuse.outputs.hit != 'true'
         uses: t-head/ci-infra/cluster-run@main
         with:
           image: download.t-head.cn/docker_release/pytorch:sdk2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
@@ -69,8 +129,9 @@ jobs:
             export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
             python3 -c 'import einops' 2>/dev/null || pip install -q einops
             export PERF_BOARD=ZW-M890P PERF_CONTAINER="" PERF_CP=0
-            # 96 and 48 local heads model TP1 and TP2 on one device.
-            export PERF_SHAPES=96,48 PERF_SEQLENS=8192 PERF_SWEEPS=4 PERF_PROFILE_ITERS=50
+            # Fast covers TP2. Performance and refactor claims also cover TP1.
+            export PERF_SHAPES=${{ steps.pair.outputs.shapes }} PERF_SEQLENS=8192 PERF_SWEEPS=4 PERF_PROFILE_ITERS=50
+            export PERF_ANNOTATION=${{ inputs.policy == 'advisory' && 'warning' || 'error' }}
             export PERF_GATE_PHASE=fwd,bwd,total PERF_TOL=0.05 PERF_GATE_LEVEL=kernel
             export PERF_POD_TIMEOUT=120 PERF_POD_START=${{ steps.pair.outputs.start }}
             out=$(mktemp -d)
@@ -82,19 +143,36 @@ jobs:
             for file in "$out"/{gate.json,gate.md,tables.md,campaign.log,grid_*.json,confirm*.json}; do
               if [[ -f "$file" ]]; then cp "$file" "$dest/"; fi
             done
+            # The verified report below decides whether a regression blocks.
+            if [[ "$rc" == 2 ]]; then
+              exec python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["verdict"] != "fail")' "$dest/gate.json"
+            fi
             exit "$rc"
           cleanup_policy: on_success
 
       - name: Check the published verdict
-        if: always()
+        if: always() && steps.pair.outcome == 'success'
         shell: bash
+        env:
+          REPORT_DIR: ${{ runner.temp }}/kda-report
+          REPLAY: ${{ steps.reuse.outputs.hit }}
+          MEASURED: ${{ steps.measure.outcome }}
         run: |
           set -euo pipefail
+          if [[ "$REPLAY" == true ]]; then
+            mv "$RUNNER_TEMP/kda-previous" "$REPORT_DIR"
+          else
+            mkdir -p "$REPORT_DIR"
+            cp -R "$NAS_OUT/." "$REPORT_DIR/"
+            test "$MEASURED" = success
+          fi
+          echo "KDA policy: $POLICY · grid: $TIER" >> "$GITHUB_STEP_SUMMARY"
+          python3 "$RUNNER_TEMP/kda_policy.py" validate
           rc=0
-          python3 .github/workflows/scripts/perf-gate/verdict.py "$NAS_OUT/gate.json" true \
+          python3 .github/workflows/scripts/perf-gate/verdict.py "$REPORT_DIR/gate.json" "${{ inputs.policy != 'advisory' }}" \
             --expect kda "$MERGE_BASE" "$PR_HEAD" || rc=$?
-          if [[ ( "$rc" == 0 || "$rc" == 2 ) && -s "$NAS_OUT/gate.md" ]]; then
-            cat "$NAS_OUT/gate.md" >> "$GITHUB_STEP_SUMMARY"
+          if [[ ( "$rc" == 0 || "$rc" == 2 ) && -s "$REPORT_DIR/gate.md" ]]; then
+            cat "$REPORT_DIR/gate.md" >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$rc"
 
@@ -102,6 +180,6 @@ jobs:
         if: always()
         with:
           name: ppu-kda-gate-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.NAS_OUT }}/
+          path: ${{ runner.temp }}/kda-report/
           if-no-files-found: warn
           retention-days: 30
