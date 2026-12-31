@@ -300,6 +300,48 @@ def test_kda_tilelang_backend_dispatch(monkeypatch, kda_bwd_inputs):
     implementation.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ('T', 'dtype', 'stage'),
+    [
+        (38, torch.float16, False),
+        (38, torch.bfloat16, True),
+        (64, torch.bfloat16, False),
+        (65, torch.bfloat16, False),
+        (128, torch.bfloat16, False),
+        (1023, torch.bfloat16, False),
+        (1024, torch.bfloat16, True),
+        (1025, torch.bfloat16, False),
+        (8192, torch.bfloat16, True),
+        (8192, torch.float16, False),
+    ],
+)
+def test_kda_m890_state_loads(monkeypatch, T, dtype, stage):
+    from fla.ops.kda import chunk_bwd
+
+    monkeypatch.setattr(chunk_bwd, 'IS_PPU_M890', True)
+    monkeypatch.setattr(chunk_bwd, '_aiu_enabled_for', lambda *args: True)
+    h = SimpleNamespace(dtype=dtype)
+    assert chunk_bwd._m890_aiu_h(h, h, None, T, 64) is stage
+    assert not chunk_bwd._m890_aiu_h(h, h, object(), T, 64)
+
+
+def test_kda_m890_state_load_fallbacks(monkeypatch):
+    from fla.ops.kda import chunk_bwd
+
+    bf16 = SimpleNamespace(dtype=torch.bfloat16)
+    fp16 = SimpleNamespace(dtype=torch.float16)
+    monkeypatch.setattr(chunk_bwd, 'IS_PPU_M890', True)
+    monkeypatch.setattr(chunk_bwd, '_aiu_enabled_for', lambda *args: True)
+    assert not chunk_bwd._m890_aiu_h(bf16, fp16, None, 8192, 64)
+    assert not chunk_bwd._m890_aiu_h(fp16, bf16, None, 8192, 64)
+    assert not chunk_bwd._m890_aiu_h(bf16, bf16, None, 64, 32)
+    monkeypatch.setattr(chunk_bwd, 'IS_PPU_M890', False)
+    assert not chunk_bwd._m890_aiu_h(bf16, bf16, None, 8192, 64)
+    monkeypatch.setattr(chunk_bwd, 'IS_PPU_M890', True)
+    monkeypatch.setattr(chunk_bwd, '_aiu_enabled_for', lambda *args: False)
+    assert not chunk_bwd._m890_aiu_h(bf16, bf16, None, 8192, 64)
+
+
 @pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
 @pytest.mark.parametrize(
     ('m890', 'T', 'dtype', 'varlen', 'use_graph', 'triton_route'),

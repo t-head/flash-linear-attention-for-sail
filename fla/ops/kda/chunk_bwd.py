@@ -41,16 +41,19 @@ def _m890_dqkg_hoist(v, cu_seqlens, chunk_indices, use_graph):
     return v.shape[-1] == 128
 
 
-def _m890_aiu_h(h, dh, cu_seqlens):
+def _m890_aiu_h(h, dh, cu_seqlens, T, BT):
     """Whether the M890P may stage the dqkg state tiles through the AIU.
 
-    A staged tile is unmasked, so the kernel only takes it where both state axes tile
-    evenly; the tiles themselves are indexed by chunk and head, so varlen stays on the
-    plain path.
+    Staging can amplify rounding errors in A_log and bias gradients. Limit it to
+    bf16 on the long, chunk-aligned Triton path and on a single partial chunk,
+    where ordinary loads regress the bounded gate gradients. The kernel still
+    checks that both state axes tile evenly.
     """
     if not IS_PPU_M890 or cu_seqlens is not None:
         return False
-    return _aiu_enabled_for(h, dh)
+    if h.dtype != torch.bfloat16 or dh.dtype != torch.bfloat16:
+        return False
+    return (T < BT or (T >= 1024 and T % BT == 0)) and _aiu_enabled_for(h, dh)
 
 
 @triton.heuristics({
@@ -578,7 +581,7 @@ def chunk_kda_bwd_wy_dqkg_fused(
         USE_GRAPH=use_graph,
         M890_DQKG=m890_dqkg,
         ALIGNED=aligned,
-        M890_AIU_H=_m890_aiu_h(h, dh, cu_seqlens),
+        M890_AIU_H=_m890_aiu_h(h, dh, cu_seqlens, T, BT),
         HEAD_MAJOR=head_major,
     )
     dv = dv2
