@@ -61,11 +61,18 @@ if IS_PPU_810E:
 
 def _prune_fwd_h_configs(configs, named_args, **kwargs):
     """Validate external cache entries as well as the built-in tiles."""
-    hv = {**named_args, **kwargs}.get('HV')
+    args = {**named_args, **kwargs}
+    hv = args.get('HV')
     # Four K blocks must cover every supported head (K <= 256). Legacy entries
     # omit BK and use the kernel default. Only small M890P grids use BK=128.
     allowed_bk = (64, 128) if IS_PPU_M890 and (hv is None or hv <= 12) else (64,)
-    return [c for c in configs if c.kwargs.get('BK', 64) in allowed_bk]
+    configs = [c for c in configs if c.kwargs.get('BK', 64) in allowed_bk]
+    # keep the narrow gate prefetch for grouped scans that save the final state
+    if IS_PPU_M890 and hv == 4 and args.get('K') == 128 and args.get('V') == 128:
+        grouped = args.get('H', hv) < hv and not args.get('STATE_V_FIRST') and args.get('BT') == 64
+        if not (grouped and args.get('STORE_FINAL_STATE') and args.get('USE_G') and not args.get('USE_GK')):
+            return [c for c in configs if not c.kwargs.get('PREFETCH_NARROW_G')] or configs
+    return configs
 
 
 def _m890_fwd_h_bench(fn, quantiles=None, **kwargs):
@@ -116,7 +123,8 @@ def _m890_fwd_h_bench(fn, quantiles=None, **kwargs):
 })
 @fla_cache_autotune(
     configs=_FWD_H_CONFIGS,
-    key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
+    # h0 and ht can have the same dtype, so the tensor dtypes alone cannot distinguish replay
+    key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'] + (['STORE_FINAL_STATE', 'USE_G', 'USE_GK'] if IS_PPU_M890 else []),
     do_bench=_m890_fwd_h_bench if IS_PPU_M890 else None,
     prune_configs_by={'early_config_prune': _prune_fwd_h_configs},
     **autotune_cache_kwargs,
@@ -167,6 +175,23 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         bos, eos = i_n * T, i_n * T + T
         NT = tl.cdiv(T, BT)
         boh = i_n * NT
+
+    GROUPED_STATE: tl.constexpr = (
+        H < HV and not STATE_V_FIRST and K == 128 and V == 128 and BT == 64 and k.dtype.element_ty == tl.bfloat16
+    )
+    # keep the pipelined scan out of a branch that merges live state tiles at the final store
+    EARLY_EMPTY: tl.constexpr = (
+        _ON_M890 and GROUPED_STATE and STORE_FINAL_STATE and USE_G and not USE_GK and (BV == 16 or BV == 32)
+    )
+    if EARLY_EMPTY:
+        if NT == 0:
+            # the value tiles partition the entire state, so each program can copy a contiguous slice
+            offsets = i_nh * (K * V) + i_v * (K * BV) + tl.arange(0, K * BV).to(tl.int64)
+            if USE_INITIAL_STATE:
+                tl.store(ht + offsets, tl.load(h0 + offsets).to(tl.float32))
+            else:
+                tl.store(ht + offsets, tl.full((K * BV,), 0.0, tl.float32))
+            return
 
     if STATE_V_FIRST:
         b_h1 = tl.zeros([BV, BK], dtype=tl.float32)
@@ -248,9 +273,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 m_h0_4 = m_k4[:, None] & m_v[None, :]
             b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
 
-    GROUPED_STATE: tl.constexpr = (
-        H < HV and not STATE_V_FIRST and K == 128 and V == 128 and BT == 64 and k.dtype.element_ty == tl.bfloat16
-    )
     # narrow tiles leave room to prefetch the next gate across the state update
     REPLAY_NARROW: tl.constexpr = (
         _ON_M890 and GROUPED_STATE and not STORE_FINAL_STATE and USE_G and not USE_GK and USE_AIU
@@ -259,6 +281,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     )
     DEFER_VALUE: tl.constexpr = (REPLAY_NARROW and HV >= 8) or (
         _ON_M890 and GROUPED_STATE and STORE_FINAL_STATE
+        and (HV > 4 or (HV == 4 and PREFETCH_NARROW_G and USE_G and not USE_GK))
         and ((BK == 128 and BV == 16 and HV <= 8) or (BK == 64 and BV == 32 and HV <= 20))
     )
     DENSE_PREFETCH: tl.constexpr = (
@@ -312,7 +335,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     PAIR_STATE: tl.constexpr = DENSE_PREFETCH or SHORT_PANEL or (
         _ON_810E and GROUPED_STATE and BK == 64 and USE_G and not USE_GK and h.dtype.element_ty == tl.bfloat16
         and (
-            (BV == 16 and not PREPARE_DECAY and HV > 4 and HV <= 8 and (STORE_FINAL_STATE or HV == 8 or PAIR_REPLAY))
+            (BV == 16 and not PREPARE_DECAY and HV > 4 and HV <= 8 and (STORE_FINAL_STATE or PAIR_REPLAY))
             or (BV == 16 and PREPARE_DECAY and HV > 8 and HV <= 16)
             or (BV == V and HV > 16 and HV <= 32)
         )
@@ -324,7 +347,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         and (BV == 16 or (BV == 128 and not STORE_FINAL_STATE))
     )
     DEFER_GATE_READ: tl.constexpr = (DENSE_PREFETCH and not STORE_FINAL_STATE) or (
-        _ON_810E and GROUPED_STATE and BK == 64 and HV <= 32 and not STORE_FINAL_STATE
+        _ON_810E and GROUPED_STATE and BK == 64 and HV <= 32 and HV != 8 and not STORE_FINAL_STATE
         and CARRY_V and BV == 16 and USE_G and not USE_GK
     )
 
@@ -348,9 +371,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     )
     if LOCAL_ROWS:
         tail = (T - (NT - 1) * BT).to(tl.int32)
-    # Empty sequences can start one past the last token, so skip the loop
-    # before its pipelined prologue issues loads past the buffer.
-    if NT > 0:
+    # empty sequences must skip the pipelined prologue even when they end the packed buffer
+    if EARLY_EMPTY or NT > 0:
         for i_t in range(NT):
             i_t_int64 = i_t.to(tl.int64)
             # aiu_load takes 32-bit offsets, while the varlen loop index is int64
@@ -549,21 +571,24 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                     b_h1 *= exp2(b_gk_last1)[:, None]
                 if K > BK:
                     o_k2 = BK + o_k1
-                    b_gk_last2 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k2, mask=(o_k2 < K), other=0.).to(tl.float32)
+                    b_gk_last2 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k2,
+                                         mask=(o_k2 < K), other=0.).to(tl.float32)
                     if STATE_V_FIRST:
                         b_h2 *= exp2(b_gk_last2)[None, :]
                     else:
                         b_h2 *= exp2(b_gk_last2)[:, None]
                 if K > 2*BK:
                     o_k3 = 2*BK + o_k1
-                    b_gk_last3 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k3, mask=(o_k3 < K), other=0.).to(tl.float32)
+                    b_gk_last3 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k3,
+                                         mask=(o_k3 < K), other=0.).to(tl.float32)
                     if STATE_V_FIRST:
                         b_h3 *= exp2(b_gk_last3)[None, :]
                     else:
                         b_h3 *= exp2(b_gk_last3)[:, None]
                 if K > 3*BK:
                     o_k4 = 3*BK + o_k1
-                    b_gk_last4 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k4, mask=(o_k4 < K), other=0.).to(tl.float32)
+                    b_gk_last4 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k4,
+                                         mask=(o_k4 < K), other=0.).to(tl.float32)
                     if STATE_V_FIRST:
                         b_h4 *= exp2(b_gk_last4)[None, :]
                     else:

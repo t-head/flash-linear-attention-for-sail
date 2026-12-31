@@ -1,5 +1,6 @@
 self-hosted-runner:
   labels:
+    - k8s-runner-group-cpu-thead
     - nvidia-h100-1
     - linux-aarch64-a2-4
     - linux-aarch64-a2-8
