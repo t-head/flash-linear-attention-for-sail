@@ -38,6 +38,8 @@ class KDATileLangBackend(TileLangBackend):
         chunk_offsets: torch.LongTensor | None = None,
         use_graph: bool = False,
     ) -> tuple[bool, str | None]:
+        if q.dtype != v.dtype:
+            return False, "TileLang uses the query dtype for all WY operands"
         if v.shape[2] != k.shape[2]:
             return False, (
                 "TileLang backend does not support GQA (v has more heads than k); "

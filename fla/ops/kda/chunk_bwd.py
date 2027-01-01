@@ -21,7 +21,14 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2
-from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, autotune_cache_kwargs, check_shared_mem
+from fla.utils import (
+    IS_NVIDIA_HOPPER,
+    IS_NVIDIA_SM100,
+    IS_PPU_M890,
+    TRITON_ABOVE_3_6_0,
+    autotune_cache_kwargs,
+    check_shared_mem,
+)
 
 BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
@@ -168,6 +175,7 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
+    STATE_PRECISION: tl.constexpr = None,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
@@ -261,9 +269,9 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
             b_dv = tl.load(p_dv, mask=m_tv, other=0.0)
 
             b_dgk += tl.sum(b_h * b_dh, axis=0)
-            b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
-            b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
-            b_dw = tl.dot(b_dv.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dw)
+            b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq, input_precision=STATE_PRECISION)
+            b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk, input_precision=STATE_PRECISION)
+            b_dw = tl.dot(b_dv.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dw, input_precision=STATE_PRECISION)
             tl.debug_barrier()  # DO NOT REMOVE THIS LINE!
             if i_k == 0:
                 p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
@@ -423,6 +431,10 @@ def chunk_kda_bwd_wy_dqkg_fused(
         db = torch.empty_like(beta, dtype=torch.float)
         dA = torch.empty_like(A, dtype=torch.float)
 
+    state_precision = None
+    if IS_PPU_M890 and q.dtype != v.dtype and v.dtype == torch.float32:
+        # Avoid rounding the recomputed FP32 state products to TF32.
+        state_precision = 'bf16x3' if q.dtype == torch.bfloat16 and TRITON_ABOVE_3_6_0 else 'ieee'
     grid = (NT, B * HV)
     chunk_kda_bwd_kernel_wy_dqkg_fused[grid](
         q=q,
@@ -453,6 +465,7 @@ def chunk_kda_bwd_wy_dqkg_fused(
         BT=BT,
         STATE_V_FIRST=state_v_first,
         USE_GRAPH=use_graph,
+        STATE_PRECISION=state_precision,
     )
     dv = dv2
     return dq, dk, dv, db, dg, dA
@@ -484,12 +497,25 @@ def chunk_kda_bwd(
     cp_context: FLACPContext | None = None,
     use_graph: bool = False,
     chunk_offsets: torch.LongTensor | None = None,
+    needs_dA: bool = False,
     **kwargs,
 ):
     H, HV = q.shape[2], v.shape[2]
     G = HV // H
 
+    # Rounding the two FP32 boundary states before the signed gate reduction
+    # can dominate the A_log gradient when the contributions cancel.
+    precise_boundaries = (
+        IS_PPU_M890 and safe_gate and use_gate_in_kernel
+        and A_log is not None and needs_dA
+        and initial_state is not None and dht is not None
+        and initial_state.dtype == dht.dtype == torch.float32
+        and cp_context is None and not use_graph and not disable_recompute
+        and q.dtype == k.dtype == v.dtype and q.dtype in (torch.bfloat16, torch.float16)
+    )
     if disable_recompute is False:
+        if precise_boundaries and q.shape[1] <= chunk_size:
+            k, v, beta, Akk, do = k.float(), v.float(), beta.float(), Akk.float(), do.float()
         if use_gate_in_kernel:
             g = kda_gate_chunk_cumsum(
                 g=g_org,
@@ -642,6 +668,33 @@ def chunk_kda_bwd(
         chunk_indices=chunk_indices,
         use_graph=use_graph,
     )
+    if precise_boundaries and cu_seqlens is None and q.shape[1] > chunk_size:
+        # A short final chunk can pass a large part of dht into its predecessor.
+        # Recompute them together to avoid rounding that intermediate state.
+        # The inner call uses scanned gates so the gate derivative runs only once.
+        nt = h.shape[1]
+        tail = nt - (2 if q.shape[1] % chunk_size else 1)
+        boundaries = ((0, 1), (tail, nt)) if tail else ((0, nt),)
+        for start, end in boundaries:
+            s = slice(start * chunk_size, end * chunk_size)
+            edge_dg = chunk_kda_bwd(
+                q=q[:, s].contiguous(),
+                k=k[:, s].float().contiguous(),
+                v=v[:, s].float().contiguous(),
+                beta=beta[:, s].float().contiguous(),
+                Aqk=Aqk[:, s].contiguous(),
+                Akk=Akk[:, s].float().contiguous(),
+                scale=scale,
+                initial_state=initial_state if start == 0 else h[:, start].float().contiguous(),
+                do=do[:, s].float().contiguous(),
+                dht=dht if end == nt else dh[:, end - 1].float().contiguous(),
+                g=g[:, s].contiguous(),
+                state_v_first=state_v_first,
+                chunk_size=chunk_size,
+                safe_gate=True,
+                use_gate_in_kernel=False,
+            )[4]
+            dg[:, s].copy_(edge_dg)
     if use_gate_in_kernel:
         dg, dA, dbias = kda_gate_bwd(
             g=g_org,
