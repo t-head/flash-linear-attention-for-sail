@@ -74,6 +74,7 @@ def recompute_w_u_fwd_kda_kernel(
     STORE_KG: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
+    STATE_PRECISION: tl.constexpr = None,
     M890_FW: tl.constexpr = False,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
@@ -125,7 +126,7 @@ def recompute_w_u_fwd_kda_kernel(
         p_u = u + o_t[:, None] * (HV*V) + o_v[None, :]
         b_v = tl.load(p_v, mask=m_v, other=0.0)
         b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
-        b_u = tl.dot(b_A, b_vb)
+        b_u = tl.dot(b_A, b_vb, input_precision=STATE_PRECISION)
         tl.store(p_u, b_u.to(p_u.dtype.element_ty), mask=m_v)
 
     for i_k in range(tl.cdiv(K, BK)):
@@ -161,7 +162,7 @@ def recompute_w_u_fwd_kda_kernel(
             p_kg = kg + o_t[:, None] * (HV*K) + o_k[None, :]
             tl.store(p_kg, b_kg.to(p_kg.dtype.element_ty), mask=m_tk)
 
-        b_w = tl.dot(b_A, b_kb.to(b_k.dtype))
+        b_w = tl.dot(b_A, b_kb.to(b_k.dtype), input_precision=STATE_PRECISION)
         tl.store(p_w, b_w.to(p_w.dtype.element_ty), mask=m_tk)
 
 
@@ -332,6 +333,10 @@ def recompute_w_u_fwd(
     u = torch.empty_like(v)
     qg = torch.empty(B, T, HV, K, device=k.device, dtype=k.dtype) if q is not None else None
     kg = torch.empty(B, T, HV, K, device=k.device, dtype=k.dtype)
+    # In a two-chunk tail, rounding the WY factors affects the state passed between chunks.
+    state_precision = None
+    if IS_PPU_M890 and T > BT and q is not None and q.dtype != k.dtype and k.dtype == torch.float32:
+        state_precision = 'ieee'
     recompute_w_u_fwd_kda_kernel[(NT, B*HV)](
         q=q,
         k=k,
@@ -354,6 +359,7 @@ def recompute_w_u_fwd(
         BK=BK,
         BV=BV,
         USE_GRAPH=use_graph,
+        STATE_PRECISION=state_precision,
         M890_FW=m890_fw,
     )
     return w, u, qg, kg

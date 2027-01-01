@@ -65,6 +65,8 @@ class KDATileLangBackend(TileLangBackend):
         chunk_offsets: torch.LongTensor | None = None,
         use_graph: bool = False,
     ) -> tuple[bool, str | None]:
+        if q.dtype != v.dtype:
+            return False, "TileLang uses the query dtype for all WY operands"
         if _ppu_prefers_triton_dqkg(q, v, cu_seqlens, use_graph):
             return False, "TileLang backend is slower than Triton on PPU for this shape; fall back to Triton"
         if v.shape[2] != k.shape[2]:
