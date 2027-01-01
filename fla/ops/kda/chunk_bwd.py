@@ -497,6 +497,7 @@ def chunk_kda_bwd(
     cp_context: FLACPContext | None = None,
     use_graph: bool = False,
     chunk_offsets: torch.LongTensor | None = None,
+    needs_dA: bool = False,
     **kwargs,
 ):
     H, HV = q.shape[2], v.shape[2]
@@ -506,7 +507,7 @@ def chunk_kda_bwd(
     # can dominate the A_log gradient when the contributions cancel.
     precise_boundaries = (
         IS_PPU_M890 and safe_gate and use_gate_in_kernel
-        and A_log is not None and A_log.requires_grad
+        and A_log is not None and needs_dA
         and initial_state is not None and dht is not None
         and initial_state.dtype == dht.dtype == torch.float32
         and cp_context is None and not use_graph and not disable_recompute
@@ -668,11 +669,14 @@ def chunk_kda_bwd(
         use_graph=use_graph,
     )
     if precise_boundaries and cu_seqlens is None and q.shape[1] > chunk_size:
-        # Only the outer chunks touch h0 or dht. Reuse the saved states at their
-        # interior ends and the already scanned gates, so the inner call stops
-        # before gate activation and the parameter reduction still runs once.
-        for i in (0, h.shape[1] - 1):
-            s = slice(i * chunk_size, (i + 1) * chunk_size)
+        # A short final chunk can pass a large part of dht into its predecessor.
+        # Recompute them together to avoid rounding that intermediate state.
+        # The inner call uses scanned gates so the gate derivative runs only once.
+        nt = h.shape[1]
+        tail = nt - (2 if q.shape[1] % chunk_size else 1)
+        boundaries = ((0, 1), (tail, nt)) if tail else ((0, nt),)
+        for start, end in boundaries:
+            s = slice(start * chunk_size, end * chunk_size)
             edge_dg = chunk_kda_bwd(
                 q=q[:, s].contiguous(),
                 k=k[:, s].float().contiguous(),
@@ -681,9 +685,9 @@ def chunk_kda_bwd(
                 Aqk=Aqk[:, s].contiguous(),
                 Akk=Akk[:, s].float().contiguous(),
                 scale=scale,
-                initial_state=initial_state if i == 0 else h[:, i].float().contiguous(),
+                initial_state=initial_state if start == 0 else h[:, start].float().contiguous(),
                 do=do[:, s].float().contiguous(),
-                dht=dh[:, i].float().contiguous() if i == 0 else dht,
+                dht=dht if end == nt else dh[:, end - 1].float().contiguous(),
                 g=g[:, s].contiguous(),
                 state_v_first=state_v_first,
                 chunk_size=chunk_size,

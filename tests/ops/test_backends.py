@@ -9,7 +9,7 @@ import importlib.metadata
 import logging
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import create_autospec
+from unittest.mock import MagicMock, create_autospec
 
 import pytest
 import torch
@@ -317,12 +317,31 @@ def test_kda_tilelang_backend_verifier(kda_bwd_inputs, use_graph, accepted, reas
     assert backend.chunk_kda_bwd_wy_dqkg_fused_verifier(**kda_bwd_inputs, use_graph=use_graph) == (accepted, reason)
 
 
-def test_kda_tilelang_rejects_mixed_state_operands(kda_bwd_inputs):
-    backend = kda_tilelang_backend.KDATileLangBackend()
-    x = SimpleNamespace(shape=kda_bwd_inputs["q"].shape, dtype=torch.float32)
-    kda_bwd_inputs.update(k=x, v=x, v_new=x, do=x, dh=x, h=x, dv=x, A=x)
-    accepted, reason = backend.chunk_kda_bwd_wy_dqkg_fused_verifier(**kda_bwd_inputs)
-    assert not accepted and "dtype" in reason
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+def test_kda_tilelang_rejects_mixed_state_operands(monkeypatch):
+    from fla.ops.kda import chunk_bwd
+    from fla.ops.kda.backends.triton_ascend import TritonAscendKDABackend
+
+    monkeypatch.setattr(TritonAscendKDABackend, 'is_available', classmethod(lambda cls: False))
+    backend = kda_tilelang_backend.KDATileLangBackend
+    monkeypatch.setattr(backend, 'is_available', classmethod(lambda cls: True))
+    monkeypatch.setenv('FLA_TILELANG', '1')
+    implementation = create_autospec(backend.chunk_kda_bwd_wy_dqkg_fused)
+    monkeypatch.setattr(backend, 'chunk_kda_bwd_wy_dqkg_fused', implementation)
+    kernel = MagicMock()
+    monkeypatch.setattr(chunk_bwd, 'chunk_kda_bwd_kernel_wy_dqkg_fused', kernel)
+
+    q = torch.empty(1, 64, 2, 64, dtype=torch.bfloat16, device='cpu')
+    inputs = {name: torch.empty_like(q, dtype=torch.float32) for name in ('k', 'v', 'v_new', 'g', 'A', 'do', 'dv')}
+    inputs.update(q=q, beta=torch.empty(q.shape[:-1], device='cpu'))
+    for name in ('h', 'dh'):
+        inputs[name] = torch.empty(1, 1, 2, 64, 64, dtype=torch.float32, device='cpu')
+    chunk_bwd.chunk_kda_bwd_wy_dqkg_fused(**inputs, use_graph=False)
+    implementation.assert_not_called()
+    launch = kernel.__getitem__.return_value
+    launch.assert_called_once()
+    for name, tensor in inputs.items():
+        assert launch.call_args.kwargs[name] is tensor
 
 
 @pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')

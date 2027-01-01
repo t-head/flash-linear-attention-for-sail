@@ -188,6 +188,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             lower_bound=ctx.lower_bound,
             use_gate_in_kernel=ctx.use_gate_in_kernel,
             A_log=A_log,
+            needs_dA=ctx.needs_input_grad[5],
             dt_bias=dt_bias,
             disable_recompute=ctx.disable_recompute,
             cp_context=ctx.cp_context,
