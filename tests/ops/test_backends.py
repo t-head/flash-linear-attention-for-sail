@@ -279,7 +279,7 @@ def test_rwkv6_tilelang_backend_verifier_rejects_unsupported_dimension():
 
 @pytest.fixture
 def kda_bwd_inputs():
-    x = SimpleNamespace(shape=(1, 64, 2, 64))
+    x = SimpleNamespace(shape=(1, 64, 2, 64), dtype=torch.bfloat16)
     return dict(q=x, k=x, v=x, v_new=x, g=x, beta=x, A=x, h=x, do=x, dh=x, dv=x, chunk_offsets=None)
 
 
@@ -315,6 +315,14 @@ def test_kda_tilelang_backend_dispatch(monkeypatch, kda_bwd_inputs):
 def test_kda_tilelang_backend_verifier(kda_bwd_inputs, use_graph, accepted, reason):
     backend = kda_tilelang_backend.KDATileLangBackend()
     assert backend.chunk_kda_bwd_wy_dqkg_fused_verifier(**kda_bwd_inputs, use_graph=use_graph) == (accepted, reason)
+
+
+def test_kda_tilelang_rejects_mixed_state_operands(kda_bwd_inputs):
+    backend = kda_tilelang_backend.KDATileLangBackend()
+    x = SimpleNamespace(shape=kda_bwd_inputs["q"].shape, dtype=torch.float32)
+    kda_bwd_inputs.update(k=x, v=x, v_new=x, do=x, dh=x, h=x, dv=x, A=x)
+    accepted, reason = backend.chunk_kda_bwd_wy_dqkg_fused_verifier(**kda_bwd_inputs)
+    assert not accepted and "dtype" in reason
 
 
 @pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
