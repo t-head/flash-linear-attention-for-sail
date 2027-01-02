@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2023-2027, Songlin Yang, Yu Zhang, Zhiyuan Li
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
@@ -98,6 +98,10 @@ class PPUConv1dBackend(BaseBackend):
         # the PPU bwd host derives D from weight; weightless convs stay on the default path
         if weight is None:
             return False, 'PPU causal_conv1d_bwd requires weight'
+        # The fused workspace stores dy * silu'(y) in dy.dtype before weighting.
+        # The default kernel keeps the product in registers through the reduction.
+        if activation in ('silu', 'swish') and dy.dtype in (torch.float16, torch.bfloat16):
+            return False, 'low-precision SiLU gradients require the default backward'
         return _ppu_guard('causal_conv1d_bwd', x, dy, weight, bias, residual, initial_state, dht)
 
     def causal_conv1d_bwd(self, *args, **kwargs):

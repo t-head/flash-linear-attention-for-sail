@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2023-2027, Songlin Yang, Yu Zhang, Zhiyuan Li
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
@@ -196,10 +196,10 @@ def chunk_fwd_kernel_o(
 def _prune_dqkwg_configs(configs, named_args, **kwargs):
     """For large K (>192) prefer BK=128 to reduce the number of K tiles and
     the associated bf16 dot accumulation error in dk."""
-    K = kwargs.get('K', 0)
-    if K > 192:
-        return [c for c in configs if c.kwargs.get('BK', 64) >= 128]
-    return configs
+    # The dg buffer has only ceil(K / BK_MIN) slices, including on disk cache hits.
+    K = kwargs.get('K', named_args.get('K', 0))
+    allowed = (128,) if K > 192 else (_DQKWG_BK_MIN, 128)
+    return [c for c in configs if c.kwargs.get('BK') in allowed]
 
 
 def _dqkwg_autotune_configs():
@@ -219,7 +219,7 @@ def _dqkwg_autotune_configs():
         for ns in [2, 3, 4, 5, 6]
         for mr in [128, 192, 255]
     ] + [
-        triton.Config({'BK': 64, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
+        triton.Config({'BK': _DQKWG_BK_MIN, 'BV': 128}, num_warps=8, num_stages=ns, maxnreg=mr)
         for ns in [5, 6]
         for mr in [192]
     ]

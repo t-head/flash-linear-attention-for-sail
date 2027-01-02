@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2023-2027, Songlin Yang, Yu Zhang, Zhiyuan Li
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
@@ -594,9 +594,10 @@ def causal_conv1d_bwd_ppu(
         # premul kernel takes it from its fp32 product instead of the bwd
         # kernel re-reading the rounded dy_eff
         db_main = None
+        # Premul uses the same strides for dy and its dense output workspace.
         dy_input = causal_conv1d_fwd_premul(
             x=x,
-            dy=dy,
+            dy=dy.contiguous(),
             weight=weight,
             bias=bias,
             initial_state=initial_state,

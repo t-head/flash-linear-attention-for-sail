@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2023-2027, Songlin Yang, Yu Zhang, Zhiyuan Li
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
@@ -172,3 +172,86 @@ def test_fla_cache_autotune_reuses_in_process_cache(K, cached_bk, monkeypatch):
     tuner[(1,)](y, K)
     assert tuner.best_config == cached
     assert y.item() == cached_bk
+
+
+@pytest.mark.parametrize(('m890', 'stages', 'accepted'), [(True, 2, False), (True, 1, True), (False, 2, True)])
+def test_ppu_dhu_cached_tile(monkeypatch, m890, stages, accepted):
+    from fla.ops.common.backends.ppu import chunk_delta_h
+
+    monkeypatch.setattr(chunk_delta_h, 'IS_PPU_M890', m890)
+    monkeypatch.setattr(chunk_delta_h, 'IS_PPU_810E', not m890)
+    tuner = chunk_delta_h.chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64.fn
+    tile = triton.Config({'BK': 32, 'BV': 128}, num_warps=4, num_stages=stages)
+    key = AutotuneKey(autotune_key=(128,))
+    monkeypatch.setattr(tuner, 'cache', {key.autotune_key: tile})
+    monkeypatch.setattr(cache_module, 'load_cached_config', lambda *args: {
+        'kwargs': tile.kwargs, 'num_warps': 4, 'num_stages': stages, 'num_ctas': 1,
+    })
+    tuner.maybe_load_cached_config(key, {}, {'K': 128, 'HV': 16})
+    assert (key.autotune_key in tuner.cache) is accepted
+    assert bool(_prune_dhu_configs([tile], {'K': 128})) is accepted
+
+
+@pytest.mark.parametrize('K', [64, 128, 192, 193, 256])
+@pytest.mark.parametrize('bk', [None, 32, 64, 128])
+def test_ppu_dqkwg_cached_tile_fits_dg(monkeypatch, K, bk):
+    from fla.ops.common.backends.ppu import chunk_o
+
+    tuner = chunk_o.chunk_bwd_kernel_dqkwg.fn
+    kw = {'BV': 128}
+    if bk is not None:
+        kw['BK'] = bk
+    key = AutotuneKey(autotune_key=(K,))
+    monkeypatch.setattr(tuner, 'cache', {})
+    monkeypatch.setattr(cache_module, 'load_cached_config', lambda *args: {
+        'kwargs': kw, 'num_warps': 8, 'num_stages': 5, 'num_ctas': 1,
+    })
+    tuner.maybe_load_cached_config(key, {'K': K}, {})
+    assert (key.autotune_key in tuner.cache) == (bk == 128 or (bk == 64 and K <= 192))
+    for tile in chunk_o._prune_dqkwg_configs(tuner.configs, {}, K=K):
+        assert triton.cdiv(K, tile.kwargs['BK']) <= triton.cdiv(K, chunk_o._DQKWG_BK_MIN)
+
+
+@pytest.mark.parametrize('positional', [False, True])
+def test_external_tile_cannot_override_launch_args(monkeypatch, positional):
+    tuner = _cached_coverage_kernel
+    key = AutotuneKey(autotune_key=(128,))
+    monkeypatch.setattr(tuner, 'cache', {key.autotune_key: tuner.configs[0]})
+    monkeypatch.setattr(cache_module, 'load_cached_config', lambda *args: {
+        'kwargs': {'BK': 64}, 'num_warps': 4, 'num_stages': 1, 'num_ctas': 1,
+    })
+    args, kwargs = ({'BK': 64}, {}) if positional else ({}, {'BK': 64})
+    tuner.maybe_load_cached_config(key, args, dict(kwargs, K=128))
+    assert key.autotune_key not in tuner.cache
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+@pytest.mark.parametrize(('devices', 'supported'), [
+    ([('PPU-ZW810E', (8, 0))], True),
+    ([('ZW-M890P', (8, 9))] * 2, True),
+    ([('NVIDIA L20X', (8, 9))], False),
+    ([('ZW-M890P', (8, 9)), ('NVIDIA L20X', (8, 9))], False),
+    ([('ZW-OTHER', (8, 9))], False),
+])
+def test_ppu_fast_autotune_selection(monkeypatch, devices, supported, enabled):
+    import runpy
+
+    from fla.utils import hardware
+
+    monkeypatch.setattr(torch.cuda, 'device_count', lambda: len(devices))
+    monkeypatch.setattr(torch.cuda, 'get_device_name', lambda i: devices[i][0])
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda i: devices[i][1])
+    monkeypatch.setattr(hardware, 'IS_PPU', hardware._ppu_model() is not None)
+    monkeypatch.setenv('FLA_AUTOTUNE_FAST', '1' if enabled else '0')
+    monkeypatch.setenv('FLA_CACHE_MODE', 'disabled')
+    # Evaluate the import-time policy without replacing the live module or launching Triton.
+    module = runpy.run_path(cache_module.__file__)
+    cls = module['CachedAutotuner']
+    tuner = object.__new__(cls)
+    tuner.arg_names = []
+    tuner.keys = []
+    tuner.configs = [object(), object()]
+    tuner.cache = {}
+    tuner.early_config_prune = lambda configs, args: configs[1:]
+    monkeypatch.setattr(module['Autotuner'], 'run', lambda self: self.cache.get(()))
+    assert tuner.run() is (tuner.configs[1] if enabled and supported else None)

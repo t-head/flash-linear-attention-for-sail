@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2023-2027, Songlin Yang, Yu Zhang, Zhiyuan Li
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
@@ -674,6 +674,13 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), mask=m_ht)
 
 
+def _safe_dhu_config(config):
+    # This two-stage tile can silently corrupt state gradients on M890P, even during tuning.
+    return not IS_PPU_M890 or (
+        config.kwargs.get('BK'), config.kwargs.get('BV'), config.num_warps, config.num_stages
+    ) != (32, 128, 4, 2)
+
+
 def _prune_dhu_configs(configs, named_args, **kwargs):
     """The kernel splits K into at most four BK-wide tiles, so a config has to cover the
     whole head; K > 192 keeps BK=128 to avoid the extra bf16 dot error of narrower tiles.
@@ -681,7 +688,8 @@ def _prune_dhu_configs(configs, named_args, **kwargs):
     coverage, and are dropped so the cache entry is retired and re-tuned."""
     a = {**named_args, **kwargs}
     K = a['K']
-    configs = [c for c in configs if 'BK' in c.kwargs and 4 * c.kwargs['BK'] >= K]
+    # An external cache can reintroduce a tile absent from the built-in sweep.
+    configs = [c for c in configs if 'BK' in c.kwargs and 4 * c.kwargs['BK'] >= K and _safe_dhu_config(c)]
     if K > 192:
         return [c for c in configs if c.kwargs['BK'] >= 128]
     hv = a.get('HV')
@@ -700,7 +708,6 @@ def _prune_dhu_configs(configs, named_args, **kwargs):
 _DHU_CONFIGS = [
     triton.Config({'BV': 128, 'BK': 128}, num_warps=16, num_stages=2),
     triton.Config({'BV': 128, 'BK': 32}, num_warps=8, num_stages=2),
-    # lower register pressure (nw=4, ns=1)
     triton.Config({'BV': 128, 'BK': 32}, num_warps=4, num_stages=2),
     triton.Config({'BV': 128, 'BK': 32}, num_warps=4, num_stages=1),
     triton.Config({'BV': 128, 'BK': 32}, num_warps=8, num_stages=1),
@@ -744,7 +751,7 @@ if IS_PPU_810E:
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=_DHU_CONFIGS,
+    configs=[c for c in _DHU_CONFIGS if _safe_dhu_config(c)],
     # BV/BK stay out of the key since PPU shapes are fixed, so re-tuning per V
     # width is pure overhead.
     key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'STATE_V_FIRST'],
