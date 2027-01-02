@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2023-2027, Songlin Yang, Yu Zhang, Zhiyuan Li
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
@@ -143,3 +143,35 @@ def test_common_verifier_rejects_oversized_k(monkeypatch, op):
         accepted, reason = verifier(q=k, k=k, w=k, do=k, dv=k)
     assert not accepted
     assert 'K<=256' in reason
+
+
+@pytest.mark.parametrize(('devices', 'expected'), [
+    ([], None),
+    ([('PPU-ZW810E', (8, 0))], '810E'),
+    ([('ZW-M890P', (8, 9))] * 2, 'M890P'),
+    ([('ZW-OTHER', (8, 9))], None),
+    ([('ZW-M890P', (8, 0))], None),
+    ([('NVIDIA L20X', (8, 9))], None),
+    ([('ZW-M890P', (8, 9)), ('NVIDIA L20X', (8, 9))], None),
+    ([('PPU-ZW810E', (8, 0)), ('ZW-M890P', (8, 9))], None),
+])
+def test_ppu_model_requires_uniform_devices(monkeypatch, devices, expected):
+    from fla.utils.hardware import _ppu_model
+
+    monkeypatch.setattr(torch.cuda, 'device_count', lambda: len(devices))
+    monkeypatch.setattr(torch.cuda, 'get_device_name', lambda i: devices[i][0])
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda i: devices[i][1])
+    assert _ppu_model() == expected
+
+
+@pytest.mark.parametrize(('dtype', 'activation', 'accepted'), [
+    (torch.float16, 'silu', False),
+    (torch.bfloat16, 'swish', False),
+    (torch.float32, 'silu', True),
+    (torch.bfloat16, None, True),
+])
+def test_ppu_conv_backward_route(monkeypatch, dtype, activation, accepted):
+    monkeypatch.setattr('fla.utils.IS_PPU', True)
+    x = types.SimpleNamespace(device=torch.device('cuda'), dtype=dtype)
+    allowed, _ = PPUConv1dBackend().causal_conv1d_bwd_verifier(x, x, None, weight=x, activation=activation)
+    assert allowed is accepted

@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2023-2027, Songlin Yang, Yu Zhang, Zhiyuan Li
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
@@ -20,6 +20,8 @@ import triton
 from packaging import version
 from triton.runtime.autotuner import Autotuner
 from triton.runtime.errors import OutOfResources
+
+from fla.utils.hardware import IS_PPU
 
 TRITON_ABOVE_3_5_1 = version.parse(triton.__version__) >= version.parse("3.5.1")
 TRITON_ABOVE_3_4_0 = version.parse(triton.__version__) >= version.parse("3.4.0")
@@ -69,13 +71,9 @@ def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-# Correctness tests only need *a* valid config, not the fastest one. When enabled,
-# CachedAutotuner pins the first prune-valid config for each key instead of running the
-# on-device benchmark sweep -- that sweep (repeated for every distinct autotune key /
-# constexpr specialization) is the dominant cost of the PPU unit-test suite. Results are
-# numerically identical because the same kernel runs, just with a fixed valid config.
-# Off by default; intended for test/CI runs only.
-FLA_AUTOTUNE_FAST: bool = _env_flag("FLA_AUTOTUNE_FAST")
+# Pinning the first valid tile can change reduction order. A PPU test environment
+# inherited by a GPU worker must not override its normal autotuning policy.
+FLA_AUTOTUNE_FAST: bool = IS_PPU and _env_flag("FLA_AUTOTUNE_FAST")
 
 
 def sanitize_gpu_name(gpu_name: str) -> str:
@@ -433,6 +431,11 @@ class CachedAutotuner(Autotuner):
 
         if best_config is not None:
             kw = best_config["kwargs"]
+            # A cache shared by different backends can tune a tile the caller fixes.
+            # Triton cannot bind a parameter twice, even when the values coincide.
+            if kw.keys() & (nargs.keys() | runtime_kwargs.keys()):
+                self.cache.pop(key.autotune_key, None)
+                return
             num_warps = best_config["num_warps"]
             num_stages = best_config["num_stages"]
 

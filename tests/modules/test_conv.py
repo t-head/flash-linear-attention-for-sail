@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2023-2027, Songlin Yang, Yu Zhang, Zhiyuan Li
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
@@ -1313,3 +1313,103 @@ def test_conv_backend_dispatch(
     y, _ = causal_conv1d(x=x, weight=weight, activation='silu')
     y.sum().backward()
     assert not conv_backend_calls
+
+
+def test_ppu_silu_backward_finite_product(monkeypatch):
+    from fla.utils import IS_PPU
+
+    if not IS_PPU:
+        pytest.skip('PPU convolution backward')
+    monkeypatch.setenv('FLA_GLUON', '0')
+    monkeypatch.setenv('FLA_CONV_GLUON', '0')
+    x = torch.full((1, 4, 128), 0.75, dtype=torch.float16, device=device, requires_grad=True)
+    w = torch.full((128, 4), 0.75, dtype=x.dtype, device=device, requires_grad=True)
+    y, _ = causal_conv1d(x, weight=w, activation='silu', backend='triton')
+    dy = torch.zeros_like(y)
+    dy[:, -1] = 62016
+    dx, dw = torch.autograd.grad(y, (x, w), dy)
+    # Only the last token contributes. The unweighted derivative exceeds FP16 range.
+    sigmoid = torch.sigmoid(torch.tensor(2.25, dtype=torch.float64)).item()
+    expected = 0.75 * 62016 * sigmoid * (1 + 2.25 * (1 - sigmoid))
+    for grad in (dx, dw):
+        assert torch.isfinite(grad).all()
+        torch.testing.assert_close(grad, torch.full_like(grad, expected), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('weight_dtype', [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(('B', 'T', 'D', 'W', 'packed'), [
+    (2, 1, 33, 4, False), (2, 63, 65, 3, False), (1, 129, 127, 2, False),
+    (1, 257, 256, 4, True), (1, 1024, 1024, 4, False), (1, 1025, 1024, 4, False),
+    (1, 8193, 65, 3, False), (1, 8193, 65, 4, True),
+])
+def test_ppu_silu_backward_parity(monkeypatch, B, T, D, W, packed, weight_dtype):
+    from fla.utils import IS_PPU
+
+    if not IS_PPU:
+        pytest.skip('PPU convolution backward')
+    torch.manual_seed(42)
+    monkeypatch.setenv('FLA_GLUON', '0')
+    monkeypatch.setenv('FLA_CONV_GLUON', '0')
+    strided = T in (63, 257, 8193)
+    x = torch.randn(B, T, D * (3 if strided else 1), device=device, dtype=torch.bfloat16)
+    x = (x[..., D:2 * D] if strided else x).requires_grad_(True)
+    w = torch.randn(D, W, dtype=weight_dtype, device=device, requires_grad=True)
+    bias = torch.randn(D, dtype=weight_dtype, device=device, requires_grad=True)
+    residual = torch.randn(B, T, D, dtype=x.dtype, device=device, requires_grad=True)
+    cu = torch.tensor([0, 0, 1, 3, T], device=device) if packed else None
+    dy = torch.randn(B, T, D * 2, dtype=x.dtype, device=device)[..., ::2]
+
+    def gradients():
+        y, _ = causal_conv1d(x, weight=w, bias=bias, residual=residual, activation='silu', cu_seqlens=cu, backend='triton')
+        return torch.autograd.grad(y, (x, w, bias, residual), dy)
+
+    actual = gradients()
+    with monkeypatch.context() as ref:
+        ref.setattr('fla.utils.IS_PPU', False)
+        expected = gradients()
+    for name, target, got in zip(('dx', 'dw', 'db', 'dr'), expected, actual):
+        assert torch.isfinite(got).all()
+        assert_close(name, target, got, 1e-3)
+
+
+def test_ppu_silu_packed_backward_chunk_size(monkeypatch):
+    from fla.modules.causal_conv1d.ops import causal_conv1d_bwd
+    from fla.utils import IS_PPU
+
+    if not IS_PPU:
+        pytest.skip('PPU convolution backward')
+    monkeypatch.setenv('FLA_GLUON', '0')
+    monkeypatch.setenv('FLA_CONV_GLUON', '0')
+    # Exact preactivations isolate chunk coverage and the SiLU derivative from BF16 input rounding.
+    x = torch.full((1, 259, 32), 0.5, device=device, dtype=torch.bfloat16)
+    w = torch.full((32, 4), 0.5, device=device)
+    h0 = torch.full((2, 32, 4), 0.5, device=device, dtype=x.dtype)
+    cu = torch.tensor([0, 129, 259], device=device)
+    dx, dw, _, _, dh0 = causal_conv1d_bwd(
+        x, torch.ones_like(x), None, weight=w, initial_state=h0, activation='silu', cu_seqlens=cu, chunk_size=128,
+    )
+    ref_x, ref_w, ref_h0 = (t.float().cpu().requires_grad_() for t in (x, w, h0))
+    outputs = [
+        causal_conv1d_ref(part.transpose(1, 2), ref_w, initial_state=ref_h0[i:i + 1, :, 1:], activation='silu')
+        for i, part in enumerate(ref_x.split([129, 130], dim=1))
+    ]
+    grads = torch.autograd.grad(torch.cat(outputs, dim=2).sum(), (ref_x, ref_w, ref_h0))
+    for name, target, got in zip(('dx', 'dw', 'dh0'), grads, (dx, dw, dh0)):
+        assert torch.isfinite(got).all()
+        assert_close(name, target.to(got), got, 1e-3)
+
+
+def test_ppu_silu_strided_fp32_gradient(monkeypatch):
+    from fla.modules.causal_conv1d.ops import causal_conv1d_bwd
+    from fla.utils import IS_PPU
+
+    if not IS_PPU:
+        pytest.skip('PPU convolution backward')
+    monkeypatch.setenv('FLA_GLUON', '0')
+    monkeypatch.setenv('FLA_CONV_GLUON', '0')
+    x = torch.full((1, 64, 32), 40000, device=device, dtype=torch.float16)
+    w = torch.full((32, 4), -2.0, device=device)
+    dy = torch.ones(1, 64, 64, device=device, dtype=torch.float32)[..., ::2]
+    dx, dw, *_ = causal_conv1d_bwd(x, dy, None, weight=w, activation='silu')
+    for grad in (dx, dw):
+        torch.testing.assert_close(grad, torch.zeros_like(grad), atol=0, rtol=0)

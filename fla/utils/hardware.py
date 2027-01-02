@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2023-2027, Songlin Yang, Yu Zhang, Zhiyuan Li
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
@@ -107,14 +107,29 @@ IS_NVIDIA_SM100 = (IS_NVIDIA and torch.cuda.get_device_capability()[0] == 10)
 IS_NVIDIA_SM120 = (IS_NVIDIA and torch.cuda.get_device_capability() == (12, 0))
 IS_NVIDIA_BLACKWELL = (IS_NVIDIA and torch.cuda.get_device_capability()[0] in (10, 12))
 
-# PPU (ZW-series) identification. The parts report through the CUDA backend and their
-# capability tuples collide with real NVIDIA ones ((8, 0) = A100), so match the model name.
-IS_PPU = (IS_NVIDIA and 'ZW' in torch.cuda.get_device_name(0))
-# The two PPU boards differ in what the AIU can stage: the ZW810E (PPU0010) copies only
-# 8/16-bit elements, the ZW-M890P also copies wider ones. Their capabilities separate them
-# ((8, 0) vs (8, 9)); both tests keep IS_PPU so a real NVIDIA card never matches.
-IS_PPU_810E = (IS_PPU and torch.cuda.get_device_capability() == (8, 0))
-IS_PPU_M890 = (IS_PPU and torch.cuda.get_device_capability() == (8, 9))
+
+def _ppu_model() -> str | None:
+    # Kernel constants and autotune caches are process-wide. Mixed visible devices
+    # must use the default backend, even when device zero is a supported PPU.
+    model = None
+    for index in range(torch.cuda.device_count()):
+        name = torch.cuda.get_device_name(index)
+        if name == 'PPU-ZW810E' and torch.cuda.get_device_capability(index) == (8, 0):
+            current = '810E'
+        elif name == 'ZW-M890P' and torch.cuda.get_device_capability(index) == (8, 9):
+            current = 'M890P'
+        else:
+            return None
+        if model is not None and model != current:
+            return None
+        model = current
+    return model
+
+
+_PPU_MODEL = _ppu_model() if IS_NVIDIA else None
+IS_PPU = _PPU_MODEL is not None
+IS_PPU_810E = _PPU_MODEL == '810E'
+IS_PPU_M890 = _PPU_MODEL == 'M890P'
 
 # Nvidia Ampere or newer, haven't check AMD and intel yet.
 IS_TF32_SUPPORTED = (IS_NVIDIA and torch.cuda.get_device_capability(0)[0] >= 8)
