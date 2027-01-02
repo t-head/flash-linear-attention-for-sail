@@ -308,8 +308,8 @@ def test_kda_tilelang_backend_dispatch(monkeypatch, kda_bwd_inputs):
     (True, True, True, True),
 ], ids=['gpu', '810e', 'v900p', 'm890p'])
 def test_kda_ppu_isolation(monkeypatch, ppu, m890, family, expected):
-    from fla.ops.gla.backends.ppu import PPUGLABackend
-    from fla.ops.kda.backends.ppu import PPUKDABackend
+    from fla.ops.gla.backends import PPUGLABackend
+    from fla.ops.kda.backends import PPUKDABackend
     from fla.ops.utils.backends.ppu import hardware
 
     monkeypatch.setattr(utils, 'IS_PPU', ppu)
@@ -394,7 +394,7 @@ def test_kda_m890_state_load_fallbacks(monkeypatch):
 )
 def test_kda_dqkg_route_across_capture(monkeypatch, kda_bwd_inputs, m890, T, dtype, varlen, use_graph, triton_route):
     from fla.ops.kda import chunk_bwd
-    from fla.ops.kda.backends.ppu import PPUKDABackend
+    from fla.ops.kda.backends import PPUKDABackend
     from fla.ops.kda.backends.ppu import chunk_bwd as ppu_bwd
     from fla.ops.kda.backends.triton_ascend import TritonAscendKDABackend
 
@@ -444,7 +444,7 @@ def test_kda_tilelang_backend_verifier(kda_bwd_inputs, use_graph, accepted, reas
 @pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
 def test_kda_tilelang_rejects_mixed_state_operands(monkeypatch):
     from fla.ops.kda import chunk_bwd
-    from fla.ops.kda.backends.ppu import PPUKDABackend
+    from fla.ops.kda.backends import PPUKDABackend
     from fla.ops.kda.backends.ppu import chunk_bwd as ppu_bwd
     from fla.ops.kda.backends.triton_ascend import TritonAscendKDABackend
 
