@@ -14,20 +14,10 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.utils.cache import fla_cache_autotune
-from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.ops.utils.op import exp, unflatten_program_id
 from fla.ops.utils.softplus import softplus
-from fla.utils import (
-    IS_AMD,
-    IS_PPU_M890,
-    IS_PPU_V900P,
-    autocast_custom_bwd,
-    autocast_custom_fwd,
-    autotune_cache_kwargs,
-    check_shared_mem,
-    input_guard,
-)
+from fla.utils import IS_AMD, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, check_shared_mem, input_guard
 
 BS_LIST = [32, 64] if check_shared_mem() else [16, 32]
 BT_LIST_AUTOTUNE = [32, 64, 128]
@@ -203,37 +193,7 @@ def kda_gate_bwd_kernel(
     HAS_BIAS: tl.constexpr,
     HAS_BETA: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
-    ALIGNED_BWD: tl.constexpr = False,
 ):
-    if ALIGNED_BWD:
-        # Whole time tiles and a whole feature panel, so no masking is needed. Only the chunk
-        # base is 64-bit; every in-chunk offset stays 32-bit.
-        i_t, i_h = tl.program_id(0), tl.program_id(1)
-        off = tl.arange(0, BT)[:, None] * (H * D) + tl.arange(0, BD)[None, :]
-        o_b = i_h * D + tl.arange(0, BD)
-        base = i_t.to(tl.int64) * (BT * H * D) + i_h * D
-        p_g = g + base + off
-        p_dg = dg + base + off
-        p_dyg = dyg + base + off
-
-        b_g = tl.load(p_g).to(tl.float32)
-        b_dyg = tl.load(p_dyg).to(tl.float32)
-        b_g = b_g + tl.load(dt_bias + o_b).to(tl.float32)[None, :]
-
-        b_A = exp(tl.load(A_log + i_h).to(tl.float32))
-        b_inner = b_A * b_g
-        b_sig = tl.sigmoid(b_inner)
-        b_dsig = b_sig * (1.0 - b_sig)
-        b_d_inner_term = b_dyg * (lower_bound * b_dsig)
-        b_dg = b_d_inner_term * b_A
-        b_dA = tl.sum(tl.sum(b_dg * b_g, 1), 0)
-
-        tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty))
-        tl.store(dA + i_t * H + i_h, b_dA)
-        b_dbias = tl.sum(b_dg, 0)
-        tl.store(dbias + (i_t * H + i_h) * D + tl.arange(0, BD), b_dbias)
-        return
-
     i_t, i_h = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
 
     b_A = tl.load(A_log + i_h).to(tl.float32) if HAS_A else 1.0
@@ -332,23 +292,10 @@ def kda_gate_bwd(
     T = g.numel() // (H * K)
     BT = 32
     NT = triton.cdiv(T, BT)
-    BD = triton.next_power_of_2(K)
 
     dg = torch.empty_like(g)
     dA = g.new_empty(NT, H, dtype=torch.float32) if A_log is not None else None
     dbias = g.new_empty(NT, H * K, dtype=torch.float32) if dt_bias is not None else None
-
-    # the mask-free path hardcodes the A_log / dt_bias / lower_bound branch, so it only covers
-    # dense tiles whose feature panel is already a power of two
-    aligned_bwd = (
-        IS_PPU_M890
-        and A_log is not None
-        and dt_bias is not None
-        and lower_bound is not None
-        and T % BT == 0
-        and K == BD
-        and BT * H * K < 2**31
-    )
 
     kda_gate_bwd_kernel[(NT, H)](
         g=g,
@@ -365,9 +312,8 @@ def kda_gate_bwd(
         H=H,
         D=K,
         BT=BT,
-        BD=BD,
+        BD=triton.next_power_of_2(K),
         lower_bound=lower_bound,
-        ALIGNED_BWD=aligned_bwd,
     )
 
     dA = dA.sum(0).view_as(A_log).type_as(A_log) if A_log is not None else None
@@ -445,53 +391,6 @@ def fused_kda_gate(
     return KDAGateFunction.apply(g, A_log, dt_bias, lower_bound, output_dtype)
 
 
-# The scan lowers to a different association for every tile width and warp count, so a wider panel
-# or a different warp count changes the last bits of the prefix sums; both are pinned to the values
-# the fast path was measured with.
-_ALIGNED_SCAN_BS = 32
-_ALIGNED_SCAN_WARPS = 2
-
-# `tl.sigmoid` lowers through `tl.exp`, whose denormal fixup adds instructions this scan never
-# needs, so the panel path takes log2(e) as a compile-time constant and uses `exp2` directly.
-_LOG2E = tl.constexpr(RCP_LN2)
-
-
-def _aligned_gate_scan(
-    g: torch.Tensor,
-    o: torch.Tensor,
-    A_log: torch.Tensor | None,
-    dt_bias: torch.Tensor | None,
-    scale: float | None,
-    lower_bound: float | None,
-    cu_seqlens: torch.Tensor | None,
-    chunk_size: int,
-    use_graph: bool,
-) -> bool:
-    """Whether the gate cumsum can run on the mask-free, local-offset scan path.
-
-    The path drops the row and column masks, so it only covers dense inputs whose T divides into
-    whole chunks and whose S into whole panels. It evaluates the same gate through ``exp2`` at a
-    pinned panel width, so its prefix sums can differ from the general path's in the last bits.
-    """
-    if not IS_PPU_V900P or cu_seqlens is not None or use_graph:
-        return False
-    if A_log is None or dt_bias is None or scale is None or lower_bound is None:
-        return False
-    _, T, H, S = g.shape
-    if T <= 0 or T % chunk_size != 0 or S % _ALIGNED_SCAN_BS != 0:
-        return False
-    # in-chunk offsets must stay inside int32
-    if chunk_size * H * S >= 2**31:
-        return False
-    return g.dtype == torch.bfloat16 and o.dtype == torch.float32
-
-
-def _prune_aligned_scan(configs, named_args, **kwargs):
-    if not kwargs.get('ALIGNED_SCAN', (named_args or {}).get('ALIGNED_SCAN', False)):
-        return configs
-    return [triton.Config({'BS': _ALIGNED_SCAN_BS}, num_warps=_ALIGNED_SCAN_WARPS)]
-
-
 @triton.heuristics({
     "HAS_A": lambda args: args["A_log"] is not None,
     "HAS_BIAS": lambda args: args["dt_bias"] is not None,
@@ -505,8 +404,7 @@ def _prune_aligned_scan(configs, named_args, **kwargs):
         for BS in BS_LIST
         for num_warps in [2, 4, 8]
     ],
-    key=['H', 'S', 'BT', 'IS_VARLEN', 'REVERSE', 'ALIGNED_SCAN'],
-    prune_configs_by={'early_config_prune': _prune_aligned_scan},
+    key=['H', 'S', 'BT', 'IS_VARLEN', 'REVERSE'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -531,26 +429,7 @@ def kda_gate_chunk_cumsum_vector_kernel(
     IS_VARLEN: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
-    ALIGNED_SCAN: tl.constexpr = False,
 ):
-    if ALIGNED_SCAN:
-        # Whole chunks and whole feature panels, so no masking is needed. The 64-bit part of the
-        # address is the chunk base only; every in-chunk offset stays 32-bit.
-        rows = tl.arange(0, BT) * (H * S)
-        panel = tl.program_id(0)
-        i_t = panel // (H * (S // BS))
-        panel = panel - i_t * (H * (S // BS))
-        i_h = panel // (S // BS)
-        base = i_t.to(tl.int64) * (BT * H * S)
-        cols = panel * BS + tl.arange(0, BS)
-        off = rows[:, None] + cols[None, :]
-        b_s = tl.load(s + base + off).to(tl.float32)
-        b_bias = tl.load(dt_bias + cols).to(tl.float32)
-        b_x = exp(tl.load(A_log + i_h).to(tl.float32)) * (b_s + b_bias[None, :])
-        b_gate = lower_bound / (1.0 + tl.exp2(-b_x * _LOG2E))
-        tl.store(o + base + off, (tl.cumsum(b_gate, axis=0) * scale).to(o.dtype.element_ty))
-        return
-
     i_s, i_t = unflatten_program_id(tl.cdiv(S, BS))
     i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
@@ -622,23 +501,7 @@ def kda_gate_chunk_cumsum(
 
     o = torch.empty_like(g, dtype=output_dtype or g.dtype)
 
-    aligned_scan = _aligned_gate_scan(
-        g=g,
-        o=o,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        scale=scale,
-        lower_bound=lower_bound,
-        cu_seqlens=cu_seqlens,
-        chunk_size=BT,
-        use_graph=use_graph,
-    )
-
-    n_panel = S // _ALIGNED_SCAN_BS * NT * B * H
-
     def grid(meta):
-        if aligned_scan:
-            return (n_panel,)
         return (triton.cdiv(meta['S'], meta['BS']) * NT, B * H)
 
     kda_gate_chunk_cumsum_vector_kernel[grid](
@@ -656,6 +519,5 @@ def kda_gate_chunk_cumsum(
         BT=BT,
         REVERSE=False,
         USE_GRAPH=use_graph,
-        ALIGNED_SCAN=aligned_scan,
     )
     return o

@@ -7,7 +7,8 @@
 
 """KDA backends."""
 
+from fla.ops.kda.backends.ppu import PPUKDABackend
 from fla.ops.kda.backends.tilelang import KDATileLangBackend
 from fla.ops.kda.backends.triton_ascend import TritonAscendKDABackend
 
-__all__ = ['KDATileLangBackend', 'TritonAscendKDABackend']
+__all__ = ['PPUKDABackend', 'KDATileLangBackend', 'TritonAscendKDABackend']

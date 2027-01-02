@@ -279,7 +279,7 @@ def test_rwkv6_tilelang_backend_verifier_rejects_unsupported_dimension():
 
 @pytest.fixture
 def kda_bwd_inputs():
-    x = SimpleNamespace(shape=(1, 64, 2, 64), dtype=torch.bfloat16)
+    x = SimpleNamespace(shape=(1, 64, 2, 64), dtype=torch.bfloat16, device=torch.device('cuda'))
     return dict(q=x, k=x, v=x, v_new=x, g=x, beta=x, A=x, h=x, do=x, dh=x, dv=x, chunk_offsets=None)
 
 
@@ -300,6 +300,42 @@ def test_kda_tilelang_backend_dispatch(monkeypatch, kda_bwd_inputs):
     implementation.assert_called_once()
 
 
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+@pytest.mark.parametrize('ppu,m890,family,expected', [
+    (False, False, False, False),
+    (True, False, False, False),
+    (True, False, True, True),
+    (True, True, True, True),
+], ids=['gpu', '810e', 'v900p', 'm890p'])
+def test_kda_ppu_isolation(monkeypatch, ppu, m890, family, expected):
+    from fla.ops.gla.backends.ppu import PPUGLABackend
+    from fla.ops.kda.backends.ppu import PPUKDABackend
+    from fla.ops.utils.backends.ppu import hardware
+
+    monkeypatch.setattr(utils, 'IS_PPU', ppu)
+    monkeypatch.setattr(utils, 'IS_PPU_M890', m890)
+    monkeypatch.setattr(hardware, 'IS_PPU_V900P', family)
+    for backend in (PPUKDABackend, PPUGLABackend):
+        assert backend.is_available() is expected
+
+
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+def test_kda_non_ppu_mixed_inputs_keep_tilelang_route(monkeypatch, kda_bwd_inputs):
+    from fla.ops.kda.backends.triton_ascend import TritonAscendKDABackend
+    from fla.ops.kda.chunk_bwd import chunk_kda_bwd_wy_dqkg_fused
+
+    monkeypatch.setattr(utils, 'IS_PPU', False)
+    monkeypatch.setattr(TritonAscendKDABackend, 'is_available', classmethod(lambda cls: False))
+    backend = kda_tilelang_backend.KDATileLangBackend
+    monkeypatch.setattr(backend, 'is_available', classmethod(lambda cls: True))
+    monkeypatch.setenv('FLA_TILELANG', '1')
+    implementation = create_autospec(backend.chunk_kda_bwd_wy_dqkg_fused)
+    monkeypatch.setattr(backend, 'chunk_kda_bwd_wy_dqkg_fused', implementation)
+    kda_bwd_inputs['v'] = SimpleNamespace(shape=kda_bwd_inputs['q'].shape, dtype=torch.float32)
+    assert chunk_kda_bwd_wy_dqkg_fused(**kda_bwd_inputs) is implementation.return_value
+    implementation.assert_called_once()
+
+
 @pytest.mark.parametrize(
     ('T', 'dtype', 'stage'),
     [
@@ -316,7 +352,7 @@ def test_kda_tilelang_backend_dispatch(monkeypatch, kda_bwd_inputs):
     ],
 )
 def test_kda_m890_state_loads(monkeypatch, T, dtype, stage):
-    from fla.ops.kda import chunk_bwd
+    from fla.ops.kda.backends.ppu import chunk_bwd
 
     monkeypatch.setattr(chunk_bwd, 'IS_PPU_M890', True)
     monkeypatch.setattr(chunk_bwd, '_aiu_enabled_for', lambda *args: True)
@@ -326,7 +362,7 @@ def test_kda_m890_state_loads(monkeypatch, T, dtype, stage):
 
 
 def test_kda_m890_state_load_fallbacks(monkeypatch):
-    from fla.ops.kda import chunk_bwd
+    from fla.ops.kda.backends.ppu import chunk_bwd
 
     bf16 = SimpleNamespace(dtype=torch.bfloat16)
     fp16 = SimpleNamespace(dtype=torch.float16)
@@ -358,8 +394,11 @@ def test_kda_m890_state_load_fallbacks(monkeypatch):
 )
 def test_kda_dqkg_route_across_capture(monkeypatch, kda_bwd_inputs, m890, T, dtype, varlen, use_graph, triton_route):
     from fla.ops.kda import chunk_bwd
+    from fla.ops.kda.backends.ppu import PPUKDABackend
+    from fla.ops.kda.backends.ppu import chunk_bwd as ppu_bwd
     from fla.ops.kda.backends.triton_ascend import TritonAscendKDABackend
 
+    monkeypatch.setattr(PPUKDABackend, 'is_available', classmethod(lambda cls: m890))
     monkeypatch.setattr(utils, 'IS_PPU_M890', m890)
     monkeypatch.setattr(TritonAscendKDABackend, 'is_available', classmethod(lambda cls: False))
     backend = kda_tilelang_backend.KDATileLangBackend
@@ -372,9 +411,9 @@ def test_kda_dqkg_route_across_capture(monkeypatch, kda_bwd_inputs, m890, T, dty
     class TritonRoute(Exception):
         pass
 
-    probe = create_autospec(chunk_bwd._m890_dqkg_hoist, side_effect=TritonRoute)
-    monkeypatch.setattr(chunk_bwd, '_m890_dqkg_hoist', probe)
-    x = SimpleNamespace(shape=(1, T, 48, 128), dtype=dtype)
+    probe = create_autospec(ppu_bwd._m890_dqkg_hoist, side_effect=TritonRoute)
+    monkeypatch.setattr(ppu_bwd, '_m890_dqkg_hoist', probe)
+    x = SimpleNamespace(shape=(1, T, 48, 128), dtype=dtype, device=torch.device('cuda'))
     kda_bwd_inputs.update(q=x, k=x, v=x, cu_seqlens=object() if varlen else None, use_graph=use_graph)
     for capture in (False, True):
         monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda capture=capture: capture)
@@ -405,6 +444,8 @@ def test_kda_tilelang_backend_verifier(kda_bwd_inputs, use_graph, accepted, reas
 @pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
 def test_kda_tilelang_rejects_mixed_state_operands(monkeypatch):
     from fla.ops.kda import chunk_bwd
+    from fla.ops.kda.backends.ppu import PPUKDABackend
+    from fla.ops.kda.backends.ppu import chunk_bwd as ppu_bwd
     from fla.ops.kda.backends.triton_ascend import TritonAscendKDABackend
 
     monkeypatch.setattr(TritonAscendKDABackend, 'is_available', classmethod(lambda cls: False))
@@ -413,8 +454,11 @@ def test_kda_tilelang_rejects_mixed_state_operands(monkeypatch):
     monkeypatch.setenv('FLA_TILELANG', '1')
     implementation = create_autospec(backend.chunk_kda_bwd_wy_dqkg_fused)
     monkeypatch.setattr(backend, 'chunk_kda_bwd_wy_dqkg_fused', implementation)
+    # Simulate PPU availability with host buffers and stop before the device launch.
+    monkeypatch.setattr(PPUKDABackend, 'is_available', classmethod(lambda cls: True))
+    monkeypatch.setattr(PPUKDABackend, '_supports', staticmethod(lambda tensor: (True, None)))
     kernel = MagicMock()
-    monkeypatch.setattr(chunk_bwd, 'chunk_kda_bwd_kernel_wy_dqkg_fused', kernel)
+    monkeypatch.setattr(ppu_bwd, 'chunk_kda_bwd_kernel_wy_dqkg_fused', kernel)
 
     q = torch.empty(1, 64, 2, 64, dtype=torch.bfloat16, device='cpu')
     inputs = {name: torch.empty_like(q, dtype=torch.float32) for name in ('k', 'v', 'v_new', 'g', 'A', 'do', 'dv')}

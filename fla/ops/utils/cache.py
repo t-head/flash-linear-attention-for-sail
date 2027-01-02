@@ -387,10 +387,6 @@ class CachedAutotuner(Autotuner):
         return key.autotune_key not in self.cache
 
     def run(self, *args, **kwargs):
-        if FLA_CACHE_MODE is FlaCacheMode.DISABLED and not FLA_AUTOTUNE_FAST:
-            # Nothing below consults the FLA key in this configuration, and building it
-            # rescans every kernel argument against the signature on every launch.
-            return super().run(*args, **kwargs)
         key = AutotuneKey.build(self.arg_names, self.keys, args, kwargs)
         if self.should_check_fla_cache(key):
             self.maybe_load_cached_config(key=key, nargs=dict(zip(self.arg_names, args)), runtime_kwargs=kwargs)

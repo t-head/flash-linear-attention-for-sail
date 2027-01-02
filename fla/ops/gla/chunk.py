@@ -18,8 +18,6 @@ from fla.ops.utils.cumsum import chunk_local_cumsum
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.utils import (
     IS_NVIDIA_HOPPER,
-    IS_PPU_M890,
-    IS_PPU_V900P,
     TRITON_ABOVE_3_6_0,
     TRITON_ABOVE_3_8_0,
     autotune_cache_kwargs,
@@ -29,36 +27,6 @@ from fla.utils import (
 
 BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
-
-
-def _m890_fwd_o_full(q, cu_seqlens, BT):
-    """Whether the M890P output kernel can drop its row guards for this call.
-
-    A chunk-aligned, non-varlen sequence has no partial chunk, so every `o_t < T` guard is
-    true and the predicated loads and stores only cost issue slots.
-    """
-    if not IS_PPU_M890:
-        return False
-    T = q.shape[1]
-    return cu_seqlens is None and T > 0 and T % BT == 0
-
-
-def _m890_fwd_o_head_major(q, v, cu_seqlens, chunk_indices, use_graph, BT):
-    """Whether the M890P adjacent-head order applies to this output call.
-
-    The remap flattens both grid axes into one running index, so it needs a single sequence
-    whose length tiles into whole chunks and no varlen or static graph buffers. It only pays with
-    enough value heads to fill a co-scheduled window. Every block still does the same work;
-    only the block-to-tile assignment changes.
-    """
-    if not IS_PPU_M890 or cu_seqlens is not None or chunk_indices is not None or use_graph:
-        return False
-    B, T, H, K = q.shape
-    HV, V = v.shape[2], v.shape[3]
-    return (
-        B == 1 and T > 0 and T % BT == 0
-        and H == HV and HV >= 16 and (K, V) == (128, 128)
-    )
 
 
 def _prune_gla_bwd_configs(configs, nargs, **kwargs):
@@ -388,7 +356,7 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_merge(
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'] + (['M890_HEAD_MAJOR', 'FULL'] if IS_PPU_M890 else []),
+    key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -413,21 +381,9 @@ def chunk_gla_fwd_kernel_o(
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
-    M890_HEAD_MAJOR: tl.constexpr = False,
-    FULL: tl.constexpr = False,
 ):
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
-    if M890_HEAD_MAJOR:
-        # blocks dispatch program_id(0)-fastest, so the plain order co-schedules the V tiles
-        # and time chunks of one head, whose q/g/h rows are far apart; remapping the flat
-        # index co-schedules the heads of one (V tile, chunk) instead
-        nv = tl.cdiv(V, BV)
-        nbh = tl.num_programs(1).to(tl.int64)
-        flat = i_bh * tl.num_programs(0).to(tl.int64) + tl.program_id(0).to(tl.int64)
-        i_bh = flat % nbh
-        pid = flat // nbh
-        i_v, i_t = pid % nv, pid // nv
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -457,16 +413,10 @@ def chunk_gla_fwd_kernel_o(
     o_t = i_t * BT + tl.arange(0, BT)
     o_v = i_v * BV + tl.arange(0, BV)
     o_i = tl.arange(0, BT)
-    if FULL:
-        # A chunk-aligned sequence has no partial chunk, so the row guards are all true and
-        # the loads need no predication. `o_i < BT` is tautological either way.
-        m_t = tl.full([BT], True, tl.int1)
-        m_A = tl.full([BT, BT], True, tl.int1)
-    else:
-        m_t = o_t < T
-        m_A = m_t[:, None] & (o_i[None, :] < BT)
+    m_t = o_t < T
     m_v = o_v < V
     m_tv = m_t[:, None] & m_v[None, :]
+    m_A = m_t[:, None] & (o_i[None, :] < BT)
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
@@ -1057,14 +1007,8 @@ def chunk_gla_fwd_o_gk(
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
-    if IS_PPU_V900P and cu_seqlens is None and v.shape[1] == T:
-        # every program owns one (chunk, V tile) of one head and stores the whole [BT, BV]
-        # block, so no element of o is left for a fill to initialize
-        o = torch.empty_like(v)
-    else:
-        # Please ensure zeros, since vllm will use padding v
-        o = torch.zeros_like(v)
-
+    # Please ensure zeros, since vllm will use padding v
+    o = torch.zeros_like(v)
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * HV)
     chunk_gla_fwd_kernel_o[grid](
         q=q,
@@ -1084,8 +1028,6 @@ def chunk_gla_fwd_o_gk(
         BT=BT,
         STATE_V_FIRST=state_v_first,
         USE_GRAPH=use_graph,
-        M890_HEAD_MAJOR=_m890_fwd_o_head_major(q, v, cu_seqlens, chunk_indices, use_graph, BT),
-        FULL=_m890_fwd_o_full(q, cu_seqlens, BT),
     )
     return o
 

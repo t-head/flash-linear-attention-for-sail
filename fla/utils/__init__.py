@@ -49,7 +49,6 @@ from fla.utils.hardware import (
     IS_PPU,
     IS_PPU_810E,
     IS_PPU_M890,
-    IS_PPU_V900P,
     IS_TF32_SUPPORTED,
     IS_TMA_SUPPORTED,
     Backend,

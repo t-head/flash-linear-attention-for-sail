@@ -13,25 +13,7 @@ from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
-from fla.utils import IS_PPU_M890, autotune_cache_kwargs, check_shared_mem
-
-
-def _m890_wy_fwd(k, v, gk, cu_seqlens, chunk_indices, use_graph, BT):
-    """Whether the M890P adjacent-head order applies to this call.
-
-    The remap flattens both grid axes into one running index, so it needs a single sequence
-    whose length tiles into whole chunks, no varlen or static graph buffers, and value heads that
-    tile the flat index exactly. Every block still does the same work; only the block-to-tile
-    assignment changes.
-    """
-    if not IS_PPU_M890 or cu_seqlens is not None or chunk_indices is not None or use_graph:
-        return False
-    B, T, H, K = k.shape
-    HV, V = v.shape[2], v.shape[3]
-    return (
-        B == 1 and T > 0 and T % BT == 0
-        and H == HV and (K, V) == (128, 128)
-    )
+from fla.utils import autotune_cache_kwargs, check_shared_mem
 
 
 @triton.heuristics({
@@ -45,7 +27,7 @@ def _m890_wy_fwd(k, v, gk, cu_seqlens, chunk_indices, use_graph, BT):
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN'] + (['M890_FW'] if IS_PPU_M890 else []),
+    key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -74,16 +56,8 @@ def recompute_w_u_fwd_kda_kernel(
     STORE_KG: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
-    STATE_PRECISION: tl.constexpr = None,
-    M890_FW: tl.constexpr = False,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
-    if M890_FW:
-        # blocks dispatch program_id(0)-fastest, so the plain order co-schedules the time
-        # chunks of one head, whose w/u/qg/kg rows are far apart; remapping the flat index
-        # co-schedules the heads of one time chunk instead
-        flat = i_bh * (T // BT) + i_t
-        i_t, i_bh = flat // HV, flat % HV
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -126,7 +100,7 @@ def recompute_w_u_fwd_kda_kernel(
         p_u = u + o_t[:, None] * (HV*V) + o_v[None, :]
         b_v = tl.load(p_v, mask=m_v, other=0.0)
         b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
-        b_u = tl.dot(b_A, b_vb, input_precision=STATE_PRECISION)
+        b_u = tl.dot(b_A, b_vb)
         tl.store(p_u, b_u.to(p_u.dtype.element_ty), mask=m_v)
 
     for i_k in range(tl.cdiv(K, BK)):
@@ -140,20 +114,12 @@ def recompute_w_u_fwd_kda_kernel(
 
         p_gk = gk + o_t[:, None] * (HV*K) + o_k[None, :]
         b_gk = tl.load(p_gk, mask=m_tk, other=0.0).to(tl.float32)
-        if M890_FW:
-            # the same gate exponentials scale both the w operand and qg, so evaluate them once
-            b_gk_exp = exp2(b_gk)
-            b_kb *= b_gk_exp
-        else:
-            b_kb *= exp2(b_gk)
+        b_kb *= exp2(b_gk)
         if STORE_QG:
             p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
             p_qg = qg + o_t[:, None] * (HV*K) + o_k[None, :]
             b_q = tl.load(p_q, mask=m_tk, other=0.0)
-            if M890_FW:
-                b_qg = b_q * b_gk_exp
-            else:
-                b_qg = b_q * exp2(b_gk)
+            b_qg = b_q * exp2(b_gk)
             tl.store(p_qg, b_qg.to(p_qg.dtype.element_ty), mask=m_tk)
         if STORE_KG:
             last_idx = min(i_t * BT + BT, T) - 1
@@ -162,7 +128,7 @@ def recompute_w_u_fwd_kda_kernel(
             p_kg = kg + o_t[:, None] * (HV*K) + o_k[None, :]
             tl.store(p_kg, b_kg.to(p_kg.dtype.element_ty), mask=m_tk)
 
-        b_w = tl.dot(b_A, b_kb.to(b_k.dtype), input_precision=STATE_PRECISION)
+        b_w = tl.dot(b_A, b_kb.to(b_k.dtype))
         tl.store(p_w, b_w.to(p_w.dtype.element_ty), mask=m_tk)
 
 
@@ -319,11 +285,6 @@ def recompute_w_u_fwd(
     BT = A.shape[-1]
     BK = 64
     BV = 64
-    m890_fw = _m890_wy_fwd(k, v, gk, cu_seqlens, chunk_indices, use_graph, BT)
-    if m890_fw:
-        # V=128 fits one tile, so u is a single [BT, V] dot instead of two, which
-        # measures faster than splitting it on ZW-M890P.
-        BV = 128
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
@@ -333,10 +294,6 @@ def recompute_w_u_fwd(
     u = torch.empty_like(v)
     qg = torch.empty(B, T, HV, K, device=k.device, dtype=k.dtype) if q is not None else None
     kg = torch.empty(B, T, HV, K, device=k.device, dtype=k.dtype)
-    # In a two-chunk tail, rounding the WY factors affects the state passed between chunks.
-    state_precision = None
-    if IS_PPU_M890 and T > BT and q is not None and q.dtype != k.dtype and k.dtype == torch.float32:
-        state_precision = 'ieee'
     recompute_w_u_fwd_kda_kernel[(NT, B*HV)](
         q=q,
         k=k,
@@ -359,8 +316,6 @@ def recompute_w_u_fwd(
         BK=BK,
         BV=BV,
         USE_GRAPH=use_graph,
-        STATE_PRECISION=state_precision,
-        M890_FW=m890_fw,
     )
     return w, u, qg, kg
 

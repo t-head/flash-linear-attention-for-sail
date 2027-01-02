@@ -17,16 +17,7 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2, gather, unflatten_program_id
-from fla.ops.utils.ppu import _aiu_enabled_for
-from fla.utils import (
-    IS_GATHER_SUPPORTED,
-    IS_NPU,
-    IS_PPU_M890,
-    IS_PPU_V900P,
-    IS_TF32_SUPPORTED,
-    TRITON_ABOVE_3_6_0,
-    autotune_cache_kwargs,
-)
+from fla.utils import IS_GATHER_SUPPORTED, IS_NPU, IS_TF32_SUPPORTED, TRITON_ABOVE_3_6_0, autotune_cache_kwargs
 
 if IS_TF32_SUPPORTED:
     SOLVE_TRIL_DOT_PRECISION = tl.constexpr('tf32')
@@ -34,14 +25,6 @@ else:
     SOLVE_TRIL_DOT_PRECISION = tl.constexpr('ieee')
 # TF32 rounding makes safe-gate gradient error grow with context length; bf16x3 reduces it and runs faster than TF32.
 SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if TRITON_ABOVE_3_6_0 and not IS_NPU else 'ieee')
-
-# The inverse the fused inter/solve kernel writes is lower triangular, so the blocks above the
-# tile diagonal are exactly zero. Storing those zeros from the kernel itself lets the caller
-# hand it an uninitialized buffer instead of paying for a separate device fill of the tile.
-WRITE_FULL_AKK = IS_PPU_V900P
-
-# Grid axes 1 and 2 hold at most 65535 blocks; axis 0 is not limited.
-_GRID_AXIS_MAX = 65535
 
 ################################################################################
 # Fused inter + solve_tril kernel: compute off-diagonal Akk and solve in one pass
@@ -53,18 +36,11 @@ _GRID_AXIS_MAX = 65535
 })
 @fla_cache_autotune(
     configs=[
-        triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
-        # A 16-wide K tile keeps the pipelined tile buffers small enough that a single warp holds
-        # the whole program without spilling.
-        for BK in ([16, 32, 64] if IS_PPU_V900P else [32, 64])
+        triton.Config({'BK': BK}, num_warps=num_warps)
+        for BK in [32, 64]
         for num_warps in [1, 2, 4]
-        # The K loop is short and load bound, so let the pipeliner look for a depth that
-        # overlaps the sub-chunk tile loads better than the default.
-        for num_stages in ([2, 3, 4] if IS_PPU_V900P else [3])
     ],
-    # The head-major order changes the program's memory walk, so it has to take part in the
-    # autotune cache key.
-    key=["H", "HV", "K", "BT", "BC", "NC"] + (['HEAD_MAJOR', 'FULL'] if IS_PPU_V900P else []),
+    key=["H", "HV", "K", "BT", "BC", "NC"],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -90,9 +66,6 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     IS_VARLEN: tl.constexpr,
     USE_SAFE_GATE: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
-    HEAD_MAJOR: tl.constexpr = False,
-    FULL: tl.constexpr = False,
-    FULL_AKK: tl.constexpr = False,
 ):
     """
     Fused kernel: compute inter-subchunk Akk + solve_tril in one pass.
@@ -106,10 +79,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     5. Computes merged Akk_inv
     6. Writes Akk_inv to Akk
     """
-    if HEAD_MAJOR:
-        i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
-    else:
-        i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
 
@@ -139,35 +109,14 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     Akkd += (bos * HV + i_hv) * BC
 
     o_i = tl.arange(0, BC)
+    m_tc1 = (i_tc1 + o_i) < T
+    m_tc2 = (i_tc2 + o_i) < T
+    m_tc3 = (i_tc3 + o_i) < T
     o_c0 = i_tc0 + o_i
     o_c1 = i_tc1 + o_i
     o_c2 = i_tc2 + o_i
     o_c3 = i_tc3 + o_i
-    if FULL:
-        # A chunk-aligned sequence has no partial sub-chunk, so every guard below holds and
-        # every row mask is a compile-time true. Dropping the guards lets the compiler issue
-        # the whole sub-chunk tile group before the first wait instead of one branch at a time.
-        m_tc0 = tl.full([BC], True, tl.int1)
-        m_tc1 = tl.full([BC], True, tl.int1)
-        m_tc2 = tl.full([BC], True, tl.int1)
-        m_tc3 = tl.full([BC], True, tl.int1)
-        b_have1 = True
-        b_have2 = NC >= 3
-        b_have3 = NC >= 4
-    else:
-        m_tc0 = o_c0 < T
-        m_tc1 = o_c1 < T
-        m_tc2 = o_c2 < T
-        m_tc3 = o_c3 < T
-        b_have1 = i_tc1 < T
-        if NC >= 3:
-            b_have2 = i_tc2 < T
-        else:
-            b_have2 = False
-        if NC >= 4:
-            b_have3 = i_tc3 < T
-        else:
-            b_have3 = False
+    m_tc0 = o_c0 < T
     m_A0 = m_tc0[:, None] & (o_i[None, :] < BT)
     m_A1 = m_tc1[:, None] & (o_i[None, :] < BT)
     m_A2 = m_tc2[:, None] & (o_i[None, :] < BT)
@@ -193,12 +142,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     ################################################################################
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
-        if K % BK == 0:
-            # K and BK are both constexpr, so a K that divides evenly into the K tile makes
-            # every column lane in range and the mask a compile-time true.
-            m_k = tl.full([BK], True, tl.int1)
-        else:
-            m_k = o_k < K
+        m_k = o_k < K
 
         m_ck0 = m_tc0[:, None] & m_k[None, :]
         p_k0 = k + o_c0[:, None] * (H*K) + o_k[None, :]
@@ -206,7 +150,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         b_k0 = tl.load(p_k0, mask=m_ck0, other=0.0).to(tl.float32)
         b_g0 = tl.load(p_g0, mask=m_ck0, other=0.0).to(tl.float32)
 
-        if b_have1:
+        if i_tc1 < T:
             m_ck1 = m_tc1[:, None] & m_k[None, :]
             p_q1 = q + o_c1[:, None] * (H*K) + o_k[None, :]
             p_k1 = k + o_c1[:, None] * (H*K) + o_k[None, :]
@@ -225,7 +169,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
             b_Aqk10 = tl.dot(b_q1 * b_gqn, b_kgt, b_Aqk10)
             b_Akk10 = tl.dot(b_k1 * b_gqn, b_kgt, b_Akk10)
 
-            if b_have2:
+            if NC >= 3 and i_tc2 < T:
                 m_ck2 = m_tc2[:, None] & m_k[None, :]
                 p_q2 = q + o_c2[:, None] * (H*K) + o_k[None, :]
                 p_k2 = k + o_c2[:, None] * (H*K) + o_k[None, :]
@@ -250,7 +194,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
                 b_Aqk21 = tl.dot(b_qg2, b_kgt, b_Aqk21)
                 b_Akk21 = tl.dot(b_kg2, b_kgt, b_Akk21)
 
-                if b_have3:
+                if NC >= 4 and i_tc3 < T:
                     m_ck3 = m_tc3[:, None] & m_k[None, :]
                     p_q3 = q + o_c3[:, None] * (H*K) + o_k[None, :]
                     p_k3 = k + o_c3[:, None] * (H*K) + o_k[None, :]
@@ -284,14 +228,14 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     ################################################################################
     # save off-diagonal Aqk blocks and prepare Akk
     ################################################################################
-    if b_have1:
+    if i_tc1 < T:
         p_Aqk10 = Aqk + o_c1[:, None] * (HV*BT) + o_i[None, :]
         tl.store(p_Aqk10, (b_Aqk10 * scale).to(Aqk.dtype.element_ty), mask=m_A1)
 
         p_b1 = beta + bos * HV + i_hv + o_c1 * HV
         b_b1 = tl.load(p_b1, mask=m_tc1, other=0.0).to(tl.float32)
         b_Akk10 = b_Akk10 * b_b1[:, None]
-    if b_have2:
+    if NC >= 3 and i_tc2 < T:
         p_Aqk20 = Aqk + o_c2[:, None] * (HV*BT) + o_i[None, :]
         p_Aqk21 = Aqk + o_c2[:, None] * (HV*BT) + (o_i + BC)[None, :]
         tl.store(p_Aqk20, (b_Aqk20 * scale).to(Aqk.dtype.element_ty), mask=m_A2)
@@ -301,7 +245,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         b_b2 = tl.load(p_b2, mask=m_tc2, other=0.0).to(tl.float32)
         b_Akk20 = b_Akk20 * b_b2[:, None]
         b_Akk21 = b_Akk21 * b_b2[:, None]
-    if b_have3:
+    if NC >= 4 and i_tc3 < T:
         p_Aqk30 = Aqk + o_c3[:, None] * (HV*BT) + o_i[None, :]
         p_Aqk31 = Aqk + o_c3[:, None] * (HV*BT) + (o_i + BC)[None, :]
         p_Aqk32 = Aqk + o_c3[:, None] * (HV*BT) + (o_i + 2*BC)[None, :]
@@ -442,18 +386,6 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         tl.store(p_Akk32, b_Ai32.to(Akk.dtype.element_ty), mask=m_A3)
         tl.store(p_Akk33, b_Ai33.to(Akk.dtype.element_ty), mask=m_A3)
 
-    if FULL_AKK:
-        # the blocks above the tile diagonal, which the inverse leaves at zero
-        b_z = tl.zeros([BC, BC], dtype=Akk.dtype.element_ty)
-        tl.store(Akk + o_c0[:, None] * (HV*BT) + (o_i + BC)[None, :], b_z, mask=m_A0)
-        if NC >= 3:
-            tl.store(Akk + o_c0[:, None] * (HV*BT) + (o_i + 2*BC)[None, :], b_z, mask=m_A0)
-            tl.store(Akk + o_c1[:, None] * (HV*BT) + (o_i + 2*BC)[None, :], b_z, mask=m_A1)
-        if NC >= 4:
-            tl.store(Akk + o_c0[:, None] * (HV*BT) + (o_i + 3*BC)[None, :], b_z, mask=m_A0)
-            tl.store(Akk + o_c1[:, None] * (HV*BT) + (o_i + 3*BC)[None, :], b_z, mask=m_A1)
-            tl.store(Akk + o_c2[:, None] * (HV*BT) + (o_i + 3*BC)[None, :], b_z, mask=m_A2)
-
 
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
@@ -464,7 +396,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=['BK', 'NC', 'BT', 'HV'] + (['HEAD_FAST', 'TILE_SWAP'] if IS_PPU_V900P else []),
+    key=['BK', 'NC', 'BT', 'HV'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['B', 'T'])
@@ -498,29 +430,10 @@ def chunk_kda_bwd_kernel_intra(
     GATE_SHIFT: tl.constexpr,
     USE_GATHER: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
-    HEAD_FAST: tl.constexpr = False,
-    TILE_SWAP: tl.constexpr = False,
 ):
-    if HEAD_FAST:
-        # The head axis is the inner stride of q/k/g, so walking it fastest keeps the
-        # programs that are resident together inside one contiguous token range.
-        i_bh = tl.program_id(0).to(tl.int64)
-        i_kc = tl.program_id(1).to(tl.int64)
-        i_t = tl.program_id(2).to(tl.int64)
-    else:
-        i_kc, i_t = unflatten_program_id(tl.cdiv(K, BK) * NC)
-        i_bh = tl.program_id(1).to(tl.int64)
+    i_kc, i_t = unflatten_program_id(tl.cdiv(K, BK) * NC)
+    i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
-    if TILE_SWAP:
-        # Every 16 programs of one head share a token tile, so visiting the head index
-        # fastest inside each group of 16 chunk tiles keeps a whole reuse group resident and
-        # turns the per-row loads of q/k/g into one contiguous run, because the head axis is
-        # their inner stride. It only moves which program owns which tile, so no output
-        # element changes.
-        if i_t // 16 < T // (16 * BT):
-            group_t = i_t % 16
-            i_t = i_t // 16 * 16 + i_hv % 16
-            i_hv = i_hv // 16 * 16 + group_t
     i_h = i_hv // (HV // H)
     i_k, i_i = i_kc // NC, i_kc % NC
 
@@ -775,7 +688,7 @@ def chunk_kda_bwd_kernel_intra(
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=["BT", "BC", "HV", "BK"] + (['USE_AIU', 'FULL', 'HEAD_MAJOR'] if IS_PPU_V900P else []),
+    key=["BT", "BC", "HV"],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -800,14 +713,8 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     GATE_SHIFT: tl.constexpr,
     USE_GATHER: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
-    USE_AIU: tl.constexpr = False,
-    FULL: tl.constexpr = False,
-    HEAD_MAJOR: tl.constexpr = False,
 ):
-    if HEAD_MAJOR:
-        i_bh, i_i, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
-    else:
-        i_t, i_i, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_t, i_i, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
 
@@ -828,13 +735,6 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     o_c = i_ti + tl.arange(0, BC)
     m_c = o_c < T
 
-    if USE_AIU:
-        # The descriptor spans full rows. A head-shifted base extends it past the last row.
-        q_base = q + bos * H*K
-        k_base = k + bos * H*K
-        g_base = g + bos * HV*K
-        qk_col = (i_h * K).to(tl.int32)
-        g_col = (i_hv * K).to(tl.int32)
     q = q + (bos * H + i_h) * K
     k = k + (bos * H + i_h) * K
     g = g + (bos * HV + i_hv) * K
@@ -842,56 +742,34 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     Aqk = Aqk + (bos * HV + i_hv) * BT
     Akk = Akk + (bos * HV + i_hv) * BC
 
+    o_k = tl.arange(0, BK)
+    m_k = o_k < K
+    m_ck = m_c[:, None] & m_k[None, :]
+    p_q = q + o_c[:, None] * (H*K) + o_k[None, :]
+    p_k = k + o_c[:, None] * (H*K) + o_k[None, :]
+    p_g = g + o_c[:, None] * (HV*K) + o_k[None, :]
+
     p_beta = beta + o_c * HV
-    b_beta = tl.load(p_beta) if FULL else tl.load(p_beta, mask=m_c, other=0.0)
 
-    b_Aqk = tl.zeros([BC, BC], dtype=tl.float32)
-    b_Akk = tl.zeros([BC, BC], dtype=tl.float32)
-    for i_k in range(tl.cdiv(K, BK)):
-        o_k = i_k * BK + tl.arange(0, BK)
-        m_k = o_k < K
-        m_ck = m_c[:, None] & m_k[None, :]
-        p_q = q + o_c[:, None] * (H*K) + o_k[None, :]
-        p_k = k + o_c[:, None] * (H*K) + o_k[None, :]
-        p_g = g + o_c[:, None] * (HV*K) + o_k[None, :]
+    b_q = tl.load(p_q, mask=m_ck, other=0.0)
+    b_k = tl.load(p_k, mask=m_ck, other=0.0)
+    b_g = tl.load(p_g, mask=m_ck, other=0.0)
+    b_beta = tl.load(p_beta, mask=m_c, other=0.0)
+    if USE_GATHER:
+        b_gn = gather(b_g, tl.zeros([1, BK], dtype=tl.int16), axis=0)
+    else:
+        b_gn = tl.load(g + i_ti * HV*K + o_k, mask=m_k, other=0.0)[None, :]
+    b_gn = b_gn - 0.5 * (BC - 1) * GATE_SHIFT
 
-        if USE_AIU:
-            # aiu_load clamps rows only and its BK-wide column block walks the physical row
-            # stride, so the caller only enables it for full sub-chunks with K tiling into BK.
-            t_aiu = i_ti.to(tl.int32)
-            b_q = tl.aiu_load(q_base, (t_aiu, qk_col + i_k * BK), (BC, BK), (T, H*K), q.dtype.element_ty, (1, 0))
-            b_k = tl.aiu_load(k_base, (t_aiu, qk_col + i_k * BK), (BC, BK), (T, H*K), k.dtype.element_ty, (1, 0))
-            b_g = tl.aiu_load(g_base, (t_aiu, g_col + i_k * BK), (BC, BK), (T, HV*K), g.dtype.element_ty, (1, 0))
-        elif FULL:
-            b_q = tl.load(p_q)
-            b_k = tl.load(p_k)
-            b_g = tl.load(p_g)
-        else:
-            b_q = tl.load(p_q, mask=m_ck, other=0.0)
-            b_k = tl.load(p_k, mask=m_ck, other=0.0)
-            b_g = tl.load(p_g, mask=m_ck, other=0.0)
-        if USE_GATHER:
-            b_gn = gather(b_g, tl.zeros([1, BK], dtype=tl.int16), axis=0)
-        else:
-            b_gn = tl.load(g + i_ti * HV*K + o_k, mask=m_k, other=0.0)[None, :]
-        b_gn = b_gn - 0.5 * (BC - 1) * GATE_SHIFT
+    b_gm = (b_g - b_gn).to(tl.float32)
 
-        b_gm = (b_g - b_gn).to(tl.float32)
+    b_gq = tl.where(m_c[:, None], exp2(b_gm), 0.)
+    b_gk = tl.where(m_c[:, None], exp2(-b_gm), 0.)
 
-        if FULL:
-            b_gq = exp2(b_gm)
-            b_gk = exp2(-b_gm)
-        else:
-            b_gq = tl.where(m_c[:, None], exp2(b_gm), 0.)
-            b_gk = tl.where(m_c[:, None], exp2(-b_gm), 0.)
+    b_kgt = tl.trans(b_k * b_gk)
 
-        b_kgt = tl.trans(b_k * b_gk)
-
-        b_Aqk = tl.dot(b_q * b_gq, b_kgt, b_Aqk)
-        b_Akk = tl.dot(b_k * b_gq, b_kgt, b_Akk)
-
-    b_Aqk *= scale
-    b_Akk *= b_beta[:, None]
+    b_Aqk = tl.dot(b_q * b_gq, b_kgt) * scale
+    b_Akk = tl.dot(b_k * b_gq, b_kgt) * b_beta[:, None]
 
     o_i = tl.arange(0, BC)
     m_Aqk = o_i[:, None] >= o_i[None, :]
@@ -905,35 +783,19 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     m_Akk_st = m_c[:, None] & (o_i[None, :] < BC)
     p_Aqk = Aqk + o_c[:, None] * (HV*BT) + (i_i * BC + o_i)[None, :]
     p_Akk = Akk + o_c[:, None] * (HV*BC) + o_i[None, :]
-    if FULL:
-        tl.store(p_Aqk, b_Aqk.to(Aqk.dtype.element_ty))
-        tl.store(p_Akk, tl.where(m_Akk, -b_Akk, 0.).to(Akk.dtype.element_ty))
-    else:
-        tl.store(p_Aqk, b_Aqk.to(Aqk.dtype.element_ty), mask=m_Aqk_st)
-        tl.store(p_Akk, tl.where(m_Akk, -b_Akk, 0.).to(Akk.dtype.element_ty), mask=m_Akk_st)
+    tl.store(p_Aqk, b_Aqk.to(Aqk.dtype.element_ty), mask=m_Aqk_st)
+    tl.store(p_Akk, b_Akk.to(Akk.dtype.element_ty), mask=m_Akk_st)
 
     tl.debug_barrier()
 
-    # The substitution reads this tile back a row at a time, so it is stored already negated
-    # and with +0.0 above the diagonal.
     b_Ai = -b_Akk
-    if FULL:
-        # Every sub-chunk is full, so the bound is BC and the substitution unrolls; the
-        # compiler can then issue every row load before the dependent chain.
-        for i in tl.static_range(2, BC):
-            b_a = tl.load(Akk + (i_ti + i) * HV*BC + o_i)
-            b_a += tl.sum(b_a[:, None] * b_Ai, 0)
-            b_Ai = tl.where((o_i == i)[:, None], b_a, b_Ai)
-    else:
-        for i in range(2, min(BC, T - i_ti)):
-            b_a = tl.load(Akk + (i_ti + i) * HV*BC + o_i)
-            b_a += tl.sum(b_a[:, None] * b_Ai, 0)
-            b_Ai = tl.where((o_i == i)[:, None], b_a, b_Ai)
+    for i in range(2, min(BC, T - i_ti)):
+        b_a = -tl.load(Akk + (i_ti + i) * HV*BC + o_i)
+        b_a = tl.where(o_i < i, b_a, 0.)
+        b_a += tl.sum(b_a[:, None] * b_Ai, 0)
+        b_Ai = tl.where((o_i == i)[:, None], b_a, b_Ai)
     b_Ai += m_I
-    if FULL:
-        tl.store(p_Akk, b_Ai.to(Akk.dtype.element_ty))
-    else:
-        tl.store(p_Akk, b_Ai.to(Akk.dtype.element_ty), mask=m_Akk_st)
+    tl.store(p_Akk, b_Ai.to(Akk.dtype.element_ty), mask=m_Akk_st)
 
 
 @dispatch('kda')
@@ -999,49 +861,14 @@ def chunk_kda_fwd_intra(
     NC = triton.cdiv(BT, BC)
 
     Aqk = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype)
-    # Without cu_seqlens every program owns one whole tile, so a kernel that writes the blocks
-    # above the diagonal as well leaves nothing for the device fill to do.
-    full_akk = WRITE_FULL_AKK and cu_seqlens is None
-    if full_akk:
-        Akk = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype)
-    else:
-        # Akk must be zero-initialized - kernel only writes lower triangular
-        Akk = torch.zeros(B, T, HV, BT, device=k.device, dtype=k.dtype)
+    # Akk must be zero-initialized - kernel only writes lower triangular
+    Akk = torch.zeros(B, T, HV, BT, device=k.device, dtype=k.dtype)
     # Separate fp32 buffer for diagonal 16x16 blocks (for precision in solve_tril)
     Akkd = torch.empty(B, T, HV, BC, device=k.device, dtype=torch.float32)
 
-    # Sweeping the head index fastest keeps the concurrently resident blocks inside one
-    # contiguous token range of q/k/g instead of one head's whole column, so their loads
-    # and stores walk memory in address order. That pays off from HV = 48 up, which covers
-    # TP=1 and TP=2 on the M890P; below that the grid no longer fills the machine either way.
-    head_major = IS_PPU_V900P and cu_seqlens is None and HV >= 48 and NT <= _GRID_AXIS_MAX
-
     if safe_gate:
-        # The sub-chunk tiles are much smaller than the inter-solve ones, so they take the
-        # head-major order at every head count.
-        sub_chunk_head_major = IS_PPU_V900P and cu_seqlens is None and NT <= _GRID_AXIS_MAX
-        grid = (B * HV, NC, NT) if sub_chunk_head_major else (NT, NC, B * HV)
+        grid = (NT, NC, B * HV)
         BK = triton.next_power_of_2(K)
-        if IS_PPU_V900P and K % 16 == 0:
-            # A 16-wide K tile keeps the staged sub-chunk tiles small enough for several
-            # programs to stay resident on one compute unit, where a K-wide one does not.
-            BK = min(BK, 16)
-        if IS_PPU_M890 and K % 32 == 0 and K >= 32:
-            # A 16-wide K tile leaves only 32 bytes in each row of a staged sub-chunk tile,
-            # below the granularity the AIU issues at; a 32-wide one fills a 64-byte request
-            # without growing the tile past what a single warp holds.
-            BK = 32
-        # Staging the read-once q/k/g tiles through the AIU is only safe when every
-        # sub-chunk is full (aiu_load clamps rows but has no row mask) and the BK-wide
-        # column block stays inside this head's slice of the row.
-        use_aiu = (
-            IS_PPU_V900P and _aiu_enabled_for(q, k, gk) and cu_seqlens is None and T % BT == 0 and K % BK == 0
-            and max(T, H*K, HV*K) < 2**31
-        )
-        # A chunk-aligned sequence has no partial sub-chunk, so the row masks are all true
-        # and the forward substitution's trip count is the constant BC. The column masks go
-        # with them, so a K that does not tile into BK has to stay on the masked loads.
-        full = IS_PPU_V900P and cu_seqlens is None and T % BT == 0 and K % BK == 0
         chunk_kda_fwd_kernel_intra_sub_chunk[grid](
             q=q,
             k=k,
@@ -1060,11 +887,8 @@ def chunk_kda_fwd_intra(
             BC=BC,
             BK=BK,
             GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.) * RCP_LN2,
-            USE_GATHER=IS_GATHER_SUPPORTED and not IS_PPU_M890,
+            USE_GATHER=IS_GATHER_SUPPORTED,
             USE_GRAPH=use_graph,
-            USE_AIU=use_aiu,
-            FULL=full,
-            HEAD_MAJOR=sub_chunk_head_major,
         )
     else:
         Aqk, Akkd = chunk_kda_fwd_intra_token_parallel(
@@ -1082,8 +906,7 @@ def chunk_kda_fwd_intra(
         )
 
     # Step 2: Fused inter + solve_tril (works for both fixed-len and varlen)
-    inter_full = IS_PPU_V900P and cu_seqlens is None and T % BT == 0
-    grid = (B * HV, NT) if head_major else (NT, B * HV)
+    grid = (NT, B * HV)
     chunk_kda_fwd_kernel_inter_solve_fused[grid](
         q=q,
         k=k,
@@ -1104,9 +927,6 @@ def chunk_kda_fwd_intra(
         NC=NC,
         USE_SAFE_GATE=safe_gate,
         USE_GRAPH=use_graph,
-        HEAD_MAJOR=head_major,
-        FULL=inter_full,
-        FULL_AKK=full_akk,
     )
     w, u, qg, kg = recompute_w_u_fwd(
         k=k,
@@ -1120,21 +940,6 @@ def chunk_kda_fwd_intra(
         use_graph=use_graph,
     )
     return w, u, qg, kg, Aqk, Akk
-
-
-def _m890_dqdk_dtype(leaf_dtype, dq, H, HV, cu_seqlens, use_graph):
-    """Which dtype the M890P intra kernel may store dq/dk in.
-
-    This kernel makes the last write to both gradients and the caller only casts them to the
-    leaf dtype afterwards, so a narrower store rounds exactly once and drops both the fp32
-    staging buffer and the trailing copy. The GVA head reduction and the l2norm epilogue
-    still read the wide buffer, so those calls keep it.
-    """
-    if not IS_PPU_M890 or leaf_dtype is None or use_graph or cu_seqlens is not None:
-        return dq.dtype
-    if H != HV or dq.dtype != torch.float32 or leaf_dtype != torch.bfloat16:
-        return dq.dtype
-    return leaf_dtype
 
 
 @dispatch('kda')
@@ -1155,7 +960,6 @@ def chunk_kda_bwd_intra(
     safe_gate: bool = False,
     lower_bound: float | None = None,
     use_graph: bool = False,
-    leaf_dtype: torch.dtype | None = None,
 ):
     B, T, H, K, HV = *k.shape, g.shape[2]
     BT = chunk_size
@@ -1168,20 +972,17 @@ def chunk_kda_bwd_intra(
     NC = triton.cdiv(BT, BC)
     NK = triton.cdiv(K, BK)
 
-    dqk_dtype = _m890_dqdk_dtype(leaf_dtype, dq, H, HV, cu_seqlens, use_graph)
     if use_graph:
-        dq2 = get_static_buffer("intra_dq2", tuple(dq.shape), dqk_dtype, dq.device)
-        dk2 = get_static_buffer("intra_dk2", tuple(dk.shape), dqk_dtype, dk.device)
+        dq2 = get_static_buffer("intra_dq2", tuple(dq.shape), dq.dtype, dq.device)
+        dk2 = get_static_buffer("intra_dk2", tuple(dk.shape), dk.dtype, dk.device)
         db2 = get_static_buffer("intra_db2", (NK, *beta.shape), torch.float, beta.device)
         dg2 = get_static_buffer("intra_dg2", tuple(dg.shape), torch.float, dg.device)
     else:
-        dq2 = torch.empty(dq.shape, dtype=dqk_dtype, device=dq.device)
-        dk2 = torch.empty(dk.shape, dtype=dqk_dtype, device=dk.device)
+        dq2 = torch.empty_like(dq)
+        dk2 = torch.empty_like(dk)
         db2 = beta.new_empty(NK, *beta.shape, dtype=torch.float)
         dg2 = torch.empty_like(dg, dtype=torch.float)
-    tile_swap = IS_PPU_V900P and cu_seqlens is None and not use_graph and HV % 16 == 0
-    head_fast = IS_PPU_V900P and cu_seqlens is None and not use_graph and not tile_swap and NT <= _GRID_AXIS_MAX
-    grid = (B * HV, NK * NC, NT) if head_fast else (NK * NC * NT, B * HV)
+    grid = (NK * NC * NT, B * HV)
     chunk_kda_bwd_kernel_intra[grid](
         q=q,
         k=k,
@@ -1211,8 +1012,6 @@ def chunk_kda_bwd_intra(
         GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.) * RCP_LN2,
         USE_GATHER=IS_GATHER_SUPPORTED,
         USE_GRAPH=use_graph,
-        HEAD_FAST=head_fast,
-        TILE_SWAP=tile_swap,
     )
     dq = dq2
     dk = dk2
