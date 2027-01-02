@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2023-2027, Songlin Yang, Yu Zhang, Zhiyuan Li
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
@@ -188,6 +188,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             lower_bound=ctx.lower_bound,
             use_gate_in_kernel=ctx.use_gate_in_kernel,
             A_log=A_log,
+            needs_dA=ctx.needs_input_grad[5],
             dt_bias=dt_bias,
             disable_recompute=ctx.disable_recompute,
             cp_context=ctx.cp_context,
@@ -199,6 +200,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             h=h,
             use_graph=ctx.use_graph,
             chunk_offsets=chunk_offsets,
+            use_qk_l2norm_in_kernel=ctx.use_qk_l2norm_in_kernel,
         )
         if ctx.use_qk_l2norm_in_kernel:
             dq = l2norm_bwd(q, q_rstd, dq)
