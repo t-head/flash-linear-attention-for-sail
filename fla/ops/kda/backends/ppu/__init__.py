@@ -91,9 +91,12 @@ class PPUKDABackend(BaseBackend):
         # TileLang uses one dtype for all operands and cannot capture graph calls.
         if q.dtype != v.dtype or use_graph or v.shape[2] != k.shape[2]:
             return True, None
-        B, T, H, K = q.shape
-        if (IS_PPU_M890 and cu_seqlens is None and B == 1 and H == v.shape[2]
-                and K == v.shape[3] == 128 and T >= 1024 and T % 64 == 0 and q.dtype == torch.bfloat16):
+        batch, length, heads, key_dim = q.shape
+        if (
+            IS_PPU_M890 and cu_seqlens is None and batch == 1 and heads == v.shape[2]
+            and (key_dim, v.shape[3]) == (128, 128) and length >= 1024 and length % 64 == 0
+            and q.dtype == torch.bfloat16
+        ):
             return True, None
         # Preserve the ordinary TileLang route for short inputs when it is enabled.
         if KDATileLangBackend.is_available() and KDATileLangBackend().is_enabled():
